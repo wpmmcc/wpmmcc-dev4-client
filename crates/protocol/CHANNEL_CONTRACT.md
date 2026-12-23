@@ -59,6 +59,10 @@
 绑定后，登录凭证带 `member_id`。频道服务要求本地绑定与它一致，否则返回 `CHANNEL_BINDING_MISMATCH`。
 两边都可以单独解绑，解绑任一边后都不能再用绑定方式登录。
 
+## 客户端命令
+
+`channel.directory` 是公开分页查询，`channel.joined` 读取本人的申请和绑定。`channel.apply`、`channel.enter`、`channel.bind` 和 `channel.unbind` 仅供桌面和 CLI 主动操作，均不向 MCP 开放。进入前核对用户看到的频道地址与官网签发结果，绑定操作仅向当前已连接的同一频道提交密码。`channel.unbind` 解除官网侧绑定，频道侧可在控制台单独解除。官网会话、签名票据和频道令牌不作为命令结果返回。
+
 ## 不在范围内
 
 - 官网不代收频道的加入费用。“收费”和价格说明只用于展示。

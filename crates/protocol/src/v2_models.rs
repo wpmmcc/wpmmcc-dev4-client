@@ -615,7 +615,7 @@ pub struct VaultStatusDto {
     pub legacy_v1_pending_migration: bool,
 }
 
-/// Write-only metadata summary returned by `org-server` (`GET /v1/org/vault/secrets`). Never contains plaintext!
+/// Write-only metadata summary returned by `org-server` (`GET /v1/channel/vault/secrets`). Never contains plaintext!
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct OrgVaultSecretSummary {
     pub secret_id: String,
@@ -627,7 +627,7 @@ pub struct OrgVaultSecretSummary {
     pub configured: bool,
 }
 
-/// Admin/Operator secret upload payload (`POST /v1/org/vault/secrets`).
+/// Admin/Operator secret upload payload (`POST /v1/channel/vault/secrets`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct OrgVaultSecretUpsertRequest {
     /// `"host_ssh"` | `"mcp_platform"` | `"git_platform"` | `"storage_s3"` | `"cf_tunnel"` | `"byo_model"`
@@ -655,7 +655,7 @@ pub struct OrgHostGrantRecord {
     pub allowed_domains: Vec<String>,
 }
 
-/// Bastion proxy execution request routed to `org-server` (`/v1/org/bastion/*`).
+/// Bastion proxy execution request routed to `org-server` (`/v1/channel/bastion/*`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct OrgBastionExecRequest {
     pub host_id: String,

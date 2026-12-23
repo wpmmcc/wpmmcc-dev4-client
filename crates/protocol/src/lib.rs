@@ -4534,6 +4534,12 @@ pub enum CommandRequest {
         #[serde(default)]
         passphrase: Option<String>,
     },
+    ChannelDirectory { query: Option<String>, offset: Option<u32> },
+    ChannelJoined,
+    ChannelApply { channel_id: String, login_handle: String, note: Option<String> },
+    ChannelEnter { channel_id: String, homepage_url: String },
+    ChannelBind { channel_id: String, homepage_url: String, password: String },
+    ChannelUnbind { channel_id: String },
     FadeWorkspaceList,
     FadeWorkspaceProbeOrgInfo {
         org_server_url: String,
@@ -5272,6 +5278,12 @@ const DESC_ADE_TASK_REVIEW: CommandDescriptor = desc("ade.task.review", Permissi
 const DESC_MOCK_SERVICES_CONTROL: CommandDescriptor = desc("mock.services.control", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.mock_services_control.v2", "wpmmcc.res.mock_services_status.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_INTEGRATIONS_VERIFY: CommandDescriptor = desc("settings.integrations.verify", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.integrations_verify.v2", "wpmmcc.res.integrations_verify.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_BACKUP_RESTORE: CommandDescriptor = desc("backup.restore", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.backup_restore.v2", "wpmmcc.res.backup_restore.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_CHANNEL_DIRECTORY: CommandDescriptor = desc("channel.directory", PermissionLevel::L0Read, None, "wpmmcc.cmd.channel_directory.v1", "wpmmcc.res.channel_directory.v1", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CHANNEL_JOINED: CommandDescriptor = desc("channel.joined", PermissionLevel::L0Read, None, "wpmmcc.cmd.channel_joined.v1", "wpmmcc.res.channel_joined.v1", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CHANNEL_APPLY: CommandDescriptor = desc("channel.apply", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.channel_apply.v1", "wpmmcc.res.channel_apply.v1", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_CHANNEL_ENTER: CommandDescriptor = desc("channel.enter", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.channel_enter.v1", "wpmmcc.res.channel_enter.v1", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_CHANNEL_BIND: CommandDescriptor = desc("channel.bind", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.channel_bind.v1", "wpmmcc.res.channel_bind.v1", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_CHANNEL_UNBIND: CommandDescriptor = desc("channel.unbind", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.channel_unbind.v1", "wpmmcc.res.channel_unbind.v1", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_FADE_WORKSPACE_LIST: CommandDescriptor = desc("fade.workspace.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.fade_workspace_list.v2", "wpmmcc.res.fade_workspace_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_FADE_WORKSPACE_PROBE_ORG_INFO: CommandDescriptor = desc("fade.workspace.probe_org_info", PermissionLevel::L0Read, None, "wpmmcc.cmd.fade_workspace_probe_org_info.v2", "wpmmcc.res.fade_org_info.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_FADE_WORKSPACE_CONNECT_ORG: CommandDescriptor = desc("fade.workspace.connect_org", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.fade_workspace_connect_org.v2", "wpmmcc.res.fade_workspace.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
@@ -5531,6 +5543,12 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_MOCK_SERVICES_CONTROL,
     DESC_INTEGRATIONS_VERIFY,
     DESC_BACKUP_RESTORE,
+    DESC_CHANNEL_DIRECTORY,
+    DESC_CHANNEL_JOINED,
+    DESC_CHANNEL_APPLY,
+    DESC_CHANNEL_ENTER,
+    DESC_CHANNEL_BIND,
+    DESC_CHANNEL_UNBIND,
     DESC_FADE_WORKSPACE_LIST,
     DESC_FADE_WORKSPACE_PROBE_ORG_INFO,
     DESC_FADE_WORKSPACE_CONNECT_ORG,
@@ -5793,6 +5811,12 @@ impl CommandRequest {
             Self::MockServicesControl { .. } => &DESC_MOCK_SERVICES_CONTROL,
             Self::IntegrationVerify { .. } => &DESC_INTEGRATIONS_VERIFY,
             Self::BackupRestore { .. } => &DESC_BACKUP_RESTORE,
+            Self::ChannelDirectory { .. } => &DESC_CHANNEL_DIRECTORY,
+            Self::ChannelJoined => &DESC_CHANNEL_JOINED,
+            Self::ChannelApply { .. } => &DESC_CHANNEL_APPLY,
+            Self::ChannelEnter { .. } => &DESC_CHANNEL_ENTER,
+            Self::ChannelBind { .. } => &DESC_CHANNEL_BIND,
+            Self::ChannelUnbind { .. } => &DESC_CHANNEL_UNBIND,
             Self::FadeWorkspaceList => &DESC_FADE_WORKSPACE_LIST,
             Self::FadeWorkspaceProbeOrgInfo { .. } => &DESC_FADE_WORKSPACE_PROBE_ORG_INFO,
             Self::FadeWorkspaceConnectOrg { .. } => &DESC_FADE_WORKSPACE_CONNECT_ORG,
@@ -5953,6 +5977,8 @@ impl CommandRequest {
             | Self::IntegrationsGet
             | Self::TunnelRouteList
             | Self::BackupList
+            | Self::ChannelDirectory { .. }
+            | Self::ChannelJoined
             | Self::FadeWorkspaceList
             | Self::FadeWorkspaceProbeOrgInfo { .. }
             | Self::FadeAppList { .. }
@@ -6119,6 +6145,10 @@ impl CommandRequest {
             | Self::AdeTaskReview { .. }
             | Self::MockServicesControl { .. }
             | Self::BackupRestore { .. }
+            | Self::ChannelApply { .. }
+            | Self::ChannelEnter { .. }
+            | Self::ChannelBind { .. }
+            | Self::ChannelUnbind { .. }
             | Self::FadeWorkspaceConnectOrg { .. }
             | Self::FadeWorkspaceDisconnect { .. }
             | Self::FadeRevocationSync { .. }
@@ -6627,7 +6657,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 256);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 262);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -7428,6 +7458,12 @@ mod tests {
                 prefer_remote_download: None,
                 passphrase: None,
             },
+            CommandRequest::ChannelDirectory { query: None, offset: None },
+            CommandRequest::ChannelJoined,
+            CommandRequest::ChannelApply { channel_id: "chn_a".into(), login_handle: "alice".into(), note: None },
+            CommandRequest::ChannelEnter { channel_id: "chn_a".into(), homepage_url: "https://channel.example".into() },
+            CommandRequest::ChannelBind { channel_id: "chn_a".into(), homepage_url: "https://channel.example".into(), password: "pw".into() },
+            CommandRequest::ChannelUnbind { channel_id: "chn_a".into() },
             CommandRequest::FadeWorkspaceList,
             CommandRequest::FadeWorkspaceProbeOrgInfo {
                 org_server_url: "https://org.example.com".into(),

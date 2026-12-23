@@ -1279,7 +1279,7 @@ pub fn member_can_view_org_project(mg: &FadeOrgMemberGrant, project_id: &str) ->
 /// `O-03`: Organization application visibility check — empty `granted_app_ids: []` means zero org apps
 /// for non-Owner members, EXCEPT:
 /// - `Owner` role has full org asset visibility;
-/// - `DataConnection` apps synced from `GET /v1/org/mcp-gateway/connections` (already filtered by `org_mcp_grants`)
+/// - `DataConnection` apps synced from `GET /v1/channel/mcp-gateway/connections` (already filtered by `org_mcp_grants`)
 ///   or member-local personal draft `DataConnection` resources created by this member.
 pub fn member_can_view_org_app(mg: &FadeOrgMemberGrant, app: &FadeApplication) -> bool {
     if mg.role == FadeOrgRole::Owner || mg.granted_app_ids.iter().any(|id| id == &app.app_id) {
@@ -1396,7 +1396,7 @@ impl FadeTemplateCatalogEntry {
     }
 }
 
-/// Clear scope distinction for Desktop Template Center & SkillsView (`官方 / Official` vs `本组织 / This Org`, Phase 2D Decision #18).
+/// Clear scope distinction for Desktop Template Center & SkillsView (`官方 / Official` vs `本频道 / This Channel`, Phase 2D Decision #18).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Type, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FadeTemplateSourceScope {
