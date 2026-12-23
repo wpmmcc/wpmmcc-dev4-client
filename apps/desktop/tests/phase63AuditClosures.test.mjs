@@ -413,7 +413,8 @@ test("6.3-GROUP5-01: ServersView, SettingsView, DeliveryTab, AssociationMappingP
   // SettingsView: tunnel unbind, org backup storage_mode (hiding AK/SK in org_escrow), restore passphrase + picker, org git repo_list + pr_list + execute_merge
   for (const marker of [
     'command: "tunnel_reverse_unbind"',
-    "settings-tunnel-unbind-btn-",
+    "settings-tunnel-2d-unbind-btn-",
+    "settings-tunnel-legacy-unbind-btn-",
     "backup-org-storage-mode-bar",
     "backup-storage-mode-org-escrow",
     "backup-storage-mode-personal",

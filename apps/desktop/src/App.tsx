@@ -588,6 +588,44 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const anyModalOpen =
+      connectOrgModalOpen || wizardOpen || (deleteModalOpen && projectToDelete !== null);
+    if (!anyModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (connectOrgModalOpen) {
+        if (!connectOrgBusy) {
+          e.preventDefault();
+          setConnectOrgModalOpen(false);
+        }
+        return;
+      }
+      if (deleteModalOpen && projectToDelete !== null) {
+        if (!deletingProject) {
+          e.preventDefault();
+          setDeleteModalOpen(false);
+        }
+        return;
+      }
+      if (wizardOpen) {
+        e.preventDefault();
+        setWizardOpen(false);
+        setWizardPrefill(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    connectOrgModalOpen,
+    connectOrgBusy,
+    deleteModalOpen,
+    projectToDelete,
+    deletingProject,
+    wizardOpen,
+  ]);
+
   const navigateSetupAction = (action: string) => {
     if (action === "agents") {
       setAgentsSubTab("runtime");
@@ -1815,8 +1853,12 @@ export default function App() {
           setLocation({ kind: "global", view: "settings" });
         }}
         onOpenL3Queue={() => {
-          if (location.kind === "project" && projectDir.trim()) {
+          if (projectDir.trim()) {
             setLocation({ kind: "project", view: "safety" });
+            return;
+          }
+          if (workspaceProjects[0]?.root_path) {
+            openProjectDir(workspaceProjects[0].root_path, "safety");
             return;
           }
           setLocation({ kind: "global", view: "home" });

@@ -136,6 +136,85 @@ fn validate_container_name(raw: Option<&str>) -> Result<String, CommandError> {
     Ok(name.to_string())
 }
 
+fn validate_git_repo_url(raw: &str) -> Result<String, CommandError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(git_err(ErrorCode::ValidationFailed, "Git 仓库 URL 不能为空"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(git_err(
+            ErrorCode::ValidationFailed,
+            format!("非法的 Git 仓库 URL（禁止以 `-` 开头以防参数注入）: `{trimmed}`"),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ext::") || lower.starts_with("file::") {
+        return Err(git_err(
+            ErrorCode::ValidationFailed,
+            format!("非法的 Git 仓库协议（禁止 `ext::` 与 `file::` 远程助手）: `{trimmed}`"),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(git_err(
+            ErrorCode::ValidationFailed,
+            "Git 仓库 URL 包含非法控制字符",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_git_branch_name(raw: &str) -> Result<String, CommandError> {
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(git_err(
+            ErrorCode::ValidationFailed,
+            format!("非法的 Git 分支名称（禁止以 `-` 开头或包含空白字符）: `{raw}`"),
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+fn validate_git_url_id(label: &str, raw: &str) -> Result<String, CommandError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('&')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(git_err(
+            ErrorCode::ValidationFailed,
+            format!("非法的 {label}（禁止包含 `..`、`/`、`?`、`#` 等路径或查询注入字符）: `{trimmed}`"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_personal_repo_slug(raw: &str) -> Result<String, CommandError> {
+    let trimmed = raw.trim().trim_end_matches(".git");
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(git_err(
+            ErrorCode::ValidationFailed,
+            format!("非法的个人仓库标识（禁止路径遍历或查询注入字符）: `{trimmed}`"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn strip_url_userinfo(raw_url: &str) -> String {
     if let Some((scheme, rest)) = raw_url.split_once("://")
         && let Some((auth_or_host, tail)) = rest.split_once('/')
@@ -281,11 +360,13 @@ impl CommandBus {
                     }));
                 }
                 "pr_list" => {
-                    let repo_id = req.repo_id.as_deref().map(str::trim).unwrap_or("");
-                    let url = if repo_id.is_empty() {
-                        format!("{base}/v1/channel/git/merge-requests")
-                    } else {
-                        format!("{base}/v1/channel/git/merge-requests?repo_id={repo_id}")
+                    let repo_id = match req.repo_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(raw) => Some(validate_git_url_id("repo_id", raw)?),
+                        None => None,
+                    };
+                    let url = match repo_id {
+                        None => format!("{base}/v1/channel/git/merge-requests"),
+                        Some(id) => format!("{base}/v1/channel/git/merge-requests?repo_id={id}"),
                     };
                     let resp = client.get(&url).bearer_auth(tok).send().await.map_err(|e| {
                         git_err(ErrorCode::EnvUnavailable, format!("查询频道 MR 列表失败: {e}"))
@@ -305,30 +386,29 @@ impl CommandBus {
                     }));
                 }
                 "pr_create" => {
-                    let repo_id = req
+                    let repo_id_raw = req
                         .repo_id
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| git_err(ErrorCode::InvalidParams, "pr_create 需要 repo_id"))?;
+                    let repo_id = validate_git_url_id("repo_id", repo_id_raw)?;
                     let title = req
                         .pr_title
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| git_err(ErrorCode::InvalidParams, "pr_create 需要 pr_title"))?;
-                    let source_branch = req
+                    let source_branch_raw = req
                         .branch
                         .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| !s.trim().is_empty())
                         .ok_or_else(|| git_err(ErrorCode::InvalidParams, "pr_create 需要源分支 branch"))?;
-                    let target_branch = req
-                        .target_branch
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("main");
+                    let source_branch = validate_git_branch_name(source_branch_raw)?;
+                    let target_branch = match req.target_branch.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(raw) => validate_git_branch_name(raw)?,
+                        None => "main".to_string(),
+                    };
                     let mut create_body = json!({
                         "repo_id": repo_id,
                         "title": title,
@@ -382,12 +462,13 @@ impl CommandBus {
                     }));
                 }
                 "pr_merge" => {
-                    let mr_id = req
+                    let mr_id_raw = req
                         .pr_id
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| git_err(ErrorCode::InvalidParams, "pr_merge 需要 pr_id / mr_id"))?;
+                    let mr_id = validate_git_url_id("mr_id", mr_id_raw)?;
                     let mut approve_body = json!({
                         "approve": true,
                         "execute_merge": req.execute_merge.unwrap_or(true),
@@ -498,12 +579,19 @@ impl CommandBus {
                 }
                 _ => {
                     // clone | fetch | push | branch_list
-                    let repo_id = req
+                    let repo_id_raw = req
                         .repo_id
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| git_err(ErrorCode::InvalidParams, format!("{action} 在频道空间需要 repo_id")))?;
+                    let repo_id = validate_git_url_id("repo_id", repo_id_raw)?;
+                    if let Some(raw_branch) = req.branch.as_deref().filter(|s| !s.is_empty()) {
+                        validate_git_branch_name(raw_branch)?;
+                    }
+                    if let Some(raw_url) = req.repo_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                        validate_git_repo_url(raw_url)?;
+                    }
                     let resp = client
                         .post(format!("{base}/v1/channel/git/proxy/operate"))
                         .bearer_auth(tok)
@@ -530,6 +618,9 @@ impl CommandBus {
                         .or_else(|| req.repo_url.as_deref().map(str::trim).filter(|s| !s.is_empty()))
                         .map(strip_url_userinfo)
                         .unwrap_or_default();
+                    if !clean_remote.is_empty() {
+                        validate_git_repo_url(&clean_remote)?;
+                    }
 
                     let mut local_output = None;
                     let mut branches: Option<Vec<String>> = None;
@@ -659,15 +750,22 @@ impl CommandBus {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| git_err(ErrorCode::InvalidParams, "clone 需要 repo_url"))?;
+                let validated_url = validate_git_repo_url(raw_url)?;
                 let local_dir = req
                     .local_dir
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| git_err(ErrorCode::InvalidParams, "clone 需要 local_dir"))?;
-                let clean_url = strip_url_userinfo(raw_url);
+                if local_dir.starts_with('-') {
+                    return Err(git_err(
+                        ErrorCode::ValidationFailed,
+                        format!("非法的克隆目标目录（禁止以 `-` 开头）: `{local_dir}`"),
+                    ));
+                }
+                let clean_url = strip_url_userinfo(&validated_url);
                 let out = run_local_git_with_ephemeral_token(
-                    &["clone", &clean_url, local_dir],
+                    &["clone", "--", &clean_url, local_dir],
                     None,
                     token.as_deref(),
                     username,
@@ -712,9 +810,12 @@ impl CommandBus {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| git_err(ErrorCode::InvalidParams, "push 需要 local_dir"))?;
-                let branch = req.branch.as_deref().unwrap_or("HEAD");
+                let branch = match req.branch.as_deref() {
+                    Some(raw) => validate_git_branch_name(raw)?,
+                    None => "HEAD".to_string(),
+                };
                 let out = run_local_git_with_ephemeral_token(
-                    &["push", "origin", branch],
+                    &["push", "origin", &branch],
                     Some(Path::new(local_dir)),
                     token.as_deref(),
                     username,
@@ -785,12 +886,12 @@ impl CommandBus {
                     )
                 })?;
                 let client = build_git_http_client()?;
-                let repo_slug = req
+                let repo_slug_raw = req
                     .repo_id
                     .as_deref()
                     .or(req.repo_url.as_deref())
-                    .unwrap_or("owner/repo")
-                    .trim_end_matches(".git");
+                    .unwrap_or("owner/repo");
+                let repo_slug = validate_personal_repo_slug(repo_slug_raw)?;
                 let endpoint = format!("{}/repos/{repo_slug}/pulls", api_base.trim_end_matches('/'));
                 match action {
                     "pr_list" => {
@@ -843,7 +944,8 @@ impl CommandBus {
                         }))
                     }
                     _ => {
-                        let pr_id = req.pr_id.as_deref().unwrap_or("1").trim();
+                        let pr_id_raw = req.pr_id.as_deref().unwrap_or("1").trim();
+                        let pr_id = validate_git_url_id("pr_id", pr_id_raw)?;
                         let merge_url = format!("{endpoint}/{pr_id}/merge");
                         let resp = client
                             .put(&merge_url)
@@ -1050,6 +1152,63 @@ mod tests {
             strip_url_userinfo("https://github.com/org/repo.git"),
             "https://github.com/org/repo.git"
         );
+    }
+
+    #[test]
+    fn p1_3_git_validators_reject_flag_injection_remote_helpers_bad_branches_and_url_traversal() {
+        // repo_url validation
+        assert!(validate_git_repo_url("https://github.com/org/repo.git").is_ok());
+        assert!(validate_git_repo_url("/tmp/local-bare.git").is_ok());
+        for bad_url in [
+            "-u",
+            "--upload-pack=sh -c id",
+            "ext::sh -c touch% /tmp/pwned",
+            "EXT::sh -c id",
+            "file::/etc/passwd",
+            "FILE::/tmp/repo",
+            "",
+        ] {
+            assert!(
+                validate_git_repo_url(bad_url).is_err(),
+                "must reject dangerous repo_url `{bad_url}`"
+            );
+        }
+
+        // branch validation
+        assert!(validate_git_branch_name("main").is_ok());
+        assert!(validate_git_branch_name("feat/phase-2d").is_ok());
+        for bad_branch in [
+            "-f",
+            "--force",
+            "main --delete",
+            "feat/a\nb",
+            "feat/a\tb",
+            " leading-space",
+            "",
+        ] {
+            assert!(
+                validate_git_branch_name(bad_branch).is_err(),
+                "must reject dangerous branch `{bad_branch}`"
+            );
+        }
+
+        // mr_id / repo_id URL segment validation
+        assert!(validate_git_url_id("mr_id", "mr_101").is_ok());
+        assert!(validate_git_url_id("repo_id", "repo-1_prod").is_ok());
+        for bad_id in [
+            "../admin",
+            "mr_1/../other",
+            "mr/1",
+            "mr_1?approve=true",
+            "mr_1#frag",
+            "repo_1&extra=1",
+            "",
+        ] {
+            assert!(
+                validate_git_url_id("mr_id", bad_id).is_err(),
+                "must reject dangerous URL id `{bad_id}`"
+            );
+        }
     }
 
     #[tokio::test]

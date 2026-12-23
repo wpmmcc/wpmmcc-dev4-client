@@ -221,7 +221,7 @@ export default function TopBar({
         title={t("topbarWorkspaceSwitcherAria")}
         value={currentWs.workspace_id}
         onChange={(e) => onSwitchWorkspace?.(e.target.value)}
-        className="max-w-[210px] truncate rounded-lg border border-ink-200 bg-ink-50 px-2 py-1 text-xs font-medium text-ink-900 focus:border-accent focus:bg-white focus:outline-none"
+        className="max-w-[140px] truncate rounded-lg border border-ink-200 bg-ink-50 px-2 py-1 text-xs font-medium text-ink-900 focus:border-accent focus:bg-white focus:outline-none xl:max-w-[210px]"
       >
         {resolvedWorkspaces.map((ws) => {
           const label =
@@ -281,7 +281,7 @@ export default function TopBar({
   const renderInPlaceSearch = (compact = false) => (
     <div
       ref={searchBoxRef}
-      className={`relative ml-auto hidden md:flex items-center gap-1.5`}
+      className="relative ml-auto hidden xl:flex items-center gap-1.5"
     >
       <form
         onSubmit={(e) => {
@@ -458,7 +458,7 @@ export default function TopBar({
                       >
                         <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-ink-500">
                           <span>{t(SEARCH_GROUP_LABEL_KEY[group.object_type])}</span>
-                          <span className="rounded bg-ink-100 px-1.5 py-0.2 font-mono">
+                          <span className="rounded bg-ink-100 px-1.5 py-0.5 font-mono">
                             {group.hits.length}
                           </span>
                         </div>

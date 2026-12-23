@@ -325,7 +325,7 @@ export default function AppChrome({
           ))}
         </nav>
 
-        <aside className="flex w-[248px] shrink-0 flex-col overflow-hidden border-r border-ink-200 bg-white">
+        <aside className="flex w-[216px] shrink-0 flex-col overflow-hidden border-r border-ink-200 bg-white xl:w-[248px]">
           {sidePanel}
         </aside>
 

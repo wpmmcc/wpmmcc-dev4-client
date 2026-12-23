@@ -294,13 +294,29 @@ pub fn decrypt_wpmbak1_passphrase(
     decrypt_wpmbak1_with_dek(data, &dek)
 }
 
+/// Maximum pre-allocation cap for `WPMBAK1` plaintext buffer before AEAD verification.
+const MAX_WPMBAK1_INITIAL_ALLOC_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Decrypt and verify `WPMBAK1` payload using an unwrapped 256-bit DEK.
 pub fn decrypt_wpmbak1_with_dek(
     data: &[u8],
     dek: &[u8; 32],
 ) -> Result<(Vec<u8>, BackupEncryptionMeta), CommandError> {
     let (meta, mut cursor) = parse_wpmbak1_header(data)?;
-    let mut plaintext = Vec::with_capacity(meta.plaintext_bytes as usize);
+    let remaining_bytes = data.len().saturating_sub(cursor) as u64;
+    // ChaCha20-Poly1305 is 1:1 with plaintext plus 32 bytes per chunk frame (4 len + 12 nonce + 16 tag),
+    // so an honest header can never declare more plaintext bytes or chunk overhead than remaining bytes.
+    if meta.plaintext_bytes > remaining_bytes
+        || u64::from(meta.chunk_count).saturating_mul(32) > remaining_bytes
+    {
+        return Err(err_validation(format!(
+            "WPMBAK1 加密头声明的长度越界：plaintext_bytes={}, chunk_count={}, 剩余密文 {} 字节",
+            meta.plaintext_bytes, meta.chunk_count, remaining_bytes
+        )));
+    }
+    let mut plaintext = Vec::with_capacity(
+        meta.plaintext_bytes.min(MAX_WPMBAK1_INITIAL_ALLOC_BYTES) as usize,
+    );
 
     for idx in 0..meta.chunk_count {
         if cursor + 4 > data.len() {
@@ -1966,13 +1982,18 @@ impl CommandBus {
             .map_err(|e| err_io(format!("读取备份条目失败: {e}")))?
         {
             let mut entry = entry_res.map_err(|e| err_io(format!("损坏的备份条目: {e}")))?;
+            let entry_type = entry.header().entry_type();
             let rel_path = entry
                 .path()
                 .map_err(|e| err_io(format!("非法备份路径: {e}")))?
                 .into_owned();
+            validate_restore_tar_entry(entry_type, &rel_path)?;
             let rel_str = rel_path.to_string_lossy().to_string();
-            if rel_str.contains("..") || rel_path.is_absolute() {
-                return Err(err_bad(format!("拦截备份包路径越界条目: {rel_str}")));
+            if entry_type.is_dir() {
+                let dest_dir = restore_root.join(&rel_path);
+                fs::create_dir_all(&dest_dir)
+                    .map_err(|e| err_io(format!("创建还原目录 `{}` 失败: {e}", dest_dir.display())))?;
+                continue;
             }
             if rec.scope == "application" && rel_str.ends_with("backups-ledger.json") {
                 continue;
@@ -2003,6 +2024,34 @@ impl CommandBus {
         };
         Ok((report, encryption_format, decrypted))
     }
+}
+
+fn validate_restore_tar_entry(
+    entry_type: tar::EntryType,
+    rel_path: &Path,
+) -> Result<(), CommandError> {
+    if !entry_type.is_file() && !entry_type.is_dir() {
+        return Err(err_bad(format!(
+            "拦截备份包非法条目类型（禁止符号链接/硬链接/特殊设备）: {:?}",
+            entry_type
+        )));
+    }
+    let rel_str = rel_path.to_string_lossy();
+    if rel_str.contains("..")
+        || rel_str.contains('\\')
+        || rel_path.is_absolute()
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err(err_bad(format!("拦截备份包路径越界条目: {rel_str}")));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2454,5 +2503,58 @@ mod tests {
         assert!(!bus.v2_store_dir_for_ws(&ws_id).unwrap().join("backup-plans.json").exists());
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn p1_5_wpmbak1_rejects_absurd_plaintext_bytes_without_oom_or_panic() {
+        let dek = [0x42u8; 32];
+        let crafted_meta = BackupEncryptionMeta {
+            magic: "WPMBAK1".to_string(),
+            cipher: "chacha20_poly1305".to_string(),
+            key_wrap_kind: "pbkdf2_hmac_sha256".to_string(),
+            key_id: None,
+            chunk_size_bytes: WPMBAK1_CHUNK_SIZE as u32,
+            chunk_count: 1,
+            salt_b64: BASE64_STANDARD.encode([1u8; 16]),
+            wrapped_dek_b64: BASE64_STANDARD.encode([2u8; 48]),
+            dek_nonce_b64: BASE64_STANDARD.encode([3u8; 12]),
+            plaintext_sha256: "0".repeat(64),
+            plaintext_bytes: u64::MAX,
+        };
+        let meta_json = serde_json::to_vec(&crafted_meta).unwrap();
+        let meta_len = u32::try_from(meta_json.len()).unwrap();
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(WPMBAK1_MAGIC);
+        crafted.extend_from_slice(&meta_len.to_be_bytes());
+        crafted.extend_from_slice(&meta_json);
+        crafted.extend_from_slice(&[0u8; 40]);
+
+        let err = decrypt_wpmbak1_with_dek(&crafted, &dek)
+            .expect_err("crafted plaintext_bytes = u64::MAX must return clean Err without panic");
+        assert_eq!(err.code, ErrorCode::ValidationFailed);
+    }
+
+    #[test]
+    fn p1_5_restore_tar_validator_rejects_symlinks_hardlinks_parent_traversal_and_backslashes() {
+        assert!(validate_restore_tar_entry(tar::EntryType::Regular, Path::new("dir/file.txt")).is_ok());
+        assert!(validate_restore_tar_entry(tar::EntryType::Directory, Path::new("dir")).is_ok());
+
+        for bad_type in [
+            tar::EntryType::Symlink,
+            tar::EntryType::Link,
+            tar::EntryType::Fifo,
+            tar::EntryType::Char,
+            tar::EntryType::Block,
+        ] {
+            let err = validate_restore_tar_entry(bad_type, Path::new("evil"))
+                .expect_err(&format!("must reject tar entry type {bad_type:?}"));
+            assert_eq!(err.code, ErrorCode::InvalidParams);
+        }
+
+        for bad_path in ["../escape.txt", "a/../../escape.txt", r"a\b\evil.txt", "/etc/passwd"] {
+            let err = validate_restore_tar_entry(tar::EntryType::Regular, Path::new(bad_path))
+                .expect_err(&format!("must reject dangerous tar path {bad_path}"));
+            assert_eq!(err.code, ErrorCode::InvalidParams);
+        }
     }
 }

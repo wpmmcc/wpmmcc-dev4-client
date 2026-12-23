@@ -4,7 +4,9 @@
 pub mod shell_log;
 
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+#[cfg(any(test, debug_assertions, feature = "ui-bridge"))]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex as StdMutex, RwLock as StdRwLock,
     atomic::{AtomicBool, Ordering},
@@ -12,13 +14,20 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use axum::{
-    Json, Router,
-    body::Bytes,
-    extract::{Path as AxumPath, Query, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    middleware::{self, Next},
+    Router,
+    extract::{Path as AxumPath, Query, State},
+    http::{HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::get,
+};
+#[cfg(any(test, debug_assertions, feature = "ui-bridge"))]
+use axum::{
+    Json,
+    body::Bytes,
+    extract::Request,
+    http::HeaderMap,
+    middleware::{self, Next},
+    routing::post,
 };
 use base64::{
     Engine as _,
@@ -4224,14 +4233,18 @@ async fn forward_bus_events<F>(
     }
 }
 
-struct UiBridgeState {
-    owner: OwnerManager,
-    profile_info: Arc<StdRwLock<ProfileRuntimeInfo>>,
-    shell_logger: DesktopShellLogger,
-    daemon_addr: Option<String>,
-    session_token: String,
-    dist_dir: Option<PathBuf>,
-}
+#[cfg(any(test, debug_assertions, feature = "ui-bridge"))]
+mod ui_bridge_support {
+    use super::*;
+
+    pub(super) struct UiBridgeState {
+        pub(super) owner: OwnerManager,
+        pub(super) profile_info: Arc<StdRwLock<ProfileRuntimeInfo>>,
+        pub(super) shell_logger: DesktopShellLogger,
+        pub(super) daemon_addr: Option<String>,
+        pub(super) session_token: String,
+        pub(super) dist_dir: Option<PathBuf>,
+    }
 
 #[derive(Debug, serde::Deserialize)]
 struct UiDispatchBody {
@@ -4308,7 +4321,7 @@ struct UiCancelOperationBody {
     operation_id: String,
 }
 
-fn is_loopback_listen_addr(listen_addr: &str) -> bool {
+pub(super) fn is_loopback_listen_addr(listen_addr: &str) -> bool {
     let trimmed = listen_addr.trim();
     (trimmed.starts_with("127.0.0.1:") || trimmed.starts_with("localhost:"))
         && trimmed
@@ -4317,7 +4330,7 @@ fn is_loopback_listen_addr(listen_addr: &str) -> bool {
             .is_some()
 }
 
-fn resolve_desktop_dist_dir() -> Option<PathBuf> {
+pub(super) fn resolve_desktop_dist_dir() -> Option<PathBuf> {
     let manifest_dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dist");
     if manifest_dist.join("index.html").is_file() {
         return Some(manifest_dist);
@@ -4335,7 +4348,7 @@ fn resolve_desktop_dist_dir() -> Option<PathBuf> {
     None
 }
 
-fn render_bridge_index_html(dist_dir: Option<&Path>, token: &str) -> String {
+pub(super) fn render_bridge_index_html(dist_dir: Option<&Path>, token: &str) -> String {
     let payload = serde_json::json!({ "token": token }).to_string();
     let script_tag = format!("<script>window.__WPMMCC_UI_BRIDGE__={payload};</script>");
     if let Some(dir) = dist_dir
@@ -4363,7 +4376,7 @@ fn render_bridge_index_html(dist_dir: Option<&Path>, token: &str) -> String {
     )
 }
 
-fn content_type_for_path(path: &Path) -> &'static str {
+pub(super) fn content_type_for_path(path: &Path) -> &'static str {
     match path
         .extension()
         .and_then(|e| e.to_str())
@@ -4382,7 +4395,7 @@ fn content_type_for_path(path: &Path) -> &'static str {
     }
 }
 
-fn serve_dist_file(dist_dir: Option<&Path>, rel_path: &str) -> Response {
+pub(super) fn serve_dist_file(dist_dir: Option<&Path>, rel_path: &str) -> Response {
     let Some(base_dir) = dist_dir else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -4426,7 +4439,7 @@ fn serve_dist_file(dist_dir: Option<&Path>, rel_path: &str) -> Response {
     resp
 }
 
-fn verify_ui_token(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode> {
+pub(super) fn verify_ui_token(headers: &HeaderMap, expected: &str) -> Result<(), StatusCode> {
     if expected.is_empty() {
         return Err(StatusCode::UNAUTHORIZED);
     }
@@ -4895,7 +4908,7 @@ async fn ui_bridge_issue_l3_ticket(
     }
 }
 
-fn build_ui_bridge_router(state: Arc<UiBridgeState>) -> Router {
+pub(super) fn build_ui_bridge_router(state: Arc<UiBridgeState>) -> Router {
     let authed_api = Router::new()
         .route("/api/ui/profile-info", get(ui_bridge_profile_info))
         .route("/api/ui/owner/status", get(ui_bridge_owner_status))
@@ -4945,7 +4958,7 @@ fn build_ui_bridge_router(state: Arc<UiBridgeState>) -> Router {
         .with_state(state)
 }
 
-async fn ui_bridge_shutdown_signal() {
+pub(super) async fn ui_bridge_shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -4969,6 +4982,17 @@ async fn ui_bridge_shutdown_signal() {
         _ = terminate => {},
     }
 }
+} // mod ui_bridge_support
+
+#[cfg(any(test, debug_assertions, feature = "ui-bridge"))]
+use ui_bridge_support::{
+    UiBridgeState, build_ui_bridge_router, is_loopback_listen_addr, resolve_desktop_dist_dir,
+    ui_bridge_shutdown_signal,
+};
+#[cfg(test)]
+use ui_bridge_support::{
+    content_type_for_path, render_bridge_index_html, serve_dist_file, verify_ui_token,
+};
 
 /// Headless loopback HTTP UI bridge mode (`--ui-bridge 127.0.0.1:<port>`).
 /// Serves built desktop UI assets with an injected session token and exposes
@@ -4997,6 +5021,7 @@ fn stage_bundled_binaries_with_diagnostics(
     }
 }
 
+#[cfg(any(test, debug_assertions, feature = "ui-bridge"))]
 pub fn run_ui_bridge(profile: Option<&str>, listen_addr: &str) -> i32 {
     let trimmed_addr = listen_addr.trim();
     if !is_loopback_listen_addr(trimmed_addr) {
@@ -5094,6 +5119,15 @@ pub fn run_ui_bridge(profile: Option<&str>, listen_addr: &str) -> i32 {
             }
         }
     })
+}
+
+#[cfg(not(any(test, debug_assertions, feature = "ui-bridge")))]
+pub fn run_ui_bridge(_profile: Option<&str>, _listen_addr: &str) -> i32 {
+    eprintln!(
+        "error: this wpmmcc-desktop build does not include the `ui-bridge` feature; \
+         rebuild with `--features ui-bridge` (or use a debug build) to run --ui-bridge"
+    );
+    2
 }
 
 /// Non-GUI smoke verification used by CI installer lifecycle pipelines (`--smoke-test`).

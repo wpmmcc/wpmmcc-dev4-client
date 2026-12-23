@@ -666,7 +666,13 @@ export default function HomeView({
 
           <button
             type="button"
-            onClick={() => onGoGlobal("settings")}
+            onClick={() => {
+              if (onNavigateSetupAction) {
+                onNavigateSetupAction("machine:hardware");
+              } else {
+                onGoGlobal("settings");
+              }
+            }}
             className="rounded-2xl border border-ink-200 bg-white p-4 text-left shadow-sm transition hover:border-accent/40 hover:bg-ink-50/40"
           >
             <div className="flex items-center gap-2 text-xs font-semibold text-ink-900">

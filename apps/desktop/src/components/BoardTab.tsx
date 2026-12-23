@@ -261,6 +261,8 @@ export default function BoardTab({
   const [cards, setCards] = useState<BoardCardDto[]>(initialCards ?? []);
   const [agentRuns, setAgentRuns] = useState<AgentRunRecordDto[]>(initialAgentRuns ?? []);
   const [newTitle, setNewTitle] = useState("");
+  const [addingCard, setAddingCard] = useState(false);
+  const addingCardRef = useRef(false);
   const [advisory, setAdvisory] = useState<string | null>(null);
   const [boardError, setBoardError] = useState<string | null>(null);
   const [togglingKey, setTogglingKey] = useState<string | null>(null);
@@ -399,22 +401,31 @@ export default function BoardTab({
   }, [projectDir, refreshToken]);
 
   const handleAddCard = async () => {
-    if (!newTitle.trim()) return;
+    if (!newTitle.trim() || addingCardRef.current) return;
     const targetDir = projectDir;
+    addingCardRef.current = true;
+    setAddingCard(true);
     setBoardError(null);
-    const res = await dispatch(targetDir, {
-      command: "board_upsert",
-      params: { card_id: null, title: newTitle.trim(), column: "todo", note: null },
-    });
-    if (activeProjectRef.current !== targetDir) return;
-    if (!res.ok) {
-      const formatted = formatBoardErrorMessage(res.error, t("boardCreateCardFail"), t);
-      setBoardError(formatted.message);
-    } else if (res.advisory_warnings.length > 0) {
-      setAdvisory(res.advisory_warnings.map((w) => w.message).join(lang === "en" ? "; " : "; "));
+    try {
+      const res = await dispatch(targetDir, {
+        command: "board_upsert",
+        params: { card_id: null, title: newTitle.trim(), column: "todo", note: null },
+      });
+      if (activeProjectRef.current !== targetDir) return;
+      if (!res.ok) {
+        const formatted = formatBoardErrorMessage(res.error, t("boardCreateCardFail"), t);
+        setBoardError(formatted.message);
+        return;
+      }
+      if (res.advisory_warnings.length > 0) {
+        setAdvisory(res.advisory_warnings.map((w) => w.message).join(lang === "en" ? "; " : "; "));
+      }
+      setNewTitle("");
+      await loadCards(targetDir);
+    } finally {
+      addingCardRef.current = false;
+      setAddingCard(false);
     }
-    setNewTitle("");
-    await loadCards(targetDir);
   };
 
   const handleReleaseLease = async (card: BoardCardDto) => {
@@ -758,8 +769,10 @@ export default function BoardTab({
             className="flex-1 rounded-lg border border-slate-200 px-3 py-1.5 text-sm"
           />
           <button
+            type="button"
+            disabled={addingCard}
             onClick={() => void handleAddCard()}
-            className="flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800"
+            className="flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
           >
             <Plus className="h-3.5 w-3.5" /> {t("boardAddCardBtn")}
           </button>

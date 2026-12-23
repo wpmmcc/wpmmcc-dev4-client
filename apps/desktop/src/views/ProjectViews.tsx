@@ -108,6 +108,7 @@ export default function ProjectViews({
 
       {(view === "overview" || view === "board" || view === "issues") && (
         <AdeProjectBar
+          key={projectDir}
           projectDir={projectDir}
           activeProject={activeProject}
           refreshToken={refreshToken}
@@ -117,6 +118,7 @@ export default function ProjectViews({
       {view === "overview" && (
         <>
           <AssociatedResourcesPanel
+            key={projectDir}
             projectDir={projectDir}
             projectId={activeProject?.project_id}
             refreshToken={refreshToken}
@@ -161,6 +163,7 @@ export default function ProjectViews({
       {view === "resources" && (
         <div className="space-y-4" data-testid="project-resources-view">
           <AssociatedResourcesPanel
+            key={projectDir}
             projectDir={projectDir}
             projectId={activeProject?.project_id}
             refreshToken={refreshToken}
@@ -171,6 +174,7 @@ export default function ProjectViews({
             onGoMachine={onGoMachine}
           />
           <AssociationMappingPanel
+            key={projectDir}
             projectDir={projectDir}
             refreshToken={refreshToken}
             onGoServers={() => onGoGlobal("servers")}

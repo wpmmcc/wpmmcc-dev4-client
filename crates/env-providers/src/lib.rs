@@ -350,10 +350,10 @@ fn redact_secrets_with_depth(input: &str, depth: usize) -> String {
                 .unwrap(),
                 "${1}${2}=***REDACTED***",
             ),
-            // JSON string fields
+            // JSON string fields (supports compound secret key names and escaped quotes `\"` in values)
             (
                 Regex::new(
-                    r#"(?i)"(password|passwd|passphrase|secret|api_key|apikey|api_secret|access_token|refresh_token|auth_token|id_token|session_token|webhook_token|bearer_token|csrf_token|token|jwt|client_secret|client_key|private_key|ssh_privkey|ssh_passphrase|ssh_password|panel_api_token|cookie|set-cookie|set_cookie|authorization)"\s*:\s*"[^"]+""#,
+                    r#"(?i)"([A-Za-z0-9_-]*(?:pass|secret|token|privkey|private_key|api_key|apikey|ssh_key|cred|cookie|oauth_code|invite_code|authorization|jwt|client_key)[A-Za-z0-9_-]*)"\s*:\s*"(?:\\.|[^"\\])+""#,
                 )
                 .unwrap(),
                 "\"$1\":\"***REDACTED***\"",
@@ -361,7 +361,7 @@ fn redact_secrets_with_depth(input: &str, depth: usize) -> String {
             // Fallback for bare/truncated JSON-escaped fields without outer enclosing quotes
             (
                 Regex::new(
-                    r#"(?i)\\"(password|passwd|passphrase|secret|api_key|apikey|api_secret|access_token|refresh_token|auth_token|id_token|session_token|webhook_token|bearer_token|csrf_token|token|jwt|client_secret|client_key|private_key|ssh_privkey|ssh_passphrase|ssh_password|panel_api_token|cookie|set-cookie|set_cookie|authorization)\\"\s*:\s*\\"[^"\\]+\\""#,
+                    r#"(?i)\\"([A-Za-z0-9_-]*(?:pass|secret|token|privkey|private_key|api_key|apikey|ssh_key|cred|cookie|oauth_code|invite_code|authorization|jwt|client_key)[A-Za-z0-9_-]*)\\"\s*:\s*\\"(?:\\\\.|[^"\\])+\\""#,
                 )
                 .unwrap(),
                 "\\\"$1\\\":\\\"***REDACTED***\\\"",

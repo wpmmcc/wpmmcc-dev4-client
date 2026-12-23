@@ -16991,6 +16991,79 @@ fn extract_member_pubkeys_and_rotation(
     }
 }
 
+fn is_sensitive_json_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    const SENSITIVE_SUBSTRINGS: &[&str] = &[
+        "pass",
+        "secret",
+        "token",
+        "privkey",
+        "private_key",
+        "api_key",
+        "apikey",
+        "ssh_key",
+        "cred",
+        "cookie",
+        "oauth_code",
+        "invite_code",
+        "authorization",
+    ];
+    SENSITIVE_SUBSTRINGS
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn scrub_all_secret_leaves(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::String(s) if !s.is_empty() => {
+            *val = serde_json::Value::String("***REDACTED***".to_string());
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                scrub_all_secret_leaves(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                scrub_all_secret_leaves(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scrub_secret_json_value(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if is_sensitive_json_key(k) {
+                    match v {
+                        serde_json::Value::Null | serde_json::Value::Bool(_) => {}
+                        serde_json::Value::String(s) if s.is_empty() => {}
+                        serde_json::Value::String(_) => {
+                            *v = serde_json::Value::String("***REDACTED***".to_string());
+                        }
+                        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                            scrub_all_secret_leaves(v);
+                        }
+                        _ => {
+                            *v = serde_json::Value::String("***REDACTED***".to_string());
+                        }
+                    }
+                } else {
+                    scrub_secret_json_value(v);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                scrub_secret_json_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn redact_request_json_for_queue(req: &CommandRequest) -> String {
     let mut cloned = req.clone();
     match &mut cloned {
@@ -17047,7 +17120,13 @@ fn redact_request_json_for_queue(req: &CommandRequest) -> String {
         }
         _ => {}
     }
-    serde_json::to_string(&cloned).unwrap_or_default()
+    match serde_json::to_value(&cloned) {
+        Ok(mut val) => {
+            scrub_secret_json_value(&mut val);
+            serde_json::to_string(&val).unwrap_or_default()
+        }
+        Err(_) => String::new(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36679,6 +36758,225 @@ compose_service = "db"
         }
 
         srv_task.abort();
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn p0_2_recursive_secret_scrubber_redacts_queue_and_audit_logs_including_escaped_quotes() {
+        use wpmmcc_protocol::{
+            BackupPlanRunReq, BackupPlanUpsertReq, BackupProviderKind, ByoModelConfigUpsertReq,
+            DataConnectionConnectReq, GlobalIntegrationsSaveInput,
+        };
+        let sentinels = [
+            "SENTINEL_VAULT_OLD_PASS\"QUOTE_01",
+            "SENTINEL_VAULT_NEW_PASS\"QUOTE_02",
+            "SENTINEL_VAULT_UNLOCK\"QUOTE_03",
+            "SENTINEL_OSS_SECRET\"QUOTE_04",
+            "SENTINEL_R2_SECRET\"QUOTE_05",
+            "SENTINEL_CF_TUNNEL_TOK\"QUOTE_06",
+            "SENTINEL_GIT_PAT_TOK\"QUOTE_07",
+            "SENTINEL_DATACONN_TOK\"QUOTE_08",
+            "SENTINEL_OAUTH_CODE\"QUOTE_09",
+            "SENTINEL_OAUTH_VERIFIER\"QUOTE_10",
+            "SENTINEL_BYO_API_KEY\"QUOTE_11",
+            "SENTINEL_BACKUP_SK\"QUOTE_12",
+            "SENTINEL_BACKUP_PLAN_PASS\"QUOTE_13",
+            "SENTINEL_BACKUP_RUN_PASS\"QUOTE_14",
+            "SENTINEL_BACKUP_RESTORE_PASS\"QUOTE_15",
+            "SENTINEL_SERVER_SSH_PW\"QUOTE_16",
+            "SENTINEL_SERVER_SSH_PRIVKEY\"QUOTE_17",
+        ];
+
+        let requests: Vec<CommandRequest> = vec![
+            CommandRequest::VaultSetMasterPassword {
+                current_passphrase: Some(sentinels[0].to_string()),
+                new_passphrase: sentinels[1].to_string(),
+                idle_lock_secs: Some(300),
+            },
+            CommandRequest::VaultUnlock {
+                passphrase: sentinels[2].to_string(),
+                idle_lock_secs: Some(300),
+            },
+            CommandRequest::IntegrationsSave {
+                input: GlobalIntegrationsSaveInput {
+                    oss_secret_key: Some(sentinels[3].to_string()),
+                    r2_secret_key: Some(sentinels[4].to_string()),
+                    cf_tunnel_token: Some(sentinels[5].to_string()),
+                    git_token: Some(sentinels[6].to_string()),
+                    ..Default::default()
+                },
+            },
+            CommandRequest::DataConnectionConnect {
+                req: DataConnectionConnectReq {
+                    workspace_id: "personal".into(),
+                    platform_id: "notion".into(),
+                    app_name: "Notion".into(),
+                    transport_kind: "official_remote_http".into(),
+                    auth_mode: "bearer_token".into(),
+                    endpoint_url: Some("https://api.notion.com".into()),
+                    token_or_secret: Some(sentinels[7].to_string()),
+                    oauth_code: Some(sentinels[8].to_string()),
+                    oauth_state: Some("state_ok".into()),
+                    oauth_code_verifier: Some(sentinels[9].to_string()),
+                    target_host_id: None,
+                    container_image: None,
+                    org_connection_id: None,
+                    granted_scopes: None,
+                },
+            },
+            CommandRequest::ByoModelConfigUpsert {
+                req: ByoModelConfigUpsertReq {
+                    config_id: None,
+                    name: "MyModel".into(),
+                    provider_kind: "openai".into(),
+                    base_url: "https://api.openai.com/v1".into(),
+                    model: "gpt-4o".into(),
+                    api_key: Some(sentinels[10].to_string()),
+                    workspace_id: Some("personal".into()),
+                },
+            },
+            CommandRequest::BackupPlanUpsert {
+                req: BackupPlanUpsertReq {
+                    plan_id: None,
+                    workspace_id: "personal".into(),
+                    name: "Daily".into(),
+                    scope: "project".into(),
+                    target_id: None,
+                    project_dir: None,
+                    target_provider: BackupProviderKind::S3,
+                    addressing_style: Some("path_style".into()),
+                    endpoint: Some("https://s3.example.com".into()),
+                    bucket_or_root: Some("bucket".into()),
+                    region: Some("us-east-1".into()),
+                    prefix: None,
+                    access_key_or_user: Some("ak_public".into()),
+                    secret_key_or_password: Some(sentinels[11].to_string()),
+                    encryption_passphrase: Some(sentinels[12].to_string()),
+                    schedule_cron: None,
+                    retention_count: Some(5),
+                    encrypt: true,
+                    enabled: true,
+                    storage_mode: None,
+                },
+            },
+            CommandRequest::BackupPlanRun {
+                req: BackupPlanRunReq {
+                    workspace_id: "personal".into(),
+                    plan_id: "plan_1".into(),
+                    note: None,
+                    encryption_passphrase: Some(sentinels[13].to_string()),
+                },
+            },
+            CommandRequest::BackupRestore {
+                backup_id: "bak_1".into(),
+                target_dir: None,
+                prefer_remote_download: None,
+                passphrase: Some(sentinels[14].to_string()),
+            },
+            CommandRequest::ServerUpsert {
+                server_id: None,
+                name: "prod-1".into(),
+                host: "10.0.0.2".into(),
+                port: 22,
+                ssh_user: "root".into(),
+                auth_mode: "password".into(),
+                credential_ref: None,
+                runtime_kind: "docker".into(),
+                workspace_dir: None,
+                host_key_sha256: None,
+                ssh_password: Some(sentinels[15].to_string()),
+                ssh_privkey: Some(sentinels[16].to_string()),
+            },
+        ];
+
+        // 1. Verify redact_request_json_for_queue scrubs every sentinel (raw and JSON-escaped)
+        for req in &requests {
+            let redacted = redact_request_json_for_queue(req);
+            let double_redacted = redact_secrets(&redacted);
+            for s in &sentinels {
+                let prefix = s.split('"').next().unwrap();
+                let suffix = s.split('"').nth(1).unwrap();
+                assert!(
+                    !redacted.contains(prefix) && !redacted.contains(suffix),
+                    "sentinel `{s}` leaked in redact_request_json_for_queue for {}: {redacted}",
+                    req.command_id()
+                );
+                assert!(
+                    !double_redacted.contains(prefix) && !double_redacted.contains(suffix),
+                    "sentinel `{s}` leaked after redact_secrets for {}: {double_redacted}",
+                    req.command_id()
+                );
+            }
+        }
+
+        // 2. Verify end-to-end dispatch into command_audit_logs never persists plaintext secrets
+        let home = std::env::temp_dir().join(format!("wpmmcc-p02-audit-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&home).unwrap();
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(&home, Some("p02audit")));
+        let _ = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::VaultUnlock {
+                    passphrase: sentinels[2].to_string(),
+                    idle_lock_secs: Some(300),
+                },
+            )
+            .await;
+        let _ = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ByoModelConfigUpsert {
+                    req: ByoModelConfigUpsertReq {
+                        config_id: None,
+                        name: "AuditModel".into(),
+                        provider_kind: "openai".into(),
+                        base_url: "https://api.openai.com/v1".into(),
+                        model: "gpt-4o".into(),
+                        api_key: Some(sentinels[10].to_string()),
+                        workspace_id: Some("personal".into()),
+                    },
+                },
+            )
+            .await;
+        let _ = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ServerUpsert {
+                    server_id: None,
+                    name: "audit-srv".into(),
+                    host: "10.0.0.5".into(),
+                    port: 22,
+                    ssh_user: "ubuntu".into(),
+                    auth_mode: "password".into(),
+                    credential_ref: None,
+                    runtime_kind: "docker".into(),
+                    workspace_dir: None,
+                    host_key_sha256: None,
+                    ssh_password: Some(sentinels[15].to_string()),
+                    ssh_privkey: Some(sentinels[16].to_string()),
+                },
+            )
+            .await;
+
+        let audit_rows = bus.index().list_audit_logs(None, 50).unwrap();
+        assert!(!audit_rows.is_empty(), "expected audit log entries to be recorded");
+        let combined_audit: String = audit_rows
+            .iter()
+            .map(|r| r.detail_summary.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for s in [sentinels[2], sentinels[10], sentinels[15], sentinels[16]] {
+            let prefix = s.split('"').next().unwrap();
+            let suffix = s.split('"').nth(1).unwrap();
+            assert!(
+                !combined_audit.contains(prefix) && !combined_audit.contains(suffix),
+                "sentinel `{s}` leaked in command_audit_logs:\n{combined_audit}"
+            );
+        }
+
         let _ = fs::remove_dir_all(home);
     }
 }

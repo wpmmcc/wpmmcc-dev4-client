@@ -6044,7 +6044,7 @@ impl CommandRequest {
             Self::GitRepoOperate { req }
                 if matches!(
                     req.action.trim().to_ascii_lowercase().as_str(),
-                    "pr_merge" | "merge_approve" | "approve_merge"
+                    "pr_merge" | "pr.merge" | "merge_approve" | "approve_merge"
                 ) =>
             {
                 PermissionLevel::L3HumanOnly
@@ -8869,7 +8869,7 @@ mod tests {
         assert_eq!(git_clone.permission_level(), PermissionLevel::L2ControlledEnv);
         assert!(!git_clone.is_mcp_exposed());
 
-        for merge_action in ["pr_merge", "merge_approve", "approve_merge"] {
+        for merge_action in ["pr_merge", "pr.merge", "PR.MERGE", "merge_approve", "approve_merge"] {
             let git_merge = CommandRequest::GitRepoOperate {
                 req: GitRepoOperateReq {
                     workspace_id: "org_ws_1_1".into(),

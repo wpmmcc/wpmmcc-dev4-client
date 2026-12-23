@@ -2578,6 +2578,11 @@ async fn handle_owner_shutdown(State(state): State<OwnerState>, headers: HeaderM
     if let Err(err) = check_bearer_auth(&state, &headers) {
         return err.into_response();
     }
+    if state.owner_ui_secret.is_some()
+        && let Err(err) = check_ui_secret(&state, &headers)
+    {
+        return (StatusCode::FORBIDDEN, Json(err)).into_response();
+    }
     if state.bus.orchestrator.has_live_native_services().await {
         return (
             StatusCode::CONFLICT,
@@ -3431,11 +3436,15 @@ impl OwnerClient {
 
     pub async fn shutdown_if_idle(&self) -> Result<(), CommandError> {
         let url = format!("http://{}/v1/owner/shutdown", self.info.listen_addr);
-        let resp = self
+        let mut req = self
             .http
             .post(&url)
             .bearer_auth(&self.info.token)
-            .header(reqwest::header::CONNECTION, "close")
+            .header(reqwest::header::CONNECTION, "close");
+        if let Some(ref secret) = self.ui_secret {
+            req = req.header("X-Wpmmcc-Ui-Secret", secret);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| owner_unavailable(&format!("关闭 idle owner 失败: {e}")))?;
@@ -5058,6 +5067,67 @@ compose_file = "docker-compose.yml"
         );
 
         owner.shutdown().await;
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn p0_1_owner_shutdown_requires_ui_secret_when_configured() {
+        let home = temp_home("shutdown-ui-secret");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("shutdownuisecret"));
+        profile.ensure_dirs().unwrap();
+
+        let ui_secret = "gui-only-shutdown-secret-9988";
+        let mut owner = OwnerServer::start(profile.clone(), Some(ui_secret.to_string())).unwrap();
+        let info = owner.info().clone();
+        let wait_task = tokio::spawn(async move {
+            owner.wait_for_shutdown().await;
+        });
+
+        let http = build_owner_http_client(Duration::from_secs(2)).unwrap();
+        let shutdown_url = format!("http://{}/v1/owner/shutdown", info.listen_addr);
+
+        // 1. Missing X-Wpmmcc-Ui-Secret must be rejected with 403 Forbidden (CLI/MCP cannot evict GUI owner)
+        let resp_missing = http
+            .post(&shutdown_url)
+            .bearer_auth(&info.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp_missing.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "POST /v1/owner/shutdown without X-Wpmmcc-Ui-Secret must return 403 when owner_ui_secret is set"
+        );
+
+        // 2. Wrong X-Wpmmcc-Ui-Secret must also be rejected with 403 Forbidden
+        let resp_wrong = http
+            .post(&shutdown_url)
+            .bearer_auth(&info.token)
+            .header("X-Wpmmcc-Ui-Secret", "wrong-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp_wrong.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "POST /v1/owner/shutdown with wrong X-Wpmmcc-Ui-Secret must return 403"
+        );
+
+        // 3. Owner must still be alive and healthy
+        probe_owner_health(&http, &info, &profile)
+            .await
+            .expect("GUI owner must remain healthy after rejected shutdown attempts");
+
+        // 4. Authorized GUI client carrying ui_secret succeeds
+        let ui_client = OwnerClient::connect_existing(&profile, Some(ui_secret))
+            .await
+            .unwrap();
+        ui_client.shutdown_if_idle().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), wait_task)
+            .await
+            .expect("owner wait_for_shutdown must complete after authorized GUI shutdown")
+            .unwrap();
         let _ = fs::remove_dir_all(home);
     }
 }

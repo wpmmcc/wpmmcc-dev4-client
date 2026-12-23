@@ -17,6 +17,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [features]
 default = []
 ui-e2e = []
+ui-bridge = []
 
 [build-dependencies]
 tauri-build = { workspace = true }

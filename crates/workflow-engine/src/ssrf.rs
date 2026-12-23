@@ -17,14 +17,19 @@ pub enum UrlPolicy {
 
 fn is_blocked_metadata_hostname(host: &str) -> bool {
     let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let unbracketed = lower.trim_matches(['[', ']']);
     matches!(
-        lower.as_str(),
+        unbracketed,
         "metadata"
             | "metadata.google.internal"
             | "metadata.goog"
+            | "metadata.azure.com"
             | "instance-data"
             | "169.254.169.254"
-    ) || lower.ends_with(".metadata.google.internal")
+            | "169.254.170.2"
+            | "fd00:ec2::254"
+    ) || unbracketed.ends_with(".metadata.google.internal")
+        || unbracketed.ends_with(".metadata.azure.com")
 }
 
 fn is_loopback_ip(ip: IpAddr) -> bool {
@@ -50,9 +55,11 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
             let octets = v4.octets();
             let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64; // 100.64.0.0/10
             let is_link_local = v4.is_link_local() || (octets[0] == 169 && octets[1] == 254);
+            let is_ecs_metadata = v4 == Ipv4Addr::new(169, 254, 170, 2);
             let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
             v4.is_unspecified()
                 || is_link_local
+                || is_ecs_metadata
                 || v4.is_multicast()
                 || v4.is_broadcast()
                 || v4 == Ipv4Addr::new(0, 0, 0, 0)
@@ -60,11 +67,26 @@ fn is_forbidden_ip(ip: IpAddr) -> bool {
                 || is_benchmark
         }
         IpAddr::V6(v6) => {
-            let seg0 = v6.segments()[0];
+            let segs = v6.segments();
+            let seg0 = segs[0];
             let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+            // AWS IPv6 IMDS (`fd00:ec2::254` and `fd00:ec2::/32`)
+            let is_aws_imds_v6 = v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                || (segs[0] == 0xfd00 && segs[1] == 0x0ec2);
+            // IPv6 transition ranges:
+            // - NAT64 well-known `64:ff9b::/96` (and local-use `64:ff9b:1::/48`)
+            // - 6to4 `2002::/16`
+            // - Teredo `2001::/32`
+            let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b;
+            let is_6to4 = segs[0] == 0x2002;
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
             v6.is_unspecified()
                 || v6.is_multicast()
                 || is_link_local
+                || is_aws_imds_v6
+                || is_nat64
+                || is_6to4
+                || is_teredo
                 || v6 == Ipv6Addr::UNSPECIFIED
         }
     }
@@ -196,12 +218,9 @@ pub async fn resolve_and_check_ip(
             }
             Ok(())
         }
-        Err(_) => {
-            // Do not bypass validation if hostname was explicitly a metadata hostname;
-            // non-resolvable test/offline hostnames already passed lexical validation above,
-            // and reqwest will fail cleanly on connect if offline.
-            Ok(())
-        }
+        Err(err) => Err(WorkflowEngineError::ValidationFailed(format!(
+            "WORKFLOW_SSRF_BLOCKED: DNS lookup failed for '{host}': {err}"
+        ))),
     }
 }
 
@@ -256,4 +275,53 @@ pub fn validate_workflow_urls(def: &WorkflowDefinition) -> Result<(), WorkflowEn
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssrf_blocks_cloud_imds_ecs_azure_and_ipv6_transition_ranges() {
+        let blocked_urls = [
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "https://[fd00:ec2::254]/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "https://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+            "https://[64:ff9b::169.254.169.254]/latest/meta-data/",
+            "http://169.254.170.2/v2/credentials",
+            "https://169.254.170.2/v2/credentials",
+            "http://metadata.azure.com/metadata/instance",
+            "https://metadata.azure.com/metadata/instance",
+            "https://[2002:a9fe:a9fe::1]/",
+            "https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/",
+        ];
+
+        for raw in blocked_urls {
+            for policy in [
+                UrlPolicy::ExplicitLocalOrLanAllowed,
+                UrlPolicy::PublicHttpsOnly,
+            ] {
+                let err = validate_outbound_url(raw, policy)
+                    .expect_err(&format!("must block {raw} under {policy:?}"));
+                assert!(
+                    err.to_string().contains("WORKFLOW_SSRF_BLOCKED"),
+                    "unexpected error for {raw}: {err}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_and_check_ip_fails_closed_on_dns_lookup_failure() {
+        let url = Url::parse("https://nonexistent.invalid/hook").unwrap();
+        let err = resolve_and_check_ip(&url, UrlPolicy::PublicHttpsOnly)
+            .await
+            .expect_err("DNS lookup failure must fail closed");
+        assert!(
+            err.to_string().contains("WORKFLOW_SSRF_BLOCKED"),
+            "unexpected error: {err}"
+        );
+    }
 }

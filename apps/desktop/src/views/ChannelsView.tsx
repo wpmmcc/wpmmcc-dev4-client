@@ -61,6 +61,13 @@ export default function ChannelsView({ dispatch, onEntered, onConnect, activeUrl
   }
 
   useEffect(() => {
+    if (!activeUrl) {
+      setJustEntered(false);
+      setNotice("");
+    }
+  }, [activeUrl]);
+
+  useEffect(() => {
     let current = true;
     setLoading(true);
     setForm(null);
@@ -155,7 +162,7 @@ export default function ChannelsView({ dispatch, onEntered, onConnect, activeUrl
         {notice && (
           <div role="status" data-testid="channels-notice" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-sm text-emerald-900">
             <span>{notice}</span>
-            {justEntered && onOpenChannelTemplates && (
+            {justEntered && Boolean(activeUrl) && onOpenChannelTemplates && (
               <button type="button" data-testid="channels-open-templates-btn" className={primary} onClick={onOpenChannelTemplates}>
                 {t("shellGlobalTemplates")}
               </button>

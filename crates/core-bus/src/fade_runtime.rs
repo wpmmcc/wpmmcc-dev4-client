@@ -2006,7 +2006,9 @@ impl CommandBus {
                 && !mg.granted_host_ids.iter().any(|h| h == server_id)
             {
                 mg.granted_host_ids.push(server_id.to_string());
-                let _ = self.save_fade_registry(&reg);
+                if let Err(err) = self.save_fade_registry(&reg) {
+                    tracing::warn!(workspace_id = %ws_id, server_id = %server_id, error = %err.message, "fade.grant_created_host.save_failed");
+                }
             }
         }
     }

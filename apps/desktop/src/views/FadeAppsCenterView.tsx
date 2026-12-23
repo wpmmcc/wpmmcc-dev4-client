@@ -383,6 +383,7 @@ export default function FadeAppsCenterView({
   const [connectScope, setConnectScope] = useState<"read_only" | "read_write">("read_only");
   const [pkceStart, setPkceStart] = useState<OAuthPkceStartRespDto | null>(null);
   const [pkceCode, setPkceCode] = useState("");
+  const [connectModalError, setConnectModalError] = useState<string | null>(null);
 
   // Grant DataConnection modal state (`data_connection_grant`)
   const [grantModalApp, setGrantModalApp] = useState<TypedFadeApplicationDto | null>(null);
@@ -392,6 +393,7 @@ export default function FadeAppsCenterView({
   const [grantSubjectId, setGrantSubjectId] = useState("claude");
   const [grantAccessMode, setGrantAccessMode] = useState<"read_only" | "read_write">("read_only");
   const [grantAllowedTools, setGrantAllowedTools] = useState("");
+  const [grantModalError, setGrantModalError] = useState<string | null>(null);
   const [releases, setReleases] = useState<FadeReleaseDto[]>([]);
   const [deployments, setDeployments] = useState<FadeDeploymentDto[]>([]);
   const [backups, setBackups] = useState<FadeAppBackupRecordDto[]>([]);
@@ -1352,12 +1354,14 @@ export default function FadeAppsCenterView({
     setConnectScope("read_only");
     setPkceStart(null);
     setPkceCode("");
+    setConnectModalError(null);
   };
 
   const handleStartOAuthPkce = async () => {
     if (!connectModalPlatform) return;
     setBusy(true);
     setErrorBanner(null);
+    setConnectModalError(null);
     try {
       const res = await dispatch(null, {
         command: "data_connection_connect",
@@ -1382,9 +1386,9 @@ export default function FadeAppsCenterView({
       });
       if (!res.ok) {
         notifyVaultIfRequired(res.error?.code);
-        setErrorBanner(
-          t("dataConnConnectFailed", { message: res.error?.message ?? "" })
-        );
+        const msg = t("dataConnConnectFailed", { message: res.error?.message ?? "" });
+        setConnectModalError(msg);
+        setErrorBanner(msg);
         return;
       }
       const d = (res.data ?? {}) as { pkce_start?: OAuthPkceStartRespDto };
@@ -1404,6 +1408,7 @@ export default function FadeAppsCenterView({
     const cleanName = connectAppName.trim() || connectModalPlatform.display_name;
     setBusy(true);
     setErrorBanner(null);
+    setConnectModalError(null);
     setNoticeBanner(null);
     try {
       const res = await dispatch(null, {
@@ -1436,9 +1441,9 @@ export default function FadeAppsCenterView({
       });
       if (!res.ok) {
         notifyVaultIfRequired(res.error?.code);
-        setErrorBanner(
-          t("dataConnConnectFailed", { message: res.error?.message ?? "" })
-        );
+        const msg = t("dataConnConnectFailed", { message: res.error?.message ?? "" });
+        setConnectModalError(msg);
+        setErrorBanner(msg);
         return;
       }
       const d = (res.data ?? {}) as { pkce_start?: OAuthPkceStartRespDto; status?: string };
@@ -1446,6 +1451,7 @@ export default function FadeAppsCenterView({
         setPkceStart(d.pkce_start);
         return;
       }
+      setConnectModalError(null);
       setConnectModalPlatform(null);
       setNoticeBanner({ summary: t("dataConnConnectOk", { name: cleanName }) });
       await loadApps();
@@ -1461,14 +1467,21 @@ export default function FadeAppsCenterView({
     const appScope = app.data_connection_spec?.granted_scopes === "read_write" ? "read_write" : "read_only";
     setGrantAccessMode(appScope === "read_only" ? "read_only" : "read_only");
     setGrantAllowedTools("");
+    setGrantModalError(null);
   };
 
   const handleSubmitDataConnectionGrant = async () => {
     if (!grantModalApp) return;
     const cleanSubjectId = grantSubjectId.trim();
-    if (!cleanSubjectId) return;
+    if (!cleanSubjectId) {
+      setGrantModalError(
+        t("dataConnGrantFailed", { message: t("dataConnGrantSubjectIdLabel") })
+      );
+      return;
+    }
     setBusy(true);
     setErrorBanner(null);
+    setGrantModalError(null);
     setNoticeBanner(null);
     try {
       const allowedTools = grantAllowedTools
@@ -1489,11 +1502,12 @@ export default function FadeAppsCenterView({
         },
       });
       if (!res.ok) {
-        setErrorBanner(
-          t("dataConnGrantFailed", { message: res.error?.message ?? "" })
-        );
+        const msg = t("dataConnGrantFailed", { message: res.error?.message ?? "" });
+        setGrantModalError(msg);
+        setErrorBanner(msg);
         return;
       }
+      setGrantModalError(null);
       setNoticeBanner({
         summary: t("dataConnGrantOk", {
           subjectType: grantSubjectType,
@@ -2918,12 +2932,25 @@ export default function FadeAppsCenterView({
               <button
                 type="button"
                 aria-label={t("close")}
-                onClick={() => setConnectModalPlatform(null)}
+                onClick={() => {
+                  setConnectModalError(null);
+                  setConnectModalPlatform(null);
+                }}
                 className="rounded-lg p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            {connectModalError && (
+              <div
+                role="alert"
+                data-testid="dc-connect-modal-error"
+                className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 break-words"
+              >
+                {connectModalError}
+              </div>
+            )}
 
             <div className="grid gap-3 md:grid-cols-2">
               <Field label={t("fadeAppsNamePlaceholder")}>
@@ -3106,7 +3133,10 @@ export default function FadeAppsCenterView({
               <Button
                 size="sm"
                 variant="secondary"
-                onClick={() => setConnectModalPlatform(null)}
+                onClick={() => {
+                  setConnectModalError(null);
+                  setConnectModalPlatform(null);
+                }}
               >
                 <span>{t("cancelBtn")}</span>
               </Button>
@@ -3147,12 +3177,25 @@ export default function FadeAppsCenterView({
               <button
                 type="button"
                 aria-label={t("close")}
-                onClick={() => setGrantModalApp(null)}
+                onClick={() => {
+                  setGrantModalError(null);
+                  setGrantModalApp(null);
+                }}
                 className="rounded-lg p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            {grantModalError && (
+              <div
+                role="alert"
+                data-testid="dc-grant-modal-error"
+                className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 break-words"
+              >
+                {grantModalError}
+              </div>
+            )}
 
             <Field label={t("dataConnGrantSubjectTypeLabel")}>
               <select
@@ -3214,7 +3257,10 @@ export default function FadeAppsCenterView({
               <Button
                 size="sm"
                 variant="secondary"
-                onClick={() => setGrantModalApp(null)}
+                onClick={() => {
+                  setGrantModalError(null);
+                  setGrantModalApp(null);
+                }}
               >
                 <span>{t("cancelBtn")}</span>
               </Button>

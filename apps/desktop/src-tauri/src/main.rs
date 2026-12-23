@@ -11,8 +11,24 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let profile = parse_arg_value(&args, "--profile");
     let smoke_test = args.iter().any(|a| a == "--smoke-test");
-    let ui_bridge = parse_arg_value(&args, "--ui-bridge");
+    let ui_bridge_requested = parse_arg_value(&args, "--ui-bridge");
     let ui_e2e_requested = parse_arg_value(&args, "--ui-e2e");
+
+    // Fail closed: a release binary without `ui-bridge` must refuse `--ui-bridge`
+    // rather than exposing a headless loopback HTTP IPC bridge in production builds.
+    #[cfg(not(any(test, debug_assertions, feature = "ui-bridge")))]
+    if ui_bridge_requested.is_some() {
+        eprintln!(
+            "error: this wpmmcc-desktop build does not include the `ui-bridge` feature; \
+             rebuild with `--features ui-bridge` (or use a debug build) to run --ui-bridge"
+        );
+        process::exit(2);
+    }
+
+    #[cfg(any(test, debug_assertions, feature = "ui-bridge"))]
+    let ui_bridge = ui_bridge_requested;
+    #[cfg(not(any(test, debug_assertions, feature = "ui-bridge")))]
+    let ui_bridge: Option<String> = None;
 
     // Fail closed: a release binary without `ui-e2e` used to ignore `--ui-e2e` and
     // open a normal GUI forever (native-window e2e hang / GAP-FLOW-02).

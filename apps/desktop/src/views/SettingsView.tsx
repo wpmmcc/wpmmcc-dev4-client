@@ -2621,7 +2621,7 @@ export default function SettingsView({
                       <Button
                         size="sm"
                         variant="danger"
-                        data-testid={`settings-tunnel-unbind-btn-${r.route_id}`}
+                        data-testid={`settings-tunnel-2d-unbind-btn-${r.route_id}`}
                         disabled={busy}
                         onClick={() => void handleUnbindTunnelRoute(r.route_id)}
                       >
@@ -2724,7 +2724,7 @@ export default function SettingsView({
                     <Button
                       size="sm"
                       variant="danger"
-                      data-testid={`settings-tunnel-unbind-btn-${r.route_id}`}
+                      data-testid={`settings-tunnel-legacy-unbind-btn-${r.route_id}`}
                       disabled={busy}
                       onClick={() => void handleUnbindTunnelRoute(r.route_id)}
                     >

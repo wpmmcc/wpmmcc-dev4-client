@@ -1,15 +1,28 @@
 import React from "react";
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { render, screen, waitFor, cleanup } from "@testing-library/react";
+import { render, screen, waitFor, cleanup, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { I18nProvider, MESSAGES } from "../../src/i18n";
 import ChannelsView from "../../src/views/ChannelsView";
 import AccountView from "../../src/views/AccountView";
 import SettingsView from "../../src/views/SettingsView";
 import SkillsView from "../../src/views/SkillsView";
+import WorkflowsView from "../../src/views/WorkflowsView";
 import ConfirmL3Modal from "../../src/components/ConfirmL3Modal";
 import { RiskConfirmModal } from "../../src/components/RiskConfirmModal";
+import VaultUnlockModal from "../../src/components/VaultUnlockModal";
+import BoardTab from "../../src/components/BoardTab";
+import { createDefaultPersonalWorkspace } from "../../src/controllers/fadeWorkspaceController";
+import * as bridge from "../../src/services/bridge";
 import { buildPaletteItems } from "../../src/shell/navigation";
+
+if (typeof globalThis.ResizeObserver === "undefined") {
+  globalThis.ResizeObserver = class ResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+}
 
 afterEach(() => {
   cleanup();
@@ -74,7 +87,7 @@ describe("ChannelsView interactive flows, RiskConfirmModal & URL normalization",
     expect(onAccount).toHaveBeenCalledTimes(1);
   });
 
-  it("enters approved channel, hides misleading bind button, and shows quick CTA to channel templates", async () => {
+  it("enters approved channel, hides misleading bind button, shows quick CTA to channel templates, and hides it when activeUrl clears", async () => {
     const user = userEvent.setup();
     const onEntered = vi.fn().mockResolvedValue(undefined);
     const onOpenChannelTemplates = vi.fn();
@@ -87,9 +100,10 @@ describe("ChannelsView interactive flows, RiskConfirmModal & URL normalization",
       return { ok: true, data: {} };
     });
 
-    render(wrap(
+    const { rerender } = render(wrap(
       <ChannelsView
         dispatch={dispatch as never}
+        activeUrl="https://channel.example.com"
         onEntered={onEntered}
         onConnect={vi.fn()}
         onAccount={vi.fn()}
@@ -105,6 +119,20 @@ describe("ChannelsView interactive flows, RiskConfirmModal & URL normalization",
     const openTplBtn = await screen.findByTestId("channels-open-templates-btn");
     await user.click(openTplBtn);
     expect(onOpenChannelTemplates).toHaveBeenCalledTimes(1);
+
+    // Switching back to Personal workspace clears activeUrl -> hides templates CTA and stale notice
+    rerender(wrap(
+      <ChannelsView
+        dispatch={dispatch as never}
+        activeUrl={null}
+        onEntered={onEntered}
+        onConnect={vi.fn()}
+        onAccount={vi.fn()}
+        onOpenChannelTemplates={onOpenChannelTemplates}
+      />,
+    ));
+    await waitFor(() => expect(screen.queryByTestId("channels-open-templates-btn")).toBeNull());
+    expect(screen.queryByTestId("channels-notice")).toBeNull();
   });
 
   it("normalizes trailing slash on activeUrl for bind and uses RiskConfirmModal (never window.confirm) on unbind", async () => {
@@ -264,5 +292,180 @@ describe("AccountView, SettingsView, SkillsView & Modal Keyboard UX", () => {
     const channelIds = channel.map((i) => i.id);
     expect(channelIds).toContain("global:templates");
     expect(channelIds).toContain("global:org_admin");
+  });
+
+  it("renders inline role=alert error inside wf-byo-modal when required fields are missing", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(bridge, "dispatch").mockResolvedValue({
+      ok: true,
+      command_id: "mock",
+      project_id: null,
+      data: { workflows: [], runs: [], configs: [], apps: [], servers: [], agents: [] },
+      advisory_warnings: [],
+      error: null,
+      meta: { duration_ms: 1 },
+    } as never);
+
+    render(wrap(
+      <WorkflowsView
+        activeWorkspace={createDefaultPersonalWorkspace()}
+        refreshToken={0}
+      />,
+    ));
+
+    await user.click(await screen.findByTestId("wf-byo-open-btn"));
+    const modal = await screen.findByTestId("wf-byo-modal");
+    await user.click(within(modal).getByTestId("wf-byo-save-btn"));
+
+    const alert = await within(modal).findByRole("alert");
+    expect(alert.textContent).toContain(MESSAGES.zh.wfByoRequiredFieldsErr);
+  });
+
+  it("dismisses VaultUnlockModal on Escape when idle and ignores Escape while unlock request is busy", async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+
+    let resolveUnlock!: (v: unknown) => void;
+    const unlockPromise = new Promise((resolve) => {
+      resolveUnlock = resolve;
+    });
+    vi.spyOn(bridge, "dispatch").mockImplementation(async (_dir, req) => {
+      if ((req as { command?: string }).command === "vault_unlock") {
+        return unlockPromise as never;
+      }
+      return {
+        ok: true,
+        command_id: "mock",
+        project_id: null,
+        data: {},
+        advisory_warnings: [],
+        error: null,
+        meta: { duration_ms: 1 },
+      } as never;
+    });
+
+    const vaultStatus = {
+      backend: "profile_file_vault",
+      schema_version: 2,
+      master_password_configured: true,
+      unlocked: false,
+      idle_lock_secs: 900,
+    };
+
+    const { rerender } = render(wrap(
+      <VaultUnlockModal
+        open={true}
+        vaultStatus={vaultStatus}
+        onClose={onClose}
+        onSuccess={vi.fn()}
+      />,
+    ));
+
+    // Idle: Escape dismisses modal
+    await user.keyboard("{Escape}");
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Re-render and trigger in-flight unlock -> Escape must be ignored while busy
+    onClose.mockClear();
+    rerender(wrap(
+      <VaultUnlockModal
+        open={true}
+        vaultStatus={vaultStatus}
+        onClose={onClose}
+        onSuccess={vi.fn()}
+      />,
+    ));
+
+    await user.type(screen.getByTestId("vault-unlock-passphrase-input"), "test-pass-123");
+    await user.click(screen.getByTestId("vault-unlock-submit-btn"));
+    await user.keyboard("{Escape}");
+    expect(onClose).not.toHaveBeenCalled();
+
+    resolveUnlock({
+      ok: false,
+      command_id: "vault.unlock",
+      project_id: null,
+      data: null,
+      advisory_warnings: [],
+      error: { code: "VAULT_LOCKED", message: "bad passphrase", hint: "", retryable: false },
+      meta: { duration_ms: 1 },
+    });
+    await waitFor(() =>
+      expect((screen.getByTestId("vault-unlock-submit-btn") as HTMLButtonElement).disabled).toBe(false)
+    );
+  });
+
+  it("preserves BoardTab newTitle on failed add-card and blocks double-submit while in-flight", async () => {
+    const user = userEvent.setup();
+    let resolveFirstUpsert!: (v: unknown) => void;
+    let upsertCalls = 0;
+
+    vi.spyOn(bridge, "dispatch").mockImplementation(async (_dir, req) => {
+      const cmd = (req as { command?: string }).command;
+      if (cmd === "board_upsert") {
+        upsertCalls += 1;
+        if (upsertCalls === 1) {
+          return new Promise((resolve) => {
+            resolveFirstUpsert = resolve;
+          }) as never;
+        }
+        return {
+          ok: true,
+          command_id: "board.upsert",
+          project_id: "proj_1",
+          data: {},
+          advisory_warnings: [],
+          error: null,
+          meta: { duration_ms: 1 },
+        } as never;
+      }
+      return {
+        ok: true,
+        command_id: cmd ?? "mock",
+        project_id: "proj_1",
+        data: [],
+        advisory_warnings: [],
+        error: null,
+        meta: { duration_ms: 1 },
+      } as never;
+    });
+    vi.spyOn(bridge, "listAgentRuns").mockResolvedValue([]);
+
+    render(wrap(
+      <BoardTab
+        projectDir="/tmp/test-board-proj"
+        projectId="proj_1"
+        refreshToken={0}
+      />,
+    ));
+
+    const titleInput = screen.getByPlaceholderText(MESSAGES.zh.boardNewCardPlaceholder) as HTMLInputElement;
+    const addBtn = screen.getByRole("button", { name: MESSAGES.zh.boardAddCardBtn }) as HTMLButtonElement;
+
+    await user.type(titleInput, "Preserve me on error");
+    await user.click(addBtn);
+    // Double-click while first request is still pending must be blocked
+    expect(addBtn.disabled).toBe(true);
+    await user.click(addBtn);
+    expect(upsertCalls).toBe(1);
+
+    // Fail first submit -> input text MUST be preserved
+    resolveFirstUpsert({
+      ok: false,
+      command_id: "board.upsert",
+      project_id: "proj_1",
+      data: null,
+      advisory_warnings: [],
+      error: { code: "VALIDATION_FAILED", message: "backend rejected", hint: "", retryable: false },
+      meta: { duration_ms: 1 },
+    });
+
+    await waitFor(() => expect(addBtn.disabled).toBe(false));
+    expect(titleInput.value).toBe("Preserve me on error");
+
+    // Second submit succeeds -> input text is cleared
+    await user.click(addBtn);
+    await waitFor(() => expect(upsertCalls).toBe(2));
+    await waitFor(() => expect(titleInput.value).toBe(""));
   });
 });

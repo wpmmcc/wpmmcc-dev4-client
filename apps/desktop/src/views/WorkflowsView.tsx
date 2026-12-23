@@ -301,6 +301,7 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
   const [byoModel, setByoModel] = useState("");
   const [byoApiKey, setByoApiKey] = useState("");
   const [byoBusy, setByoBusy] = useState(false);
+  const [byoModalError, setByoModalError] = useState<string | null>(null);
 
   const [runnerModalOpen, setRunnerModalOpen] = useState(false);
   const [runnerHostId, setRunnerHostId] = useState("local");
@@ -308,6 +309,7 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
   const [runnerName, setRunnerName] = useState("");
   const [runnerRemoteConfirmOpen, setRunnerRemoteConfirmOpen] = useState(false);
   const [runnerBusy, setRunnerBusy] = useState(false);
+  const [runnerModalError, setRunnerModalError] = useState<string | null>(null);
   const [runnerResult, setRunnerResult] = useState<WorkflowRunnerDeployResultDto | null>(null);
 
   const [nodeConfigRaw, setNodeConfigRaw] = useState<string>("{}");
@@ -965,10 +967,13 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
 
   const handleUpsertByoConfig = useCallback(async () => {
     if (!byoName.trim() || !byoBaseUrl.trim() || !byoModel.trim()) {
-      setErrorMsg("VALIDATION_FAILED: name, base_url, and model are required");
+      const msg = t("wfByoRequiredFieldsErr");
+      setByoModalError(msg);
+      setErrorMsg(msg);
       return;
     }
     setByoBusy(true);
+    setByoModalError(null);
     setErrorMsg(null);
     try {
       const res = await dispatchWorkflowCmd("byo_model_config_upsert", {
@@ -984,7 +989,9 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
       });
       if (!res.ok) {
         notifyVaultIfRequired(res.error?.code);
-        setErrorMsg(`${res.error?.code ?? "BYO_SAVE_FAILED"}: ${res.error?.message ?? t("v2OpFailed")}`);
+        const msg = `${res.error?.code ?? "BYO_SAVE_FAILED"}: ${res.error?.message ?? t("v2OpFailed")}`;
+        setByoModalError(msg);
+        setErrorMsg(msg);
         return;
       }
       const savedCfg =
@@ -1012,6 +1019,7 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
 
   const executeDeployRunner = useCallback(async () => {
     setRunnerBusy(true);
+    setRunnerModalError(null);
     setErrorMsg(null);
     try {
       const parsedPort = runnerPort.trim() ? Number.parseInt(runnerPort.trim(), 10) : null;
@@ -1025,7 +1033,10 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
       });
       if (!res.ok) {
         notifyVaultIfRequired(res.error?.code);
-        setErrorMsg(`${res.error?.code ?? "DEPLOY_FAILED"}: ${res.error?.message ?? t("v2OpFailed")}`);
+        const msg = `${res.error?.code ?? "DEPLOY_FAILED"}: ${res.error?.message ?? t("v2OpFailed")}`;
+        setRunnerRemoteConfirmOpen(false);
+        setRunnerModalError(msg);
+        setErrorMsg(msg);
         return;
       }
       const result = (res.data ?? {}) as WorkflowRunnerDeployResultDto;
@@ -1098,7 +1109,10 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
                 size="sm"
                 variant="secondary"
                 data-testid="wf-byo-open-btn"
-                onClick={() => setByoModalOpen(true)}
+                onClick={() => {
+                  setByoModalError(null);
+                  setByoModalOpen(true);
+                }}
               >
                 <KeyRound className="h-3.5 w-3.5" />
                 <span>{t("wfByoOpenBtn")}</span>
@@ -1107,7 +1121,10 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
                 size="sm"
                 variant="secondary"
                 data-testid="wf-runner-deploy-open-btn"
-                onClick={() => setRunnerModalOpen(true)}
+                onClick={() => {
+                  setRunnerModalError(null);
+                  setRunnerModalOpen(true);
+                }}
               >
                 <Rocket className="h-3.5 w-3.5" />
                 <span>{t("wfRunnerDeployOpenBtn")}</span>
@@ -2206,13 +2223,26 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
               </div>
               <button
                 type="button"
-                onClick={() => setByoModalOpen(false)}
+                onClick={() => {
+                  setByoModalError(null);
+                  setByoModalOpen(false);
+                }}
                 aria-label={t("close")}
                 className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            {byoModalError && (
+              <div
+                role="alert"
+                data-testid="wf-byo-modal-error"
+                className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 break-words"
+              >
+                {byoModalError}
+              </div>
+            )}
 
             <div
               data-testid="wf-byo-zero-builtin-notice"
@@ -2309,7 +2339,14 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
             </div>
 
             <div className="flex justify-end gap-2">
-              <Button size="sm" variant="secondary" onClick={() => setByoModalOpen(false)}>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  setByoModalError(null);
+                  setByoModalOpen(false);
+                }}
+              >
                 {t("close")}
               </Button>
               <Button
@@ -2344,13 +2381,26 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
               </div>
               <button
                 type="button"
-                onClick={() => setRunnerModalOpen(false)}
+                onClick={() => {
+                  setRunnerModalError(null);
+                  setRunnerModalOpen(false);
+                }}
                 aria-label={t("close")}
                 className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
+
+            {runnerModalError && (
+              <div
+                role="alert"
+                data-testid="wf-runner-modal-error"
+                className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 break-words"
+              >
+                {runnerModalError}
+              </div>
+            )}
 
             <div className="space-y-3">
               <Field label={t("wfRunnerTargetHostLabel")}>
@@ -2409,7 +2459,14 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
             )}
 
             <div className="flex justify-end gap-2">
-              <Button size="sm" variant="secondary" onClick={() => setRunnerModalOpen(false)}>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  setRunnerModalError(null);
+                  setRunnerModalOpen(false);
+                }}
+              >
                 {t("close")}
               </Button>
               <Button
