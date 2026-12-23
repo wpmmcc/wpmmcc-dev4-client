@@ -2,8 +2,10 @@
 //! shared across `core-bus`, `app-cli`, `app-mcp`, and Tauri desktop (`tauri-specta`).
 
 pub mod archive_path;
+pub mod channel;
 pub mod fade;
 pub mod v2_models;
+pub use channel::*;
 pub use fade::*;
 pub use v2_models::*;
 
