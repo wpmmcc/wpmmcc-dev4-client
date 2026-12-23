@@ -1961,6 +1961,23 @@ enum WorktreeSub {
 
 #[derive(Subcommand)]
 enum CloudSub {
+    ChannelDirectory {
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long)]
+        offset: Option<u32>,
+    },
+    ChannelJoined,
+    ChannelApply {
+        channel_id: String,
+        login_handle: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    ChannelEnter { channel_id: String, homepage_url: String },
+    /// Bind the active channel member. Read the channel password from a pipe, never argv.
+    ChannelBind { channel_id: String, homepage_url: String },
+    ChannelUnbind { channel_id: String },
     Status,
     Login {
         #[arg(long = "api-url", default_value = "https://api.wpmmcc.dev")]
@@ -3965,6 +3982,19 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 allow_custom_api_url,
             },
             CloudSub::Logout => CommandRequest::CloudLogout,
+            CloudSub::ChannelDirectory { query, offset } => CommandRequest::ChannelDirectory { query, offset },
+            CloudSub::ChannelJoined => CommandRequest::ChannelJoined,
+            CloudSub::ChannelApply { channel_id, login_handle, note } => CommandRequest::ChannelApply { channel_id, login_handle, note },
+            CloudSub::ChannelEnter { channel_id, homepage_url } => CommandRequest::ChannelEnter { channel_id, homepage_url },
+            CloudSub::ChannelUnbind { channel_id } => CommandRequest::ChannelUnbind { channel_id },
+            CloudSub::ChannelBind { channel_id, homepage_url } => {
+                let mut password = String::new();
+                if std::io::stdin().is_terminal() || std::io::stdin().read_line(&mut password).is_err() || password.trim().is_empty() {
+                    eprintln!("请从标准输入管道提供频道密码。");
+                    std::process::exit(2);
+                }
+                CommandRequest::ChannelBind { channel_id, homepage_url, password: password.trim_end_matches(['\r','\n']).to_owned() }
+            }
             CloudSub::Templates {
                 api_base_url,
                 project_type,

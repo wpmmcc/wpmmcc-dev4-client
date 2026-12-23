@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, Copy, Lock, ShieldAlert, X } from "lucide-react";
 import type { HardwareReport_Serialize } from "./bindings";
-import { useI18n } from "./i18n";
+import { useI18n, type MessageKey } from "./i18n";
 import {
   acceptFadeOrgInviteAndConnect,
   dispatch,
@@ -69,7 +69,8 @@ import {
   type HumanizedError,
 } from "./utils/errorHumanizer";
 import HomeView from "./views/HomeView";
-import TemplatesView from "./views/TemplatesView";
+import ChannelsView from "./views/ChannelsView";
+import TemplatesView, { type TemplateSubTab } from "./views/TemplatesView";
 import type { MachineSubTab } from "./views/MachineView";
 import ContainersView from "./views/ContainersView";
 import ServersView from "./views/ServersView";
@@ -304,6 +305,31 @@ export function DiagnosticsExportSummary({
   );
 }
 
+function CatalogTabs<T extends string>({ section, tabs, active, onSelect }: {
+  section: string;
+  tabs: readonly [T, MessageKey][];
+  active: T;
+  onSelect: (tab: T) => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="mx-auto mb-3 flex max-w-6xl flex-wrap gap-2" data-testid={`${section}-menu-subtabs`}>
+      {tabs.map(([id, label]) => (
+        <button
+          key={id}
+          type="button"
+          data-testid={`${section}-subtab-${id}`}
+          aria-pressed={active === id}
+          onClick={() => onSelect(id)}
+          className="rounded-xl border border-ink-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-ink-700 hover:bg-ink-50 aria-pressed:border-ink-900 aria-pressed:bg-ink-900 aria-pressed:text-white"
+        >
+          {t(label)}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export default function App() {
   const { locale, toggleLocale, t } = useI18n();
   const [location, setLocation] = useState<ShellLocation>({ kind: "global", view: "home" });
@@ -330,6 +356,9 @@ export default function App() {
   const [projects, setProjects] = useState<IndexedProjectDto[]>([]);
   const [refreshToken, setRefreshToken] = useState(0);
   const [searchQuery, setSearchQuery] = useState("");
+  const [projectsSubTab, setProjectsSubTab] = useState<"mine" | "oss" | "projectTemplates">("mine");
+  const [mcpSubTab, setMcpSubTab] = useState<"servers" | "connectors">("servers");
+  const [agentsSubTab, setAgentsSubTab] = useState<"runtime" | "skills" | "plugins">("runtime");
   const [searchScope, setSearchScope] = useState<TopBarSearchScope>("workspace");
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchStatus, setSearchStatus] = useState<TopBarSearchStatus>("idle");
@@ -431,6 +460,12 @@ export default function App() {
     fadeWorkspaces[0] ??
     createDefaultPersonalWorkspace();
   const isOrgWorkspace = activeFadeWorkspace.workspace_type === "organization";
+  useEffect(() => {
+    if (!isOrgWorkspace && location.kind === "global" &&
+        (location.view === "org_admin" || location.view === "templates")) {
+      setLocation({ kind: "global", view: "home" });
+    }
+  }, [location, isOrgWorkspace]);
   const activeMemberGrant = fadeMemberGrants[activeFadeWorkspace.workspace_id] ?? null;
   const workspaceProjects = activeFadeWorkspace.workspace_id === activeWorkspaceId &&
     ["active_online", "offline_lease_valid"].includes(activeFadeWorkspace.connection_state)
@@ -555,6 +590,7 @@ export default function App() {
 
   const navigateSetupAction = (action: string) => {
     if (action === "agents") {
+      setAgentsSubTab("runtime");
       setLocation({ kind: "global", view: "agents" });
       return;
     }
@@ -687,7 +723,7 @@ export default function App() {
     if (
       (!targetWs || targetWs.workspace_type !== "organization") &&
       location.kind === "global" &&
-      location.view === "org_admin"
+      (location.view === "org_admin" || location.view === "templates")
     ) {
       setLocation({ kind: "global", view: "home" });
     } else if (location.kind === "project") {
@@ -1079,6 +1115,9 @@ export default function App() {
       "projects",
       "apps",
       "templates",
+      "channels",
+      "solutions",
+      "mcp",
       "workflows",
       "agents",
       "containers",
@@ -1643,6 +1682,7 @@ export default function App() {
         if (matched?.root_path) {
           openProjectDir(matched.root_path, "overview");
         } else {
+          setProjectsSubTab("mine");
           targetGlobalView = "projects";
           setLocation({ kind: "global", view: "projects" });
         }
@@ -1657,11 +1697,13 @@ export default function App() {
         setLocation({ kind: "global", view: "containers" });
         break;
       case "template":
-        targetGlobalView = "templates";
-        setLocation({ kind: "global", view: "templates" });
+        targetGlobalView = isOrgWorkspace ? "templates" : "projects";
+        if (!isOrgWorkspace) setProjectsSubTab("projectTemplates");
+        setLocation({ kind: "global", view: targetGlobalView });
         break;
       case "agent":
         targetGlobalView = "agents";
+        setAgentsSubTab("runtime");
         setLocation({ kind: "global", view: "agents" });
         break;
       case "server":
@@ -1736,6 +1778,18 @@ export default function App() {
           ownerStatus.state === "recovering" ||
           ownerStatus.safe_mode))
   );
+  const catalog: TemplateSubTab | null = (() => {
+    if (location.kind !== "global") return null;
+    switch (location.view) {
+      case "projects": return projectsSubTab === "mine" ? null : projectsSubTab;
+      case "agents": return agentsSubTab === "runtime" ? null : agentsSubTab;
+      case "mcp": return mcpSubTab === "servers" ? "mcp" : null;
+      case "solutions": return "industrySolutions";
+      case "templates": return isOrgWorkspace ? "channelTemplates" : null;
+      default: return null;
+    }
+  })();
+
   const ownerStatusReason = ownerError ?? ownerStatus?.last_error ?? ownerStatus?.state ?? null;
 
   return (
@@ -2055,7 +2109,65 @@ export default function App() {
       >
         {location.kind === "global" ? (
           <>
-            {(location.view === "home" || location.view === "projects") && (
+            {location.view === "projects" && (
+              <CatalogTabs
+                section="projects"
+                active={projectsSubTab}
+                onSelect={setProjectsSubTab}
+                tabs={[
+                  ["mine", "projectsSubTabMine"],
+                  ["oss", "projectsSubTabOpenSource"],
+                  ["projectTemplates", "projectsSubTabTemplates"],
+                ]}
+              />
+            )}
+
+            {location.view === "agents" && (
+              <CatalogTabs
+                section="agents"
+                active={agentsSubTab}
+                onSelect={setAgentsSubTab}
+                tabs={[
+                  ["runtime", "agentsSubTabWorkbench"],
+                  ["skills", "agentsSubTabSkills"],
+                  ["plugins", "agentsSubTabPlugins"],
+                ]}
+              />
+            )}
+
+            {location.view === "mcp" && (
+              <CatalogTabs
+                section="mcp"
+                active={mcpSubTab}
+                onSelect={setMcpSubTab}
+                tabs={[["servers", "shellCtxMcpTitle"], ["connectors", "mcpSubTabConnectors"]]}
+              />
+            )}
+
+            {location.view === "channels" && (
+              <ChannelsView
+                dispatch={dispatch}
+                activeUrl={isOrgWorkspace ? activeFadeWorkspace.org_server_url : null}
+                onEntered={async () => {
+                  await loadFadeWorkspaceState();
+                  setRefreshToken((n) => n + 1);
+                }}
+                onConnect={(url) => {
+                  setConnectOrgMode("login");
+                  setConnectOrgUrl(url);
+                  setConnectOrgLogin("");
+                  setConnectOrgPassword("");
+                  setConnectOrgInviteCode("");
+                  setConnectOrgDisplayName("");
+                  setProbedOrgInfo(null);
+                  setConnectOrgError(null);
+                  setConnectOrgModalOpen(true);
+                }}
+                onAccount={() => setLocation({ kind: "global", view: "account" })}
+              />
+            )}
+
+            {(location.view === "home" || (location.view === "projects" && projectsSubTab === "mine")) && (
               <HomeView
                 key={`${activeFadeWorkspace.workspace_id}:${location.view}`}
                 mode={location.view === "projects" ? "projects" : "workbench"}
@@ -2091,12 +2203,13 @@ export default function App() {
               />
             )}
 
-            {location.view === "apps" && (
+            {(location.view === "apps" || (location.view === "mcp" && mcpSubTab === "connectors")) && (
               <FadeAppsCenterView
-                key={activeFadeWorkspace.workspace_id}
+                key={`${activeFadeWorkspace.workspace_id}:${location.view}`}
                 activeWorkspace={activeFadeWorkspace}
                 refreshToken={refreshToken}
-                prefillTemplateId={appsPrefillTemplateId}
+                connectorsOnly={location.view === "mcp"}
+                prefillTemplateId={location.view === "apps" ? appsPrefillTemplateId : null}
                 onClearPrefillTemplate={() => setAppsPrefillTemplateId(null)}
                 onProjectsChanged={() => void loadProjects()}
                 onOpenProjectDir={(dir) => openProjectDir(dir, "overview")}
@@ -2105,7 +2218,7 @@ export default function App() {
               />
             )}
 
-            {location.view === "org_admin" && (
+            {location.view === "org_admin" && isOrgWorkspace && (
               <FadeOrgAdminView
                 key={activeFadeWorkspace.workspace_id}
                 activeWorkspace={activeFadeWorkspace}
@@ -2130,9 +2243,10 @@ export default function App() {
               />
             )}
 
-            {location.view === "templates" && (
+            {catalog && (
               <TemplatesView
-                key={activeFadeWorkspace.workspace_id}
+                key={`${activeFadeWorkspace.workspace_id}:${catalog}`}
+                initialSubTab={catalog}
                 activeWorkspace={activeFadeWorkspace}
                 onInstallTemplateToApps={(tplId) => {
                   setAppsPrefillTemplateId(tplId);
@@ -2209,7 +2323,7 @@ export default function App() {
               />
             )}
 
-            {location.view === "agents" && (
+            {location.view === "agents" && agentsSubTab === "runtime" && (
               <AgentsView
                 key={activeFadeWorkspace.workspace_id}
                 projectDir={projectDir}

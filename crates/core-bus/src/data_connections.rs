@@ -722,7 +722,7 @@ impl CommandBus {
         if is_org_ws {
             let sync = self.sync_org_workspace_pub(&mut reg, &ws_id).await?;
             if sync["revoked"] == true {
-                return Err(auth_denied("组织工作空间已撤权，禁止绑定连接"));
+                return Err(auth_denied("频道工作空间已撤权，禁止绑定连接"));
             }
         }
         let ws = self.check_workspace_auth(&reg, &ws_id, None, required_action, caller, false)?;
@@ -989,10 +989,10 @@ impl CommandBus {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| bad_req("连接组织 MCP 网关必须指定 org_connection_id"))?
+                .ok_or_else(|| bad_req("连接频道 MCP 网关必须指定 org_connection_id"))?
                 .to_string();
             if ws.workspace_type != FadeWorkspaceType::Organization {
-                return Err(auth_denied("仅组织工作空间可绑定 org_mcp_gateway 连接"));
+                return Err(auth_denied("仅频道工作空间可绑定 org_mcp_gateway 连接"));
             }
             Some(cid)
         } else {
@@ -1244,7 +1244,7 @@ impl CommandBus {
         if is_org_ws {
             let sync = self.sync_org_workspace_pub(&mut reg, &ws_id).await?;
             if sync["revoked"] == true {
-                return Err(auth_denied("组织工作空间已撤权，禁止调用 DataConnection"));
+                return Err(auth_denied("频道工作空间已撤权，禁止调用 DataConnection"));
             }
         }
 
@@ -1350,7 +1350,7 @@ impl CommandBus {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| auth_denied("组织工作空间缺少 org_server_url"))?
+                .ok_or_else(|| auth_denied("频道工作空间缺少 org_server_url"))?
                 .trim_end_matches('/');
             let conn_id = spec
                 .org_connection_id
@@ -1362,9 +1362,9 @@ impl CommandBus {
                 .org_tokens
                 .get(&ws_id)
                 .cloned()
-                .ok_or_else(|| auth_denied("缺少组织成员会话令牌，请重新连接组织工作空间"))?;
+                .ok_or_else(|| auth_denied("缺少频道成员会话令牌，请重新连接频道工作空间"))?;
 
-            let url = format!("{org_base}/v1/org/mcp-gateway/{conn_id}/rpc");
+            let url = format!("{org_base}/v1/channel/mcp-gateway/{conn_id}/rpc");
             let client = build_http_client_for_url(&url, 20)?;
             let resp = client
                 .post(&url)
@@ -1374,7 +1374,7 @@ impl CommandBus {
                 .await
                 .map_err(|e| CommandError {
                     code: ErrorCode::EnvUnavailable,
-                    message: format!("调用组织 MCP 网关失败: {e}"),
+                    message: format!("调用频道 MCP 网关失败: {e}"),
                     hint: "请确认 org-server 服务可达。".into(),
                     retryable: true,
                 })?;
@@ -1390,8 +1390,8 @@ impl CommandBus {
                 };
                 return Err(CommandError {
                     code,
-                    message: format!("组织 MCP 网关拒绝或失败 HTTP {}: {}", status.as_u16(), scrubbed_raw),
-                    hint: "请检查组织成员 MCP 授权状态与只读/读写策略。".into(),
+                    message: format!("频道 MCP 网关拒绝或失败 HTTP {}: {}", status.as_u16(), scrubbed_raw),
+                    hint: "请检查频道成员 MCP 授权状态与只读/读写策略。".into(),
                     retryable: status.is_server_error(),
                 });
             }
@@ -1521,7 +1521,7 @@ impl CommandBus {
     }
 
     /// C-05: Real probe for `DataConnectionTest` (`data_connection.test`) across:
-    /// - Org MCP Gateway (`POST {org_url}/v1/org/mcp-gateway/{conn_id}/rpc` `tools/list`)
+    /// - Org MCP Gateway (`POST {org_url}/v1/channel/mcp-gateway/{conn_id}/rpc` `tools/list`)
     /// - Personal Remote HTTP MCP (`POST {endpoint_url}` `tools/list` with Vault Bearer / API key)
     /// - Self-Hosted MCP Container (Docker/Podman running state + HTTP probe)
     async fn handle_data_connection_test(
@@ -1549,7 +1549,7 @@ impl CommandBus {
         if is_org_ws {
             let sync = self.sync_org_workspace_pub(&mut reg, &ws_id).await?;
             if sync["revoked"] == true {
-                return Err(auth_denied("组织工作空间已撤权，禁止探测 DataConnection"));
+                return Err(auth_denied("频道工作空间已撤权，禁止探测 DataConnection"));
             }
         }
 
@@ -1605,7 +1605,7 @@ impl CommandBus {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| auth_denied("组织工作空间缺少 org_server_url"))?
+                .ok_or_else(|| auth_denied("频道工作空间缺少 org_server_url"))?
                 .trim_end_matches('/');
             let org_cid = spec
                 .org_connection_id
@@ -1617,8 +1617,8 @@ impl CommandBus {
                 .org_tokens
                 .get(&ws_id)
                 .cloned()
-                .ok_or_else(|| auth_denied("缺少组织成员会话令牌"))?;
-            let url = format!("{org_base}/v1/org/mcp-gateway/{org_cid}/rpc");
+                .ok_or_else(|| auth_denied("缺少频道成员会话令牌"))?;
+            let url = format!("{org_base}/v1/channel/mcp-gateway/{org_cid}/rpc");
             let client = build_http_client_for_url(&url, 10)?;
             let res = match client
                 .post(&url)
@@ -1668,7 +1668,7 @@ impl CommandBus {
                     source_scope: spec.source_scope,
                     status: "unreachable".to_string(),
                     latency_ms: started.elapsed().as_millis() as u64,
-                    detail: format!("无法连接组织 MCP 网关: {e}"),
+                    detail: format!("无法连接频道 MCP 网关: {e}"),
                     tools_count: None,
                 },
             };
@@ -2212,10 +2212,10 @@ mod tests {
 
         let device_id_for_mock = bus.load_fade_registry().unwrap().device_id;
 
-        // Spawn mock org /v1/org/revocations/inbox + /v1/org/auth/me + mock remote MCP endpoint
+        // Spawn mock org /v1/channel/revocations/inbox + /v1/channel/auth/me + mock remote MCP endpoint
         let mock_app = Router::new()
             .route(
-                "/v1/org/revocations/poll",
+                "/v1/channel/revocations/poll",
                 get(|| async {
                     (
                         StatusCode::OK,
@@ -2224,7 +2224,7 @@ mod tests {
                 }),
             )
             .route(
-                "/v1/org/auth/me",
+                "/v1/channel/auth/me",
                 get(move |headers: HeaderMap| {
                     let dev_id = device_id_for_mock.clone();
                     async move {

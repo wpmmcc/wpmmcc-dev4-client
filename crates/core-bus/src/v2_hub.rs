@@ -1265,10 +1265,10 @@ impl CommandBus {
                     return Err(CommandError {
                         code: ErrorCode::EnvUnavailable,
                         message: format!(
-                            "组织堡垒机远程容器创建失败: {}",
+                            "频道堡垒机远程容器创建失败: {}",
                             bastion_resp.stderr_redacted.trim()
                         ),
-                        hint: "请检查组织服务器授权或容器 Compose 配置。".into(),
+                        hint: "请检查频道服务器授权或容器 Compose 配置。".into(),
                         retryable: true,
                     });
                 }
@@ -1912,10 +1912,10 @@ impl CommandBus {
                             let err = CommandError {
                                 code: ErrorCode::EnvUnavailable,
                                 message: format!(
-                                    "组织堡垒机删除远程容器 `{cid_trim}` 失败: {}",
+                                    "频道堡垒机删除远程容器 `{cid_trim}` 失败: {}",
                                     bastion_resp.stderr_redacted.trim()
                                 ),
-                                hint: "未移除本地台账记录，请检查组织堡垒机状态。".into(),
+                                hint: "未移除本地台账记录，请检查频道堡垒机状态。".into(),
                                 retryable: true,
                             };
                             let _ = self.record_fade_operational_task(
@@ -2068,10 +2068,10 @@ impl CommandBus {
                             let err = CommandError {
                                 code: ErrorCode::EnvUnavailable,
                                 message: format!(
-                                    "组织堡垒机远程容器 `{act}` 操作失败: {}",
+                                    "频道堡垒机远程容器 `{act}` 操作失败: {}",
                                     bastion_resp.stderr_redacted.trim()
                                 ),
-                                hint: "请检查组织堡垒机与主机 Docker 状态。".into(),
+                                hint: "请检查频道堡垒机与主机 Docker 状态。".into(),
                                 retryable: true,
                             };
                             let _ = self.record_fade_operational_task(
@@ -2675,7 +2675,7 @@ impl CommandBus {
                                 cpu_cores: None,
                                 memory_mb: None,
                                 last_probed_at: None,
-                                probe_note: Some("组织堡垒机已授权主机（凭据由 org-server 托管）".to_string()),
+                                probe_note: Some("频道堡垒机已授权主机（凭据由 org-server 托管）".to_string()),
                                 probe_stage: Some("deployable".to_string()),
                                 probe_stages: None,
                                 linked_target_id: None,
@@ -2787,8 +2787,8 @@ impl CommandBus {
                 {
                     return Err(CommandError {
                         code: ErrorCode::AuthScopeViolation,
-                        message: "组织工作空间禁止在本地保存 SSH 私钥或密码，请由管理员写入组织 Vault / Bastion".into(),
-                        hint: "组织服务器凭据由 org-server 加密托管并通过 Bastion 代理执行。".into(),
+                        message: "频道工作空间禁止在本地保存 SSH 私钥或密码，请由管理员写入频道 Vault / Bastion".into(),
+                        hint: "频道服务器凭据由 org-server 加密托管并通过 Bastion 代理执行。".into(),
                         retryable: false,
                     });
                 }
@@ -6937,7 +6937,7 @@ exit 1
         let calls: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
         let app = Router::new()
             .route(
-                "/v1/org/bastion/probe",
+                "/v1/channel/bastion/probe",
                 post(
                     |State(c): State<Arc<StdMutex<Vec<String>>>>,
                      headers: HeaderMap,
@@ -6960,7 +6960,7 @@ exit 1
                 ),
             )
             .route(
-                "/v1/org/bastion/deploy",
+                "/v1/channel/bastion/deploy",
                 post(
                     |State(c): State<Arc<StdMutex<Vec<String>>>>,
                      headers: HeaderMap,
@@ -6991,7 +6991,7 @@ exit 1
                 ),
             )
             .route(
-                "/v1/org/bastion/exec",
+                "/v1/channel/bastion/exec",
                 post(
                     |State(c): State<Arc<StdMutex<Vec<String>>>>,
                      headers: HeaderMap,
@@ -7198,7 +7198,7 @@ exit 1
             "unexpected bastion project id: {expected_bastion_proj}"
         );
 
-        // Stop and remove must route to /v1/org/bastion/exec with aligned service_name and compose_down
+        // Stop and remove must route to /v1/channel/bastion/exec with aligned service_name and compose_down
         let stop_res = bus
             .dispatch(
                 &CallerContext::HumanUi,

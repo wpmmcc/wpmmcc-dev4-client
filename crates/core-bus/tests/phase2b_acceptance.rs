@@ -7,7 +7,7 @@
 //!    `DataConnectionConnect`, `DataConnectionGrant`, `DataConnectionInvoke` (including MCP caller /
 //!    `wpmmcc-dev-mcp` stdio `data_connection_invoke`) against live `wpmmcc-platform-mock` / mock
 //!    HTTP servers covering `read_only` vs `read_write` + HTTP `401` / `429` error propagation.
-//! 3. `Organization` workspace Org MCP Gateway end-to-end against `wpmmcc-org-server`:
+//! 3. `Organization` workspace Org MCP Gateway end-to-end against `wpmmcc-channel-server`:
 //!    `read_only` grant blocks mutating MCP tool with `403 ORG_MCP_READONLY_DENIED`, `read_write`
 //!    allows, `org_audit_logs` records both `deny` & `allow` without leaking secrets, and instant
 //!    grant revocation immediately blocks subsequent `DataConnectionInvoke`.
@@ -821,9 +821,9 @@ async fn start_fallback_org_gateway(
     };
 
     let app = Router::new()
-        .route("/v1/org/info", get(|| async { AxumJson(json!({ "ok": true })) }))
+        .route("/v1/channel/info", get(|| async { AxumJson(json!({ "ok": true })) }))
         .route(
-            "/v1/org/auth/login",
+            "/v1/channel/auth/login",
             post(|State(s): State<FallbackOrgGatewayState>, AxumJson(body): AxumJson<Value>| async move {
                 let dev_id = body["device_id"].as_str().unwrap_or("").to_string();
                 *s.dev_device_id.lock().unwrap() = dev_id.clone();
@@ -842,7 +842,7 @@ async fn start_fallback_org_gateway(
             }),
         )
         .route(
-            "/v1/org/devices/register",
+            "/v1/channel/devices/register",
             post(|State(s): State<FallbackOrgGatewayState>, AxumJson(body): AxumJson<Value>| async move {
                 let dev_id = body["device_id"].as_str().unwrap_or("").to_string();
                 AxumJson(json!({
@@ -863,15 +863,15 @@ async fn start_fallback_org_gateway(
             }),
         )
         .route(
-            "/v1/org/offline-leases/issue",
+            "/v1/channel/offline-leases/issue",
             post(|| async { AxumJson(json!({ "ok": false })) }),
         )
         .route(
-            "/v1/org/revocations/poll",
+            "/v1/channel/revocations/poll",
             get(|| async { AxumJson(json!({ "ok": true, "revocations": [] })) }),
         )
         .route(
-            "/v1/org/auth/me",
+            "/v1/channel/auth/me",
             get(|State(s): State<FallbackOrgGatewayState>| async move {
                 let dev_id = s.dev_device_id.lock().unwrap().clone();
                 let mut m = s.member.clone();
@@ -889,11 +889,11 @@ async fn start_fallback_org_gateway(
             }),
         )
         .route(
-            "/v1/org/projects",
+            "/v1/channel/projects",
             get(|| async { AxumJson(json!({ "ok": true, "projects": [] })) }),
         )
         .route(
-            "/v1/org/mcp-gateway/grants",
+            "/v1/channel/mcp-gateway/grants",
             post(|State(s): State<FallbackOrgGatewayState>, AxumJson(body): AxumJson<Value>| async move {
                 let mode = body["access_mode"].as_str().unwrap_or("read_only").to_string();
                 *s.access_mode.lock().unwrap() = mode;
@@ -902,14 +902,14 @@ async fn start_fallback_org_gateway(
             }),
         )
         .route(
-            "/v1/org/mcp-gateway/grants/{gid}",
+            "/v1/channel/mcp-gateway/grants/{gid}",
             delete(|State(s): State<FallbackOrgGatewayState>| async move {
                 *s.revoked.lock().unwrap() = true;
                 AxumJson(json!({ "ok": true }))
             }),
         )
         .route(
-            "/v1/org/mcp-gateway/{conn_id}/rpc",
+            "/v1/channel/mcp-gateway/{conn_id}/rpc",
             post(|State(s): State<FallbackOrgGatewayState>, AxumPath(conn_id): AxumPath<String>, AxumJson(body): AxumJson<Value>| async move {
                 if *s.revoked.lock().unwrap() {
                     s.audit_logs.lock().unwrap().push(json!({
@@ -963,7 +963,7 @@ async fn start_fallback_org_gateway(
             }),
         )
         .route(
-            "/v1/org/audit-logs",
+            "/v1/channel/audit-logs",
             get(|State(s): State<FallbackOrgGatewayState>| async move {
                 let logs = s.audit_logs.lock().unwrap().clone();
                 AxumJson(json!({ "ok": true, "audit_logs": logs }))
@@ -1042,7 +1042,7 @@ async fn p2b_org_mcp_gateway_rbac_audit_and_revocation_e2e() {
     let mut fallback_task: Option<tokio::task::JoinHandle<()>> = None;
 
     let (org_url, admin_tok, dev_login_handle, dev_pw, conn_id, grant_id, dev_member_id) =
-        if let Some(org_bin) = find_workspace_bin("wpmmcc-org-server") {
+        if let Some(org_bin) = std::env::var_os("WPMMCC_CHANNEL_SERVER_BIN").map(PathBuf::from).or_else(|| find_workspace_bin("wpmmcc-channel-server")) {
             let rng = SystemRandom::new();
             let cloud_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
             let cloud_kp = Ed25519KeyPair::from_pkcs8(cloud_pkcs8.as_ref()).unwrap();
@@ -1082,15 +1082,15 @@ async fn p2b_org_mcp_gateway_rbac_audit_and_revocation_e2e() {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .expect("spawn wpmmcc-org-server");
+                .expect("spawn wpmmcc-channel-server");
             let mut cg = ChildGuard::new(child);
             let base = format!("http://127.0.0.1:{port}");
-            wait_http_ready(&format!("{base}/v1/org/info"), Some(&mut cg), Duration::from_secs(15)).await;
+            wait_http_ready(&format!("{base}/v1/channel/info"), Some(&mut cg), Duration::from_secs(15)).await;
             org_proc_guard = Some(cg);
 
             let owner_pw = "OwnerPass-P2B-123!";
             let boot: Value = client
-                .post(format!("{base}/v1/org/bootstrap"))
+                .post(format!("{base}/v1/channel/bootstrap"))
                 .header("X-Org-Bootstrap-Token", &boot_tok)
                 .json(&json!({
                     "organization_name": "P2B Acceptance Org",
@@ -1109,7 +1109,7 @@ async fn p2b_org_mcp_gateway_rbac_audit_and_revocation_e2e() {
             assert_eq!(boot["ok"], true, "org bootstrap failed: {boot}");
 
             let owner_login: Value = client
-                .post(format!("{base}/v1/org/auth/login"))
+                .post(format!("{base}/v1/channel/auth/login"))
                 .json(&json!({
                     "login_handle": "owner@p2b.invalid",
                     "password": owner_pw,
@@ -1125,7 +1125,7 @@ async fn p2b_org_mcp_gateway_rbac_audit_and_revocation_e2e() {
             let dev_login_handle = "dev-gw@p2b.invalid".to_string();
             let dev_pw = "DevPass-P2B-123!".to_string();
             let dev_created: Value = client
-                .post(format!("{base}/v1/org/members"))
+                .post(format!("{base}/v1/channel/members"))
                 .bearer_auth(&admin_tok)
                 .json(&json!({
                     "login_handle": dev_login_handle,
@@ -1145,7 +1145,7 @@ async fn p2b_org_mcp_gateway_rbac_audit_and_revocation_e2e() {
                 .to_string();
 
             let sec_resp: Value = client
-                .post(format!("{base}/v1/org/vault/secrets"))
+                .post(format!("{base}/v1/channel/vault/secrets"))
                 .bearer_auth(&admin_tok)
                 .json(&json!({
                     "scope_kind": "mcp_platform",
@@ -1163,7 +1163,7 @@ async fn p2b_org_mcp_gateway_rbac_audit_and_revocation_e2e() {
             let vault_secret_id = sec_resp["secret"]["secret_id"].as_str().unwrap().to_string();
 
             let conn_resp: Value = client
-                .post(format!("{base}/v1/org/mcp-gateway/connections"))
+                .post(format!("{base}/v1/channel/mcp-gateway/connections"))
                 .bearer_auth(&admin_tok)
                 .json(&json!({
                     "platform_id": "feishu",
@@ -1186,7 +1186,7 @@ async fn p2b_org_mcp_gateway_rbac_audit_and_revocation_e2e() {
                 .to_string();
 
             let grant_resp: Value = client
-                .post(format!("{base}/v1/org/mcp-gateway/grants"))
+                .post(format!("{base}/v1/channel/mcp-gateway/grants"))
                 .bearer_auth(&admin_tok)
                 .json(&json!({
                     "conn_id": conn_id,
@@ -1323,7 +1323,7 @@ async fn p2b_org_mcp_gateway_rbac_audit_and_revocation_e2e() {
         upgrade_payload["member_id"] = Value::String(mid);
     }
     let upg_resp = client
-        .post(format!("{org_url}/v1/org/mcp-gateway/grants"))
+        .post(format!("{org_url}/v1/channel/mcp-gateway/grants"))
         .bearer_auth(&admin_tok)
         .json(&upgrade_payload)
         .send()
@@ -1348,7 +1348,7 @@ async fn p2b_org_mcp_gateway_rbac_audit_and_revocation_e2e() {
 
     // 4. org_audit_logs must record BOTH deny and allow without leaking secrets.
     let logs: Value = client
-        .get(format!("{org_url}/v1/org/audit-logs?limit=50"))
+        .get(format!("{org_url}/v1/channel/audit-logs?limit=50"))
         .bearer_auth(&admin_tok)
         .send()
         .await
@@ -1376,7 +1376,7 @@ async fn p2b_org_mcp_gateway_rbac_audit_and_revocation_e2e() {
 
     // 5. Instant revocation immediately blocks subsequent DataConnectionInvoke (`AuthScopeViolation`).
     let del_resp = client
-        .delete(format!("{org_url}/v1/org/mcp-gateway/grants/{grant_id}"))
+        .delete(format!("{org_url}/v1/channel/mcp-gateway/grants/{grant_id}"))
         .bearer_auth(&admin_tok)
         .send()
         .await

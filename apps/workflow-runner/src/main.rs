@@ -489,7 +489,7 @@ impl WorkflowNodeExecutor for RemoteNodeExecutor {
                         message: "remote workflow-runner requires WPMMCC_ORG_SERVER_URL (or node config.org_server_url) to proxy app_data_connection via org-server MCP gateway".to_string(),
                     })?;
                 let rpc_url_raw = format!(
-                    "{}/v1/org/mcp-gateway/{}/rpc",
+                    "{}/v1/channel/mcp-gateway/{}/rpc",
                     org_url.trim_end_matches('/'),
                     eff_conn_id
                 );
@@ -1796,7 +1796,7 @@ mod tests {
         let org_addr = org_listener.local_addr().unwrap();
         let org_task = tokio::spawn(async move {
             let app = Router::new().route(
-                "/v1/org/mcp-gateway/{conn_id}/rpc",
+                "/v1/channel/mcp-gateway/{conn_id}/rpc",
                 post(
                     move |AxumPath(conn_id): AxumPath<String>,
                           headers: HeaderMap,

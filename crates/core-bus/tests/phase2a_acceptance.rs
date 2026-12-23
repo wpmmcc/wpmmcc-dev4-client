@@ -849,7 +849,7 @@ async fn p2a_org_workspace_bastion_routing_rejects_local_org_ssh_keys() {
 
     let app = Router::new()
         .route(
-            "/v1/org/auth/login",
+            "/v1/channel/auth/login",
             post({
                 let dev_slot = dev_slot_login;
                 move |State(st): State<MockOrgState>, AxumJson(body): AxumJson<Value>| async move {
@@ -871,7 +871,7 @@ async fn p2a_org_workspace_bastion_routing_rejects_local_org_ssh_keys() {
             }),
         )
         .route(
-            "/v1/org/devices/register",
+            "/v1/channel/devices/register",
             post(|State(st): State<MockOrgState>, AxumJson(body): AxumJson<Value>| async move {
                 let dev_id = body["device_id"].as_str().unwrap_or("").to_string();
                 let dev = FadeDeviceRecord {
@@ -890,15 +890,15 @@ async fn p2a_org_workspace_bastion_routing_rejects_local_org_ssh_keys() {
             }),
         )
         .route(
-            "/v1/org/offline-leases/issue",
+            "/v1/channel/offline-leases/issue",
             post(|| async { AxumJson(json!({ "ok": false })) }),
         )
         .route(
-            "/v1/org/revocations/poll",
+            "/v1/channel/revocations/poll",
             get(|| async { AxumJson(json!({ "ok": true, "revocations": [] })) }),
         )
         .route(
-            "/v1/org/auth/me",
+            "/v1/channel/auth/me",
             get({
                 let dev_slot = dev_slot_me;
                 move |State(st): State<MockOrgState>| async move {
@@ -919,11 +919,11 @@ async fn p2a_org_workspace_bastion_routing_rejects_local_org_ssh_keys() {
             }),
         )
         .route(
-            "/v1/org/projects",
+            "/v1/channel/projects",
             get(|| async { AxumJson(json!({ "ok": true, "projects": [] })) }),
         )
         .route(
-            "/v1/org/bastion/probe",
+            "/v1/channel/bastion/probe",
             post(
                 |State(st): State<MockOrgState>,
                  headers: HeaderMap,
@@ -949,7 +949,7 @@ async fn p2a_org_workspace_bastion_routing_rejects_local_org_ssh_keys() {
             ),
         )
         .route(
-            "/v1/org/bastion/deploy",
+            "/v1/channel/bastion/deploy",
             post(
                 |State(st): State<MockOrgState>,
                  headers: HeaderMap,

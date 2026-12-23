@@ -222,7 +222,7 @@ async fn try_spawn_real_org_server(
     seat_limit: Option<u32>,
     initial_dept_name: &str,
 ) -> Option<(RealOrgHandle, String)> {
-    let org_bin = find_workspace_bin("wpmmcc-org-server")?;
+    let org_bin = std::env::var_os("WPMMCC_CHANNEL_SERVER_BIN").map(PathBuf::from).or_else(|| find_workspace_bin("wpmmcc-channel-server"))?;
     let rng = SystemRandom::new();
     let cloud_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
     let cloud_kp = Ed25519KeyPair::from_pkcs8(cloud_pkcs8.as_ref()).unwrap();
@@ -244,11 +244,11 @@ async fn try_spawn_real_org_server(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn wpmmcc-org-server");
+        .expect("spawn wpmmcc-channel-server");
     let mut cg = ChildGuard::new(child);
     let base_url = format!("http://127.0.0.1:{port}");
     wait_http_ready(
-        &format!("{base_url}/v1/org/info"),
+        &format!("{base_url}/v1/channel/info"),
         Some(&mut cg),
         Duration::from_secs(15),
     )
@@ -258,7 +258,7 @@ async fn try_spawn_real_org_server(
     let owner_login = format!("owner@{org_id}.invalid");
     let owner_pw = "OwnerPass-P2D-123!";
     let boot: Value = client
-        .post(format!("{base_url}/v1/org/bootstrap"))
+        .post(format!("{base_url}/v1/channel/bootstrap"))
         .header("x-org-bootstrap-token", &boot_tok)
         .json(&json!({
             "organization_name": format!("Org {org_id}"),
@@ -282,7 +282,7 @@ async fn try_spawn_real_org_server(
         .to_string();
 
     let login: Value = client
-        .post(format!("{base_url}/v1/org/auth/login"))
+        .post(format!("{base_url}/v1/channel/auth/login"))
         .json(&json!({
             "login_handle": owner_login,
             "password": owner_pw,
@@ -295,7 +295,7 @@ async fn try_spawn_real_org_server(
         .unwrap();
     let owner_token = login["access_token"].as_str().unwrap().to_string();
     let info: Value = client
-        .get(format!("{base_url}/v1/org/info"))
+        .get(format!("{base_url}/v1/channel/info"))
         .send()
         .await
         .unwrap()
@@ -627,13 +627,13 @@ async fn p2d_encrypted_backup_wpmbak1_wrong_passphrase_and_org_escrow_retention(
         "expected remote object uploaded via WebDAV"
     );
 
-    // 3. Org Backup Escrow survives member revocation against real wpmmcc-org-server (if built)
+    // 3. Org Backup Escrow survives member revocation against real wpmmcc-channel-server (if built)
     if let Some((org, init_dept)) =
         try_spawn_real_org_server(&tmp.0, "oinst_p2d_bak", "org_p2d_bak", None, "Ops").await
     {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let dev_create: Value = client
-            .post(format!("{}/v1/org/members", org.base_url))
+            .post(format!("{}/v1/channel/members", org.base_url))
             .bearer_auth(&org.owner_token)
             .json(&json!({
                 "login_handle": "bak_dev@org_p2d_bak.invalid",
@@ -653,7 +653,7 @@ async fn p2d_encrypted_backup_wpmbak1_wrong_passphrase_and_org_escrow_retention(
         // Grant dev backup_create so dev can create an org-escrowed backup before revocation
         assert!(
             client
-                .put(format!("{}/v1/org/members/{dev_id}/grants", org.base_url))
+                .put(format!("{}/v1/channel/members/{dev_id}/grants", org.base_url))
                 .bearer_auth(&org.owner_token)
                 .json(&json!({ "extra_actions": ["backup_create"] }))
                 .send()
@@ -762,7 +762,7 @@ async fn p2d_encrypted_backup_wpmbak1_wrong_passphrase_and_org_escrow_retention(
 
         // Revoke dev on org-server
         let dev_login: Value = client
-            .post(format!("{}/v1/org/auth/login", org.base_url))
+            .post(format!("{}/v1/channel/auth/login", org.base_url))
             .json(&json!({
                 "login_handle": "bak_dev@org_p2d_bak.invalid",
                 "password": "DevPassword123!",
@@ -776,7 +776,7 @@ async fn p2d_encrypted_backup_wpmbak1_wrong_passphrase_and_org_escrow_retention(
         let dev_tok = dev_login["access_token"].as_str().unwrap().to_string();
 
         let rev_resp = client
-            .post(format!("{}/v1/org/revocations", org.base_url))
+            .post(format!("{}/v1/channel/revocations", org.base_url))
             .bearer_auth(&org.owner_token)
             .json(&json!({
                 "member_id": dev_id,
@@ -790,7 +790,7 @@ async fn p2d_encrypted_backup_wpmbak1_wrong_passphrase_and_org_escrow_retention(
 
         // Revoked dev CANNOT unwrap or read ledger, while owner STILL retains ledger & can unwrap DEK!
         let dev_unwrap = client
-            .post(format!("{}/v1/org/backups/escrow-unwrap", org.base_url))
+            .post(format!("{}/v1/channel/backups/escrow-unwrap", org.base_url))
             .bearer_auth(&dev_tok)
             .json(&json!({
                 "key_id": esc_key_id,
@@ -810,7 +810,7 @@ async fn p2d_encrypted_backup_wpmbak1_wrong_passphrase_and_org_escrow_retention(
         );
 
         let owner_ledger: Value = client
-            .get(format!("{}/v1/org/backups/ledger", org.base_url))
+            .get(format!("{}/v1/channel/backups/ledger", org.base_url))
             .bearer_auth(&org.owner_token)
             .send()
             .await
@@ -828,7 +828,7 @@ async fn p2d_encrypted_backup_wpmbak1_wrong_passphrase_and_org_escrow_retention(
         );
 
         let owner_unwrap: Value = client
-            .post(format!("{}/v1/org/backups/escrow-unwrap", org.base_url))
+            .post(format!("{}/v1/channel/backups/escrow-unwrap", org.base_url))
             .bearer_auth(&org.owner_token)
             .json(&json!({
                 "key_id": esc_key_id,
@@ -1065,13 +1065,13 @@ async fn p2d_git_platform_compat_and_org_branch_protection_merge_approval() {
     assert!(op_clone.ok, "personal Git clone failed: {:?}", op_clone.error);
     assert!(clone_dir.join(".git").is_dir());
 
-    // 2. Org Git branch protection & merge approval against real wpmmcc-org-server (if built)
+    // 2. Org Git branch protection & merge approval against real wpmmcc-channel-server (if built)
     if let Some((org, init_dept)) =
         try_spawn_real_org_server(&tmp.0, "oinst_p2d_git", "org_p2d_git", None, "Eng").await
     {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let dev: Value = client
-            .post(format!("{}/v1/org/members", org.base_url))
+            .post(format!("{}/v1/channel/members", org.base_url))
             .bearer_auth(&org.owner_token)
             .json(&json!({
                 "login_handle": "git_dev@org_p2d_git.invalid",
@@ -1089,7 +1089,7 @@ async fn p2d_git_platform_compat_and_org_branch_protection_merge_approval() {
         let dev_id = dev["member"]["member_id"].as_str().unwrap().to_string();
 
         let dev_login: Value = client
-            .post(format!("{}/v1/org/auth/login", org.base_url))
+            .post(format!("{}/v1/channel/auth/login", org.base_url))
             .json(&json!({
                 "login_handle": "git_dev@org_p2d_git.invalid",
                 "password": "DevPassword123!",
@@ -1103,7 +1103,7 @@ async fn p2d_git_platform_compat_and_org_branch_protection_merge_approval() {
         let dev_tok = dev_login["access_token"].as_str().unwrap().to_string();
 
         let repo: Value = client
-            .post(format!("{}/v1/org/git/repos", org.base_url))
+            .post(format!("{}/v1/channel/git/repos", org.base_url))
             .bearer_auth(&org.owner_token)
             .json(&json!({
                 "provider_kind": "self_hosted_gitea",
@@ -1125,7 +1125,7 @@ async fn p2d_git_platform_compat_and_org_branch_protection_merge_approval() {
         // Grant dev write access (not maintainer / not owner)
         assert!(
             client
-                .post(format!("{}/v1/org/git/grants", org.base_url))
+                .post(format!("{}/v1/channel/git/grants", org.base_url))
                 .bearer_auth(&org.owner_token)
                 .json(&json!({
                     "repo_id": repo_id,
@@ -1143,7 +1143,7 @@ async fn p2d_git_platform_compat_and_org_branch_protection_merge_approval() {
 
         // Dev direct push to protected branch `main` MUST return 403 ORG_GIT_BRANCH_PROTECTED
         let push_main = client
-            .post(format!("{}/v1/org/git/proxy/operate", org.base_url))
+            .post(format!("{}/v1/channel/git/proxy/operate", org.base_url))
             .bearer_auth(&dev_tok)
             .json(&json!({
                 "repo_id": repo_id,
@@ -1160,7 +1160,7 @@ async fn p2d_git_platform_compat_and_org_branch_protection_merge_approval() {
 
         // Dev opens Merge Request; dev cannot self-approve (403); owner approves & merges
         let mr: Value = client
-            .post(format!("{}/v1/org/git/merge-requests", org.base_url))
+            .post(format!("{}/v1/channel/git/merge-requests", org.base_url))
             .bearer_auth(&dev_tok)
             .json(&json!({
                 "repo_id": repo_id,
@@ -1178,7 +1178,7 @@ async fn p2d_git_platform_compat_and_org_branch_protection_merge_approval() {
 
         let self_approve = client
             .post(format!(
-                "{}/v1/org/git/merge-requests/{mr_id}/approve",
+                "{}/v1/channel/git/merge-requests/{mr_id}/approve",
                 org.base_url
             ))
             .bearer_auth(&dev_tok)
@@ -1190,7 +1190,7 @@ async fn p2d_git_platform_compat_and_org_branch_protection_merge_approval() {
 
         let owner_approve: Value = client
             .post(format!(
-                "{}/v1/org/git/merge-requests/{mr_id}/approve",
+                "{}/v1/channel/git/merge-requests/{mr_id}/approve",
                 org.base_url
             ))
             .bearer_auth(&org.owner_token)
@@ -1265,7 +1265,7 @@ async fn p2d_org_v4_streaming_templates_413_sign_dept_visibility_and_official_vs
     let Some((org, dept_a)) =
         try_spawn_real_org_server(&tmp.0, "oinst_p2d_tpl", "org_p2d_tpl", None, "DeptA").await
     else {
-        // If `wpmmcc-org-server` binary isn't built yet, still verify Personal Official vs ThisOrg fail-closed & SkillCatalogSearch.
+        // If `wpmmcc-channel-server` binary isn't built yet, still verify Personal Official vs ThisOrg fail-closed & SkillCatalogSearch.
         let p_cat = bus_owner
             .dispatch(
                 &CallerContext::HumanUi,
@@ -1285,7 +1285,7 @@ async fn p2d_org_v4_streaming_templates_413_sign_dept_visibility_and_official_vs
 
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let dept_b_resp: Value = client
-        .post(format!("{}/v1/org/departments", org.base_url))
+        .post(format!("{}/v1/channel/departments", org.base_url))
         .bearer_auth(&org.owner_token)
         .json(&json!({"name": "DeptB"}))
         .send()
@@ -1304,7 +1304,7 @@ async fn p2d_org_v4_streaming_templates_413_sign_dept_visibility_and_official_vs
         ("memb@org_p2d_tpl.invalid", "Member B", &dept_b),
     ] {
         let m: Value = client
-            .post(format!("{}/v1/org/members", org.base_url))
+            .post(format!("{}/v1/channel/members", org.base_url))
             .bearer_auth(&org.owner_token)
             .json(&json!({
                 "login_handle": login,
@@ -1425,7 +1425,7 @@ async fn p2d_org_v4_streaming_templates_413_sign_dept_visibility_and_official_vs
     );
     // Also verify org-server returns HTTP 413 TEMPLATE_TOO_LARGE directly on streaming upload
     let direct_413 = client
-        .post(format!("{}/v1/org/templates/upload", org.base_url))
+        .post(format!("{}/v1/channel/templates/upload", org.base_url))
         .bearer_auth(&org.owner_token)
         .header("content-type", "application/octet-stream")
         .header("x-template-name", "DirectTooBig")
@@ -1673,7 +1673,7 @@ async fn p2d_license_v1_signature_preservation_and_v2_seat_limit_enforcement() {
             (3, "seat3@org_seats_2.invalid"),
         ] {
             let m = client
-                .post(format!("{}/v1/org/members", org.base_url))
+                .post(format!("{}/v1/channel/members", org.base_url))
                 .bearer_auth(&org.owner_token)
                 .json(&json!({
                     "login_handle": handle,
@@ -1694,7 +1694,7 @@ async fn p2d_license_v1_signature_preservation_and_v2_seat_limit_enforcement() {
 
         // Local Owner may optionally set `internal_member_soft_cap = 3` -> member #4 blocked
         let cap_resp = client
-            .put(format!("{}/v1/org/policy/member-cap", org.base_url))
+            .put(format!("{}/v1/channel/policy/member-cap", org.base_url))
             .bearer_auth(&org.owner_token)
             .json(&json!({ "internal_member_soft_cap": 3 }))
             .send()
@@ -1703,7 +1703,7 @@ async fn p2d_license_v1_signature_preservation_and_v2_seat_limit_enforcement() {
         assert_eq!(cap_resp.status(), StatusCode::OK);
 
         let m4 = client
-            .post(format!("{}/v1/org/members", org.base_url))
+            .post(format!("{}/v1/channel/members", org.base_url))
             .bearer_auth(&org.owner_token)
             .json(&json!({
                 "login_handle": "seat4@org_seats_2.invalid",

@@ -44,7 +44,7 @@ async fn refresh(ws: &FadeWorkspace, token: Option<&String>) -> Refresh {
     let Ok(client) = builder.build() else {
         return Refresh::Denied;
     };
-    let Ok(resp) = client.get(format!("{base}/v1/org/revocations/poll"))
+    let Ok(resp) = client.get(format!("{base}/v1/channel/revocations/poll"))
         .query(&[("member_id", member), ("device_id", &ws.device_id)]).send().await else {
         return Refresh::Offline;
     };
@@ -68,7 +68,7 @@ async fn refresh(ws: &FadeWorkspace, token: Option<&String>) -> Refresh {
         };
     }
     let Some(token) = token else { return Refresh::Denied };
-    let Ok(response) = client.get(format!("{base}/v1/org/auth/me")).bearer_auth(token).send().await else {
+    let Ok(response) = client.get(format!("{base}/v1/channel/auth/me")).bearer_auth(token).send().await else {
         return Refresh::Offline;
     };
     if !response.status().is_success() {

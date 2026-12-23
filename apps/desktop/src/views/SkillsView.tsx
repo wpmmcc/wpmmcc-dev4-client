@@ -28,6 +28,7 @@ interface Props {
   projectDir: string;
   refreshToken: number;
   activeWorkspace?: FadeWorkspaceDto | null;
+  resourceKind?: "skill" | "mcp" | "plugin";
 }
 
 interface OrgTemplateSkillDraft {
@@ -47,7 +48,7 @@ interface OrgTemplateSkillDraft {
  * - Independent organization skills are fetched strictly from the connected `org-server` via
  *   `fade_template_catalog_query`; legacy cloud org skill endpoints are NEVER called.
  */
-export default function SkillsView({ projectDir, refreshToken, activeWorkspace }: Props) {
+export default function SkillsView({ projectDir, refreshToken, activeWorkspace, resourceKind = "skill" }: Props) {
   const { locale, t } = useI18n();
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [orgTemplateSkills, setOrgTemplateSkills] = useState<OrgTemplateSkillDraft[]>([]);
@@ -67,7 +68,7 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace }
   // Org Skill draft submit state (org_template_submit -> connected org-server)
   const [draftName, setDraftName] = useState("org-custom-skill");
   const [draftVersion, setDraftVersion] = useState("1.0.0");
-  const [draftKind, setDraftKind] = useState<"skill" | "mcp" | "plugin">("skill");
+
   const [draftSummary, setDraftSummary] = useState("");
   const [draftArchivePath, setDraftArchivePath] = useState("");
   const [draftVisibility, setDraftVisibility] = useState<
@@ -121,7 +122,7 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace }
         command: "fade_template_catalog_query",
         params: {
           workspace_id: resolvedWs.workspace_id,
-          resource_kind: null,
+          resource_kind: resourceKind,
           target_platform: null,
           direct_template_id: null,
         },
@@ -154,15 +155,15 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace }
       }
       const rawOrg = Array.isArray(payload.org_templates) ? payload.org_templates : [];
       setOrgTemplateSkills(
-        rawOrg.filter((item) => ["skill", "mcp", "plugin"].includes(item.resource_kind))
+        rawOrg.filter((item) => item.resource_kind === resourceKind)
       );
     } finally {
       setOrgLoading(false);
     }
-  }, [activeWorkspace, locale, t]);
+  }, [activeWorkspace, locale, resourceKind, t]);
 
   useEffect(() => {
-    void load();
+    if (resourceKind === "skill") void load();
     void loadOrgSkills();
     void dispatch(null, { command: "agent_scan" })
       .then((agRes) => {
@@ -192,7 +193,7 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace }
         }
       })
       .catch(() => {});
-  }, [load, loadOrgSkills, refreshToken]);
+  }, [resourceKind, load, loadOrgSkills, refreshToken]);
 
   const toggleTargetAgent = (agentId: string) => {
     setSelectedTargetAgents((prev) =>
@@ -289,7 +290,7 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace }
             workspace_id: effectiveWorkspace.workspace_id,
             template_id: null,
             name: draftName.trim(),
-            resource_kind: draftKind,
+            resource_kind: resourceKind,
             version: draftVersion.trim() || "1.0.0",
             summary: draftSummary.trim(),
             archive_path: draftArchivePath.trim(),
@@ -325,6 +326,23 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace }
 
   return (
     <div className="mx-auto max-w-6xl space-y-4" data-testid="skills-workbench">
+          {notice && (
+            <p className="text-emerald-700" data-testid="skills-org-submit-notice">
+              {notice}
+            </p>
+          )}
+          {error && (
+            <p className="text-rose-700" data-testid="skills-error">
+              {error}
+            </p>
+          )}
+      {!isOrgWorkspace && (
+        <p className="text-xs text-ink-500" data-testid="org-skills-personal-hint">
+          {t("orgSkillsNotConnectedHint")}
+        </p>
+      )}
+      {resourceKind === "skill" && (
+        <>
       <TipBanner id="skills-workbench">{t("tipSkillsWorkbench")}</TipBanner>
 
       <Panel data-testid="skills-scope-official-section">
@@ -346,16 +364,7 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace }
               {t("skillsImportedTo")}: {lastPath}
             </p>
           )}
-          {notice && (
-            <p className="text-emerald-700" data-testid="skills-org-submit-notice">
-              {notice}
-            </p>
-          )}
-          {error && (
-            <p className="text-rose-700" data-testid="skills-error">
-              {error}
-            </p>
-          )}
+
         </div>
 
         <div className="space-y-3 border-t border-ink-100 p-4" data-testid="skills-list">
@@ -431,7 +440,10 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace }
           )}
         </div>
       </Panel>
+        </>
+      )}
 
+      {isOrgWorkspace && (
       <Panel data-testid="org-skills-panel">
         <div data-testid="skills-scope-this-org-section">
           <PanelHeader
@@ -444,7 +456,6 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace }
             }
             desc={t("orgSkillsIndependentDesc")}
             action={
-              isOrgWorkspace ? (
                 <Button
                   size="sm"
                   variant="secondary"
@@ -455,16 +466,10 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace }
                   <RefreshCw className={`h-3.5 w-3.5 ${orgLoading ? "animate-spin" : ""}`} />
                   <span>{t("orgSkillsReloadBtn")}</span>
                 </Button>
-              ) : undefined
             }
           />
           <div className="space-y-3 px-4 py-3 text-xs">
-            {!isOrgWorkspace ? (
-              <p className="text-ink-500" data-testid="org-skills-personal-hint">
-                {t("orgSkillsNotConnectedHint")}
-              </p>
-            ) : (
-              <>
+
                 {effectiveWorkspace?.org_server_url && (
                   <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-500">
                     <span className="font-semibold text-ink-700">
@@ -591,20 +596,7 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace }
                         className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
                       />
                     </Field>
-                    <Field label={t("orgSkillsSubmitKindLabel")}>
-                      <select
-                        data-testid="skills-org-submit-kind-select"
-                        value={draftKind}
-                        onChange={(e) =>
-                          setDraftKind(e.target.value as "skill" | "mcp" | "plugin")
-                        }
-                        className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
-                      >
-                        <option value="skill">skill</option>
-                        <option value="mcp">mcp</option>
-                        <option value="plugin">plugin</option>
-                      </select>
-                    </Field>
+
                     <div className="md:col-span-2">
                       <Field label={t("orgTplArchivePathLabel")}>
                         <div className="flex gap-1.5">
@@ -689,11 +681,11 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace }
                     </Button>
                   </div>
                 </div>
-              </>
-            )}
+
           </div>
         </div>
       </Panel>
+      )}
     </div>
   );
 }

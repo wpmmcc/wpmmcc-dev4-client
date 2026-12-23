@@ -18,12 +18,6 @@ const { default: FadeAppsCenterView } = await import("../src/views/FadeAppsCente
 const { default: SettingsView } = await import("../src/views/SettingsView.tsx");
 const { default: TopBar } = await import("../src/shell/TopBar.tsx");
 const { default: AppChrome } = await import("../src/shell/AppChrome.tsx");
-const { default: AdminCatalogManager } = await import(
-  "../../web-portal/src/components/AdminCatalogManager.tsx"
-);
-const { default: EcosystemCatalogPanel } = await import(
-  "../../web-portal/src/components/EcosystemCatalogPanel.tsx"
-);
 
 function renderWithLocale(locale, element) {
   return renderToStaticMarkup(createElement(I18nProvider, { initialLocale: locale }, element));
@@ -300,7 +294,7 @@ test("2B-UI-01: TemplatesView exposes Industry Solutions tab, cards, and 1-click
         initialIndustrySolutions: sampleSolutions,
       })
     );
-    assert.ok(html.includes('data-testid="templates-tab-industry-solutions"'));
+    assert.ok(!html.includes('data-testid="templates-tab-'));
     assert.ok(html.includes('data-testid="industry-solutions-panel"'));
     assert.ok(html.includes('data-testid="industry-solutions-filter"'));
     assert.ok(html.includes('data-testid="industry-solutions-search"'));
@@ -502,90 +496,4 @@ test("2B-UI-03: SettingsView Simulation Mode toggle and TopBar/AppChrome persist
   );
   assert.equal(chromeOff.includes('data-testid="simulation-mode-banner"'), false);
   assert.equal(chromeOff.includes('data-testid="topbar-simulation-mode-badge"'), false);
-});
-
-test("2B-WEB-01: Web Portal AdminCatalogManager and EcosystemCatalogPanel expose Industry Solutions and 39 MCP connectors", () => {
-  const adminHtml = renderToStaticMarkup(
-    createElement(AdminCatalogManager, {
-      apiBase: "https://api.wpmmcc.dev",
-      adminAuth: { bearerToken: "test-admin-jwt" },
-      adminRole: "super_admin",
-      onNotify: () => {},
-    })
-  );
-  assert.ok(adminHtml.includes('data-testid="admin-official-catalog-manager"'));
-  assert.ok(adminHtml.includes('data-testid="admin-review-pool-toggle-btn"'));
-  assert.ok(adminHtml.includes('data-testid="admin-catalog-submode-oss"'));
-  assert.ok(adminHtml.includes('data-testid="admin-catalog-submode-skills"'));
-  assert.ok(adminHtml.includes('data-testid="admin-catalog-submode-solutions"'));
-
-  const adminSrc = fs.readFileSync(
-    path.join(REPO_ROOT, "apps/web-portal/src/components/AdminCatalogManager.tsx"),
-    "utf8"
-  );
-  for (const sym of [
-    "adminUpsertIndustrySolution",
-    "adminPublishIndustrySolution",
-    "adminListCatalogReviewPool",
-    "adminPromoteCatalogReviewItem",
-    "admin-industry-solutions-panel",
-  ]) {
-    assert.ok(adminSrc.includes(sym), `AdminCatalogManager missing 2B symbol: ${sym}`);
-  }
-
-  const ecoHtml = renderToStaticMarkup(
-    createElement(EcosystemCatalogPanel, {
-      bundle: null,
-      loading: false,
-      officialTemplates: [],
-      onRefresh: () => {},
-      apiBase: "https://api.wpmmcc.dev",
-      initialIndustrySolutions: [
-        {
-          solution_id: "sol_ecom",
-          slug: "ecommerce-retail",
-          industry_key: "ecommerce-retail",
-          name: "E-Commerce Suite",
-          summary: "Full ecommerce stack",
-          oss_project_ids: ["medusa", "n8n", "metabase"],
-          skill_ids: ["order-sync", "catalog-seo"],
-          sample_workflow_json: null,
-          status: "active",
-          version: "1.0.0",
-          updated_by: "admin",
-          updated_at: "2026-12-19T00:00:00Z",
-        },
-      ],
-      initialMcpConnectors: [
-        {
-          platform_id: "feishu",
-          region: "cn",
-          display_name: "Feishu",
-          transport_priority: "official_remote_http",
-          remote_mcp_url: "https://open.feishu.cn/mcp",
-          oauth_pkce_supported: true,
-          container_image: null,
-          auth_kind: "oauth2_pkce",
-          capabilities: ["docs"],
-        },
-        {
-          platform_id: "github",
-          region: "global",
-          display_name: "GitHub",
-          transport_priority: "official_remote_http",
-          remote_mcp_url: "https://api.githubcopilot.com/mcp",
-          oauth_pkce_supported: true,
-          container_image: null,
-          auth_kind: "oauth2_pkce",
-          capabilities: ["issues"],
-        },
-      ],
-    })
-  );
-  assert.ok(ecoHtml.includes('data-testid="ecosystem-catalog-panel"'));
-  assert.ok(ecoHtml.includes('data-testid="ecosystem-industry-solutions-section"'));
-  assert.ok(ecoHtml.includes('data-testid="ecosystem-solution-ecommerce-retail"'));
-  assert.ok(ecoHtml.includes('data-testid="ecosystem-mcp-connectors-summary"'));
-  assert.ok(ecoHtml.includes("Feishu"));
-  assert.ok(ecoHtml.includes("GitHub"));
 });

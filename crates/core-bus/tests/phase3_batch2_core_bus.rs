@@ -95,7 +95,7 @@ fn run_git_checked(cwd: &Path, args: &[&str]) -> String {
 }
 
 /// Spawn a lightweight mock org-server supporting login, device register, auth/me, revocations/poll,
-/// projects, and `/v1/org/templates` (either serving filtered templates or returning an HTTP error status).
+/// projects, and `/v1/channel/templates` (either serving filtered templates or returning an HTTP error status).
 async fn spawn_mock_org_server(
     org_instance_id: &str,
     org_id: &str,
@@ -157,7 +157,7 @@ async fn spawn_mock_org_server(
 
     let router = Router::new()
         .route(
-            "/v1/org/auth/login",
+            "/v1/channel/auth/login",
             post(move |State(st): State<MockOrgState>, AxumJson(body): AxumJson<Value>| async move {
                 let now = Utc::now().to_rfc3339();
                 let login = body["login_handle"]
@@ -193,7 +193,7 @@ async fn spawn_mock_org_server(
             }),
         )
         .route(
-            "/v1/org/devices/register",
+            "/v1/channel/devices/register",
             post(|State(st): State<MockOrgState>, AxumJson(body): AxumJson<Value>| async move {
                 let dev_id = body["device_id"]
                     .as_str()
@@ -216,15 +216,15 @@ async fn spawn_mock_org_server(
             }),
         )
         .route(
-            "/v1/org/offline-leases/issue",
+            "/v1/channel/offline-leases/issue",
             post(|| async { AxumJson(json!({ "ok": false })) }),
         )
         .route(
-            "/v1/org/revocations/poll",
+            "/v1/channel/revocations/poll",
             get(|| async { AxumJson(json!({ "ok": true, "revocations": [] })) }),
         )
         .route(
-            "/v1/org/auth/me",
+            "/v1/channel/auth/me",
             get(move |State(st): State<MockOrgState>| async move {
                 let dev_id = st.last_device_id.lock().unwrap().clone();
                 let mut m = make_member(&st.inst_id, &st.org_id, "alice@org.example");
@@ -242,11 +242,11 @@ async fn spawn_mock_org_server(
             }),
         )
         .route(
-            "/v1/org/projects",
+            "/v1/channel/projects",
             get(|| async { AxumJson(json!({ "ok": true, "projects": [] })) }),
         )
         .route(
-            "/v1/org/templates",
+            "/v1/channel/templates",
             get(
                 |State(st): State<MockOrgState>, Query(params): Query<HashMap<String, String>>| async move {
                     if let Some(err_status) = st.fail_templates_status {

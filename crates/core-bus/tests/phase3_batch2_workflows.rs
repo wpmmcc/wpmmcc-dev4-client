@@ -277,7 +277,7 @@ async fn spawn_mock_org_server(
 
     let app = Router::new()
         .route(
-            "/v1/org/auth/login",
+            "/v1/channel/auth/login",
             post(
                 |State(st): State<MockOrgServerState>, AxumJson(body): AxumJson<Value>| async move {
                     let dev_id = body["device_id"].as_str().unwrap_or("").to_string();
@@ -298,7 +298,7 @@ async fn spawn_mock_org_server(
             ),
         )
         .route(
-            "/v1/org/devices/register",
+            "/v1/channel/devices/register",
             post(
                 |State(st): State<MockOrgServerState>, AxumJson(body): AxumJson<Value>| async move {
                     let dev_id = body["device_id"].as_str().unwrap_or("").to_string();
@@ -320,15 +320,15 @@ async fn spawn_mock_org_server(
             ),
         )
         .route(
-            "/v1/org/offline-leases/issue",
+            "/v1/channel/offline-leases/issue",
             post(|| async { AxumJson(json!({ "ok": false })) }),
         )
         .route(
-            "/v1/org/revocations/poll",
+            "/v1/channel/revocations/poll",
             get(|| async { AxumJson(json!({ "ok": true, "revocations": [] })) }),
         )
         .route(
-            "/v1/org/auth/me",
+            "/v1/channel/auth/me",
             get(|State(st): State<MockOrgServerState>| async move {
                 let dev_id = st.device_id.lock().unwrap().clone();
                 let mut m = st.member.lock().unwrap().clone();
@@ -346,7 +346,7 @@ async fn spawn_mock_org_server(
             }),
         )
         .route(
-            "/v1/org/projects",
+            "/v1/channel/projects",
             get(|| async { AxumJson(json!({ "ok": true, "projects": [] })) }),
         )
         .with_state(state);

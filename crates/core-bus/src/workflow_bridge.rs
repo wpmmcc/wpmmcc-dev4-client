@@ -1697,7 +1697,7 @@ impl CommandBus {
             if sync["revoked"] == true {
                 return Err(wf_err(
                     ErrorCode::AuthScopeViolation,
-                    "组织工作空间已撤权，拒绝工作流访问",
+                    "频道工作空间已撤权，拒绝工作流访问",
                     "请重新连接或切换至个人工作空间。",
                 ));
             }
@@ -1712,7 +1712,7 @@ impl CommandBus {
                 wf_err(
                     ErrorCode::AuthScopeViolation,
                     format!("工作空间 `{ws_id}` 不存在或未连接"),
-                    "请先连接对应组织或切换至有效工作空间。",
+                    "请先连接对应频道或切换至有效工作空间。",
                 )
             })?;
 
@@ -1752,8 +1752,8 @@ impl CommandBus {
             let member = reg.member_grants.get(&ws_id).ok_or_else(|| {
                 wf_err(
                     ErrorCode::AuthScopeViolation,
-                    format!("ORG_HOST_SCOPE_DENIED: 缺少组织成员主机 `{hid}` 授权记录"),
-                    "请联系组织管理员授予目标主机权限。",
+                    format!("ORG_HOST_SCOPE_DENIED: 缺少频道成员主机 `{hid}` 授权记录"),
+                    "请联系频道管理员授予目标主机权限。",
                 )
             })?;
             if !member
@@ -1767,7 +1767,7 @@ impl CommandBus {
                         "ORG_HOST_SCOPE_DENIED: member `{}` is not granted target host `{hid}`",
                         member.login_handle
                     ),
-                    "请联系组织管理员在 granted_host_ids 中授予目标主机权限。",
+                    "请联系频道管理员在 granted_host_ids 中授予目标主机权限。",
                 ));
             }
         }

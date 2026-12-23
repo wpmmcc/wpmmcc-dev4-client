@@ -5,8 +5,8 @@
 //! - Rejects any non-RFC-1123 or injection-bearing `tunnel_domain` (`ErrorCode::ValidationFailed`).
 //! - Rejects any non-loopback Caddy Admin listen address (`ErrorCode::ValidationFailed`).
 //! - In `Organization` workspace:
-//!   - `cf_tunnel` proxies through `org-server` `POST /v1/org/cf/routes` (never exposing org CF API tokens to client).
-//!   - `ssh_reverse_caddy` validates `org_host_grants` port ranges & domains via `org-server` `POST /v1/org/bastion/tunnel` / `/authorize`.
+//!   - `cf_tunnel` proxies through `org-server` `POST /v1/channel/cf/routes` (never exposing org CF API tokens to client).
+//!   - `ssh_reverse_caddy` validates `org_host_grants` port ranges & domains via `org-server` `POST /v1/channel/bastion/tunnel` / `/authorize`.
 //! - On member/device revocation, `teardown_workspace_tunnels` cancels every active `russh` reverse tunnel and removes member Caddy routes.
 
 use std::collections::BTreeSet;
@@ -78,7 +78,7 @@ fn map_org_error(status: reqwest::StatusCode, body_val: &Value, fallback: &str) 
     CommandError {
         code,
         message: msg,
-        hint: "请检查组织管理员配置的域名、端口范围或 Cloudflare 授权。".into(),
+        hint: "请检查频道管理员配置的域名、端口范围或 Cloudflare 授权。".into(),
         retryable: status.is_server_error(),
     }
 }
@@ -116,7 +116,7 @@ impl CommandBus {
             ) else {
                 return Err(CommandError {
                     code: ErrorCode::AuthScopeViolation,
-                    message: "组织工作空间未连接 org-server，无法校验 Caddy 部署与路由权限".into(),
+                    message: "频道工作空间未连接 org-server，无法校验 Caddy 部署与路由权限".into(),
                     hint: String::new(),
                     retryable: false,
                 });
@@ -124,7 +124,7 @@ impl CommandBus {
             if !domains.is_empty() {
                 let client = build_org_http_client()?;
                 let auth_url = format!(
-                    "{}/v1/org/bastion/tunnels/authorize",
+                    "{}/v1/channel/bastion/tunnels/authorize",
                     org_url.trim_end_matches('/')
                 );
                 for dom in &domains {
@@ -143,14 +143,14 @@ impl CommandBus {
                         .await
                         .map_err(|e| CommandError {
                             code: ErrorCode::EnvUnavailable,
-                            message: format!("校验组织隧道权限失败: {e}"),
+                            message: format!("校验频道隧道权限失败: {e}"),
                             hint: String::new(),
                             retryable: true,
                         })?;
                     if !resp.status().is_success() {
                         let st = resp.status();
                         let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-                        return Err(map_org_error(st, &val, "组织未授权在此主机/端口部署 Caddy 路由"));
+                        return Err(map_org_error(st, &val, "频道未授权在此主机/端口部署 Caddy 路由"));
                     }
                 }
             }
@@ -294,13 +294,13 @@ impl CommandBus {
                 ) else {
                     return Err(CommandError {
                         code: ErrorCode::AuthScopeViolation,
-                        message: "组织工作空间未连接 org-server，无法代理分配 Cloudflare Tunnel 路由".into(),
+                        message: "频道工作空间未连接 org-server，无法代理分配 Cloudflare Tunnel 路由".into(),
                         hint: String::new(),
                         retryable: false,
                     });
                 };
                 let client = build_org_http_client()?;
-                let cf_url = format!("{}/v1/org/cf/routes", org_url.trim_end_matches('/'));
+                let cf_url = format!("{}/v1/channel/cf/routes", org_url.trim_end_matches('/'));
                 let resp = client
                     .post(&cf_url)
                     .bearer_auth(tok)
@@ -439,14 +439,14 @@ impl CommandBus {
                     ) else {
                         return Err(CommandError {
                             code: ErrorCode::AuthScopeViolation,
-                            message: "组织工作空间未连接 org-server，无法校验隧道权限".into(),
+                            message: "频道工作空间未连接 org-server，无法校验隧道权限".into(),
                             hint: String::new(),
                             retryable: false,
                         });
                     };
                     let client = build_org_http_client()?;
                     let auth_url = format!(
-                        "{}/v1/org/bastion/tunnels/authorize",
+                        "{}/v1/channel/bastion/tunnels/authorize",
                         org_url.trim_end_matches('/')
                     );
                     let resp = client
@@ -472,7 +472,7 @@ impl CommandBus {
                     if !resp.status().is_success() {
                         let st = resp.status();
                         let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-                        return Err(map_org_error(st, &val, "组织拒绝建立 SSH 反向隧道与 Caddy 路由"));
+                        return Err(map_org_error(st, &val, "频道拒绝建立 SSH 反向隧道与 Caddy 路由"));
                     }
                 }
                 final_remote_port = Some(dial_port);
@@ -501,7 +501,7 @@ impl CommandBus {
                     ) else {
                         return Err(CommandError {
                             code: ErrorCode::AuthScopeViolation,
-                            message: "组织工作空间未连接 org-server，无法校验 SSH 反向隧道权限".into(),
+                            message: "频道工作空间未连接 org-server，无法校验 SSH 反向隧道权限".into(),
                             hint: String::new(),
                             retryable: false,
                         });
@@ -515,7 +515,7 @@ impl CommandBus {
                     if let Some((org_url, tok)) = org_creds {
                         let client = build_org_http_client()?;
                         let auth_url = format!(
-                            "{}/v1/org/bastion/tunnels/authorize",
+                            "{}/v1/channel/bastion/tunnels/authorize",
                             org_url.trim_end_matches('/')
                         );
                         let resp = client
@@ -541,7 +541,7 @@ impl CommandBus {
                         if !resp.status().is_success() {
                             let st = resp.status();
                             let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-                            return Err(map_org_error(st, &val, "组织拒绝建立 SSH 反向隧道与 Caddy 路由"));
+                            return Err(map_org_error(st, &val, "频道拒绝建立 SSH 反向隧道与 Caddy 路由"));
                         }
                     }
 
@@ -614,7 +614,7 @@ impl CommandBus {
                             }
                         };
                         let bastion_url =
-                            format!("{}/v1/org/bastion/tunnel", org_url.trim_end_matches('/'));
+                            format!("{}/v1/channel/bastion/tunnel", org_url.trim_end_matches('/'));
                         let resp = match client
                             .post(&bastion_url)
                             .bearer_auth(tok)
@@ -645,7 +645,7 @@ impl CommandBus {
                             let st = resp.status();
                             let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
                             let _ = self.reverse_tunnels.close_route(&route_id).await;
-                            return Err(map_org_error(st, &val, "组织拒绝记录 SSH 反向隧道路由"));
+                            return Err(map_org_error(st, &val, "频道拒绝记录 SSH 反向隧道路由"));
                         }
                     }
 
@@ -654,7 +654,7 @@ impl CommandBus {
                 } else if let Some((org_url, tok)) = org_creds {
                     let client = build_org_http_client()?;
                     let bastion_url =
-                        format!("{}/v1/org/bastion/tunnel", org_url.trim_end_matches('/'));
+                        format!("{}/v1/channel/bastion/tunnel", org_url.trim_end_matches('/'));
                     let resp = client
                         .post(&bastion_url)
                         .bearer_auth(tok)
@@ -677,7 +677,7 @@ impl CommandBus {
                     if !resp.status().is_success() {
                         let st = resp.status();
                         let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-                        return Err(map_org_error(st, &val, "组织拒绝建立 SSH 反向隧道与 Caddy 路由"));
+                        return Err(map_org_error(st, &val, "频道拒绝建立 SSH 反向隧道与 Caddy 路由"));
                     }
                     caddy_updated = true;
                     status = "active".to_string();
@@ -1076,7 +1076,7 @@ mod tests {
         let captured_clone = Arc::clone(&captured);
 
         let app = Router::new().route(
-            "/v1/org/cf/routes",
+            "/v1/channel/cf/routes",
             post(move |axum::Json(body): axum::Json<Value>| {
                 let c = Arc::clone(&captured_clone);
                 async move {
@@ -1133,7 +1133,7 @@ mod tests {
         let captured_clone = Arc::clone(&captured);
 
         let app = Router::new().route(
-            "/v1/org/bastion/tunnels/authorize",
+            "/v1/channel/bastion/tunnels/authorize",
             post(move |axum::Json(body): axum::Json<Value>| {
                 let c = Arc::clone(&captured_clone);
                 async move {
@@ -1167,7 +1167,7 @@ mod tests {
         )
         .await;
 
-        // 1. Omitting `upstream_port` (`None`) MUST still hit `/v1/org/bastion/tunnels/authorize` with port 8080 and fail closed on 403
+        // 1. Omitting `upstream_port` (`None`) MUST still hit `/v1/channel/bastion/tunnels/authorize` with port 8080 and fail closed on 403
         let denied = bus
             .dispatch(
                 &CallerContext::HumanUi,

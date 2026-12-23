@@ -521,7 +521,7 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
             seenSkillIds.add(ot.template_id);
             nextSkills.push({
               id: ot.template_id,
-              label: ot.name ? `[Org] ${ot.name} (${ot.template_id})` : ot.template_id,
+              label: ot.name ? `[${t("tplScopeThisOrgBadge")}] ${ot.name} (${ot.template_id})` : ot.template_id,
               source: "org",
             });
           }
@@ -543,7 +543,7 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
         setByoConfigs(cfgs);
       }
     }
-  }, [activeWorkspace.workspace_id, applyRunsPage]);
+  }, [activeWorkspace.workspace_id, applyRunsPage, t]);
 
   useEffect(() => {
     void loadWorkspaceResources();

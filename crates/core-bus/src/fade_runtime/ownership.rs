@@ -6,7 +6,7 @@ fn scope_error() -> CommandError {
     fade_err(
         ErrorCode::AuthScopeViolation,
         "项目归属未确认、冲突或当前空间无权访问",
-        "请核对项目登记和组织授权。",
+        "请核对项目登记和频道授权。",
     )
 }
 

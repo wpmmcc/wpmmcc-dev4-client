@@ -50,6 +50,7 @@ mod compose_app;
 mod app_backup;
 mod remote_app;
 mod direct_move;
+mod channels;
 
 pub use compose_app::validate_compose_recipe_security;
 
@@ -1491,6 +1492,12 @@ impl CommandBus {
         matches!(
             req,
             CommandRequest::FadeWorkspaceList
+                | CommandRequest::ChannelDirectory { .. }
+                | CommandRequest::ChannelJoined
+                | CommandRequest::ChannelApply { .. }
+                | CommandRequest::ChannelEnter { .. }
+                | CommandRequest::ChannelBind { .. }
+                | CommandRequest::ChannelUnbind { .. }
                 | CommandRequest::FadeWorkspaceProbeOrgInfo { .. }
                 | CommandRequest::FadeWorkspaceConnectOrg { .. }
                 | CommandRequest::FadeWorkspaceAcceptInviteAndConnect { .. }
@@ -2026,10 +2033,10 @@ impl CommandBus {
                         return Err(fade_err(
                             ErrorCode::AuthScopeViolation,
                             format!(
-                                "跨工作空间导出拦截: 目标项目属于组织空间 `{}`，禁止从 `{}` 空间越界打包或备份",
+                                "跨工作空间导出拦截: 目标项目属于频道空间 `{}`，禁止从 `{}` 空间越界打包或备份",
                                 w.workspace_id, reg.active_workspace_id
                             ),
-                            "请先切换至所属组织空间并确认具备显式项目导出授权 (Q05)。",
+                            "请先切换至所属频道空间并确认具备显式项目导出授权 (Q05)。",
                         ));
                     }
                     self.check_workspace_auth(
@@ -2045,10 +2052,10 @@ impl CommandBus {
                     return Err(fade_err(
                         ErrorCode::AuthScopeViolation,
                         format!(
-                            "组织受管目录导出默认拒绝 (Q05): 目录位于组织空间 `{}` 内且未获显式项目导出授权",
+                            "频道受管目录导出默认拒绝 (Q05): 目录位于频道空间 `{}` 内且未获显式项目导出授权",
                             w.workspace_id
                         ),
-                        "请联系组织管理员对具体项目开启导出授权。",
+                        "请联系频道管理员对具体项目开启导出授权。",
                     ));
                 }
             }
@@ -2062,8 +2069,8 @@ impl CommandBus {
             if action == FadeAction::ProjectExport {
                 return Err(fade_err(
                     ErrorCode::AuthScopeViolation,
-                    "ORG_PROJECT_EXPORT_DEFAULT_DENIED: 组织空间仅允许导出已登记且显式开启 export_allowed 的受权项目 (Q05)",
-                    "请检查目标项目是否已纳入组织项目授权清单。",
+                    "ORG_PROJECT_EXPORT_DEFAULT_DENIED: 频道空间仅允许导出已登记且显式开启 export_allowed 的受权项目 (Q05)",
+                    "请检查目标项目是否已纳入频道项目授权清单。",
                 ));
             }
         }
@@ -2236,7 +2243,7 @@ impl CommandBus {
                 fade_err(
                     ErrorCode::AuthScopeViolation,
                     format!("工作空间 `{workspace_id}` 不存在或未连接"),
-                    "请先连接对应组织或切换至有效工作空间。",
+                    "请先连接对应频道或切换至有效工作空间。",
                 )
             })?;
 
@@ -2278,6 +2285,14 @@ impl CommandBus {
         let mut reg = self.load_fade_registry()?;
 
         match req {
+            request @ (CommandRequest::ChannelDirectory { .. }
+                | CommandRequest::ChannelJoined
+                | CommandRequest::ChannelApply { .. }
+                | CommandRequest::ChannelEnter { .. }
+                | CommandRequest::ChannelBind { .. }
+                | CommandRequest::ChannelUnbind { .. }) => {
+                self.channel_request(&mut reg, request).await
+            }
             CommandRequest::FadeWorkspaceList => {
                 let mut assets: Vec<FadeAssetEnvelope> = Vec::new();
                 let claims = self.unique_project_claims(&reg)?;
@@ -2366,14 +2381,14 @@ impl CommandBus {
                     return Err(fade_err(
                         ErrorCode::InvalidParams,
                         "邀请码不能为空",
-                        "请填写组织管理员发放的一次性邀请码。",
+                        "请填写频道管理员发放的一次性邀请码。",
                     ));
                 }
                 if password.len() < 8 {
                     return Err(fade_err(
                         ErrorCode::InvalidParams,
                         "新成员密码长度至少为 8 位",
-                        "请设置不少于 8 位的独立组织成员密码。",
+                        "请设置不少于 8 位的独立频道成员密码。",
                     ));
                 }
                 let client = Self::build_org_http_client(&base, 8)?;
@@ -2388,15 +2403,15 @@ impl CommandBus {
                     accept_body["display_name"] = json!(dn);
                 }
                 let accept_resp = client
-                    .post(format!("{base}/v1/org/invitations/accept"))
+                    .post(format!("{base}/v1/channel/invitations/accept"))
                     .json(&accept_body)
                     .send()
                     .await
                     .map_err(|e| {
                         fade_err(
                             ErrorCode::EnvUnavailable,
-                            format!("连接组织后台 `{base}` 接受邀请失败: {e}"),
-                            "请确认组织后台地址可达且网络畅通。",
+                            format!("连接频道后台 `{base}` 接受邀请失败: {e}"),
+                            "请确认频道后台地址可达且网络畅通。",
                         )
                     })?;
                 let st = accept_resp.status();
@@ -2406,7 +2421,7 @@ impl CommandBus {
                     let srv_msg = body
                         .get("error")
                         .and_then(Value::as_str)
-                        .unwrap_or("接受组织邀请失败");
+                        .unwrap_or("接受频道邀请失败");
                     let err_code = match st.as_u16() {
                         400 => ErrorCode::InvalidParams,
                         401 | 403 => ErrorCode::AuthScopeViolation,
@@ -2433,8 +2448,8 @@ impl CommandBus {
                 if accepted_handle.is_empty() {
                     return Err(fade_err(
                         ErrorCode::InvalidParams,
-                        "组织邀请接受后缺少成员登录账号",
-                        "请填写组织成员账号并重试。",
+                        "频道邀请接受后缺少成员登录账号",
+                        "请填写频道成员账号并重试。",
                     ));
                 }
                 let connected = self
@@ -2464,7 +2479,7 @@ impl CommandBus {
                     return Err(fade_err(
                         ErrorCode::InvalidParams,
                         format!("目标工作空间 `{workspace_id}` 不存在"),
-                        "请先连接目标组织或切换至 personal 空间。",
+                        "请先连接目标频道或切换至 personal 空间。",
                     ));
                 };
                 // `Q06`: Switching foreground workspace does NOT stop background apps/tasks in other workspaces!
@@ -2520,7 +2535,7 @@ impl CommandBus {
                     ) {
                         let client = reqwest::Client::new();
                         if let Ok(resp) = client
-                            .post(format!("{}/v1/org/revocations", url))
+                            .post(format!("{}/v1/channel/revocations", url))
                             .bearer_auth(tok)
                             .json(&json!({
                                 "member_id": member_id,
@@ -2540,7 +2555,7 @@ impl CommandBus {
                     let rev_order = rev_order.filter(|o| o.workspace_id == ws_clone.workspace_id)
                         .ok_or_else(|| fade_err(
                             ErrorCode::EnvUnavailable,
-                            "组织后台未确认退组，不执行本地删除",
+                            "频道后台未确认退组，不执行本地删除",
                             "请联网同步撤权状态后重试。",
                         ))?;
                     let final_ord = Box::pin(self.apply_five_step_revocation(&mut reg, rev_order, None))
@@ -2566,11 +2581,11 @@ impl CommandBus {
                 self.save_fade_registry(&reg)?;
                 if let Some(tok) = token {
                     let failed = || fade_err(ErrorCode::EnvUnavailable,
-                        "本机已锁定，但组织后台未确认注销", "请在组织后台核对并撤销该设备会话。");
+                        "本机已锁定，但频道后台未确认注销", "请在频道后台核对并撤销该设备会话。");
                     let url = updated_ws.org_server_url.as_deref().ok_or_else(failed)?;
                     let client = reqwest::Client::builder().timeout(Duration::from_secs(4))
                         .redirect(reqwest::redirect::Policy::none()).build().map_err(|_| failed())?;
-                    let response = client.post(format!("{}/v1/org/auth/logout", url.trim_end_matches('/')))
+                    let response = client.post(format!("{}/v1/channel/auth/logout", url.trim_end_matches('/')))
                         .bearer_auth(tok).send().await.map_err(|_| failed())?;
                     if !response.status().is_success() {
                         return Err(failed());
@@ -3195,7 +3210,7 @@ impl CommandBus {
                     )
                     && let Ok(client) = Self::build_org_http_client(url, 10)
                     && let Ok(resp) = client
-                        .get(format!("{}/v1/org/templates", url.trim_end_matches('/')))
+                        .get(format!("{}/v1/channel/templates", url.trim_end_matches('/')))
                         .bearer_auth(tok)
                         .send()
                         .await
@@ -3230,7 +3245,7 @@ impl CommandBus {
                                 summary: item["summary"]
                                     .as_str()
                                     .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or("组织内部已审批私有模板")
+                                    .unwrap_or("频道内部已审批私有模板")
                                     .to_string(),
                             });
                         }
@@ -4779,7 +4794,7 @@ impl CommandBus {
                         reg.org_tokens.get(&ws.workspace_id),
                     ) {
                         (Some(url), Some(tok)) => {
-                            let req_url = format!("{}/v1/org/templates", url.trim_end_matches('/'));
+                            let req_url = format!("{}/v1/channel/templates", url.trim_end_matches('/'));
                             match reqwest::Client::builder()
                                 .timeout(Duration::from_secs(8))
                                 .build()
@@ -4839,7 +4854,7 @@ impl CommandBus {
                                                         summary: item["summary"]
                                                             .as_str()
                                                             .filter(|s| !s.trim().is_empty())
-                                                            .unwrap_or("组织私有受控模板")
+                                                            .unwrap_or("频道私有受控模板")
                                                             .to_string(),
                                                     });
                                                 }
@@ -4848,7 +4863,7 @@ impl CommandBus {
                                         Err(err) => {
                                             org_catalog_unavailable = true;
                                             org_catalog_error = Some(format!(
-                                                "解析组织私有模板库响应失败: {err}"
+                                                "解析频道私有模板库响应失败: {err}"
                                             ));
                                         }
                                     }
@@ -4856,14 +4871,14 @@ impl CommandBus {
                                 Ok(resp) => {
                                     org_catalog_unavailable = true;
                                     org_catalog_error = Some(format!(
-                                        "组织私有模板库返回异常状态码 HTTP {}",
+                                        "频道私有模板库返回异常状态码 HTTP {}",
                                         resp.status().as_u16()
                                     ));
                                 }
                                 Err(err) => {
                                     org_catalog_unavailable = true;
                                     org_catalog_error = Some(format!(
-                                        "无法连接组织私有模板库: {err}"
+                                        "无法连接频道私有模板库: {err}"
                                     ));
                                 }
                             }
@@ -4871,7 +4886,7 @@ impl CommandBus {
                         _ => {
                             org_catalog_unavailable = true;
                             org_catalog_error =
-                                Some("组织工作空间缺少服务地址或有效登录令牌，私库暂不可用".into());
+                                Some("频道工作空间缺少服务地址或有效登录令牌，私库暂不可用".into());
                         }
                     }
                 }
@@ -4885,7 +4900,7 @@ impl CommandBus {
                             format!(
                                 "模板 `{wanted_id}` 在当前工作空间 `{workspace_id}` 不可见或无权访问（旧链接越权已被拒绝, F05-01）"
                             ),
-                            "个人空间及未授权组织无法访问其他组织的私有模板库。",
+                            "个人空间及未授权频道无法访问其他频道的私有模板库。",
                         ));
                     };
                     let eff = entry.effective_maturity_for(&entry.version, &plat);
@@ -4968,7 +4983,7 @@ impl CommandBus {
                     return Err(fade_err(
                         ErrorCode::AuthScopeViolation,
                         "B03: 个人免费空间不提供自定义私有模板制作与发布能力",
-                        "请连接并切换至具备模板权限的组织工作空间。",
+                        "请连接并切换至具备模板权限的频道工作空间。",
                     ));
                 }
                 // User Decision D3 (T09): Permanently disable org-to-official online public template submission!
@@ -4983,18 +4998,18 @@ impl CommandBus {
                     self.check_workspace_auth(&reg, &workspace_id, None, needed, caller, false)?;
                 let url = ws
                     .org_server_url
-                    .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "缺少组织服务地址", ""))?;
+                    .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "缺少频道服务地址", ""))?;
                 let tok = reg
                     .org_tokens
                     .get(&ws.workspace_id)
                     .cloned()
-                    .ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "未登录组织会话", ""))?;
+                    .ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "未登录频道会话", ""))?;
                 let client = Self::build_org_http_client(&url, 15)?;
 
                 match action.trim() {
                     "create" | "update_version" => {
                         let resp = client
-                            .post(format!("{}/v1/org/templates", url.trim_end_matches('/')))
+                            .post(format!("{}/v1/channel/templates", url.trim_end_matches('/')))
                             .bearer_auth(&tok)
                             .json(&json!({
                                 "template_id": template_id,
@@ -5011,7 +5026,7 @@ impl CommandBus {
                         if !st.is_success() {
                             return Err(fade_err(
                                 ErrorCode::AuthScopeViolation,
-                                v["error"].as_str().unwrap_or("组织模板保存失败").to_string(),
+                                v["error"].as_str().unwrap_or("频道模板保存失败").to_string(),
                                 "",
                             ));
                         }
@@ -5022,7 +5037,7 @@ impl CommandBus {
                             .ok_or_else(|| fade_err(ErrorCode::InvalidParams, "缺少 template_id", ""))?;
                         let resp = client
                             .post(format!(
-                                "{}/v1/org/templates/{tid}/approve",
+                                "{}/v1/channel/templates/{tid}/approve",
                                 url.trim_end_matches('/')
                             ))
                             .bearer_auth(&tok)
@@ -5034,7 +5049,7 @@ impl CommandBus {
                         if !st.is_success() {
                             return Err(fade_err(
                                 ErrorCode::AuthScopeViolation,
-                                v["error"].as_str().unwrap_or("组织模板审核失败").to_string(),
+                                v["error"].as_str().unwrap_or("频道模板审核失败").to_string(),
                                 "",
                             ));
                         }
@@ -5042,7 +5057,7 @@ impl CommandBus {
                     }
                     other => Err(fade_err(
                         ErrorCode::InvalidParams,
-                        format!("不支持的组织模板操作: {other}"),
+                        format!("不支持的频道模板操作: {other}"),
                         "",
                     )),
                 }
@@ -5556,8 +5571,8 @@ impl CommandBus {
         if req.workspace_id.trim() == PERSONAL_WORKSPACE_ID {
             return Err(fade_err(
                 ErrorCode::AuthScopeViolation,
-                "B03: 个人免费空间不支持提交组织私有模板",
-                "请连接并切换至组织工作空间。",
+                "B03: 个人免费空间不支持提交频道私有模板",
+                "请连接并切换至频道工作空间。",
             ));
         }
         let ws = self.check_workspace_auth(
@@ -5570,12 +5585,12 @@ impl CommandBus {
         )?;
         let org_url = ws
             .org_server_url
-            .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "缺少组织服务地址", ""))?;
+            .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "缺少频道服务地址", ""))?;
         let tok = reg
             .org_tokens
             .get(&ws.workspace_id)
             .cloned()
-            .ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "未登录组织会话", ""))?;
+            .ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "未登录频道会话", ""))?;
 
         let archive_path = PathBuf::from(req.archive_path.trim());
         let meta = tokio::fs::symlink_metadata(&archive_path).await.map_err(|e| {
@@ -5611,9 +5626,9 @@ impl CommandBus {
 
         let client = Self::build_org_http_client(&org_url, 600)?;
 
-        // O-01.1: Prefer Phase 3 two-step UTF-8 JSON init (`POST /v1/org/templates/uploads`) + binary stream `PUT .../content`
+        // O-01.1: Prefer Phase 3 two-step UTF-8 JSON init (`POST /v1/channel/templates/uploads`) + binary stream `PUT .../content`
         // so Chinese / non-ASCII template names & summaries never crash HTTP ASCII header encoding!
-        let init_url = format!("{}/v1/org/templates/uploads", org_url.trim_end_matches('/'));
+        let init_url = format!("{}/v1/channel/templates/uploads", org_url.trim_end_matches('/'));
         let init_payload = json!({
             "template_id": req.template_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
             "name": req.name.trim(),
@@ -5633,7 +5648,7 @@ impl CommandBus {
             .json(&init_payload)
             .send()
             .await
-            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("初始化组织模板上传会话失败: {e}"), ""))?;
+            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("初始化频道模板上传会话失败: {e}"), ""))?;
 
         let (st, val) = if init_resp.status() == reqwest::StatusCode::NOT_FOUND {
             drop(file);
@@ -5667,7 +5682,7 @@ impl CommandBus {
                 }
                 out
             };
-            let upload_url = format!("{}/v1/org/templates/upload", org_url.trim_end_matches('/'));
+            let upload_url = format!("{}/v1/channel/templates/upload", org_url.trim_end_matches('/'));
             let mut builder = client
                 .post(&upload_url)
                 .bearer_auth(&tok)
@@ -5705,7 +5720,7 @@ impl CommandBus {
                 .body(body)
                 .send()
                 .await
-                .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("流式上传组织模板失败: {e}"), ""))?;
+                .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("流式上传频道模板失败: {e}"), ""))?;
             let st = resp.status();
             let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
             (st, val)
@@ -5716,7 +5731,7 @@ impl CommandBus {
                 let err_msg = init_val["error"]
                     .as_str()
                     .or_else(|| init_val["message"].as_str())
-                    .unwrap_or("组织模板上传初始化被拒绝")
+                    .unwrap_or("频道模板上传初始化被拒绝")
                     .to_string();
                 let code = if init_st.as_u16() == 413 || init_st.as_u16() == 400 {
                     ErrorCode::ValidationFailed
@@ -5735,7 +5750,7 @@ impl CommandBus {
                 .ok_or_else(|| {
                     fade_err(
                         ErrorCode::ValidationFailed,
-                        "组织服务端未返回有效的 upload_id",
+                        "频道服务端未返回有效的 upload_id",
                         "",
                     )
                 })?
@@ -5754,7 +5769,7 @@ impl CommandBus {
             });
             let body = reqwest::Body::wrap_stream(stream);
             let put_url = format!(
-                "{}/v1/org/templates/uploads/{upload_id}/content",
+                "{}/v1/channel/templates/uploads/{upload_id}/content",
                 org_url.trim_end_matches('/')
             );
             let put_resp = client
@@ -5769,7 +5784,7 @@ impl CommandBus {
                 .map_err(|e| {
                     fade_err(
                         ErrorCode::EnvUnavailable,
-                        format!("上传组织模板归档内容失败: {e}"),
+                        format!("上传频道模板归档内容失败: {e}"),
                         "",
                     )
                 })?;
@@ -5781,7 +5796,7 @@ impl CommandBus {
             let err_msg = val["error"]
                 .as_str()
                 .or_else(|| val["message"].as_str())
-                .unwrap_or("组织模板流式上传被拒绝")
+                .unwrap_or("频道模板流式上传被拒绝")
                 .to_string();
             let code = if st.as_u16() == 413 || st.as_u16() == 400 {
                 ErrorCode::ValidationFailed
@@ -5812,8 +5827,8 @@ impl CommandBus {
     fn fade_org_template_submit_public() -> Result<Value, CommandError> {
         Err(fade_err(
             ErrorCode::AuthScopeViolation,
-            "410 ORG_PUBLIC_SUBMISSION_DISABLED: 组织私有模板已禁用向官网联网公开投稿（D3 边界策略）",
-            "组织私有模板仅限本组织内部使用；如需向官方目录贡献，请人工导出脱敏独立副本并在官方审核渠道单独提交。",
+            "410 ORG_PUBLIC_SUBMISSION_DISABLED: 频道私有模板已禁用向官网联网公开投稿（D3 边界策略）",
+            "频道私有模板仅限本频道内部使用；如需向官方目录贡献，请人工导出脱敏独立副本并在官方审核渠道单独提交。",
         ))
     }
 
@@ -5865,8 +5880,8 @@ impl CommandBus {
         {
             return Err(fade_err(
                 ErrorCode::InvalidParams,
-                "组织后台地址格式无效（须以 http:// 或 https:// 开头）",
-                "请输入组织管理员提供的组织后台地址（例如 https://org.example.com）。",
+                "频道后台地址格式无效（须以 http:// 或 https:// 开头）",
+                "请输入频道管理员提供的频道后台地址（例如 https://org.example.com）。",
             ));
         }
         Ok(trimmed.to_string())
@@ -5895,14 +5910,14 @@ impl CommandBus {
         let base = Self::normalize_org_server_url(org_server_url)?;
         let client = Self::build_org_http_client(&base, 6)?;
         let resp = client
-            .get(format!("{base}/v1/org/info"))
+            .get(format!("{base}/v1/channel/info"))
             .send()
             .await
             .map_err(|e| {
                 fade_err(
                     ErrorCode::EnvUnavailable,
-                    format!("探测组织后台 `{base}` 身份信息失败: {e}"),
-                    "请检查组织后台地址是否可达，或联系组织管理员确认节点状态。",
+                    format!("探测频道后台 `{base}` 身份信息失败: {e}"),
+                    "请检查频道后台地址是否可达，或联系频道管理员确认节点状态。",
                 )
             })?;
         let st = resp.status();
@@ -5912,9 +5927,9 @@ impl CommandBus {
                 ErrorCode::EnvUnavailable,
                 body.get("error")
                     .and_then(Value::as_str)
-                    .unwrap_or("无法读取组织节点身份信息")
+                    .unwrap_or("无法读取频道节点身份信息")
                     .to_string(),
-                "请确认地址指向有效的 wpmmcc 独立组织后台。",
+                "请确认地址指向有效的 wpmmcc 独立频道后台。",
             ));
         }
         let org_instance_id = body
@@ -5933,8 +5948,8 @@ impl CommandBus {
         if org_instance_id.is_empty() || public_key_b64.is_empty() {
             return Err(fade_err(
                 ErrorCode::ValidationFailed,
-                "目标节点未返回有效的组织实例标识或公钥，已拒绝信任",
-                "请核对地址是否为独立组织后台（org-server）。",
+                "目标节点未返回有效的频道实例标识或公钥，已拒绝信任",
+                "请核对地址是否为独立频道后台（org-server）。",
             ));
         }
         let organization_id = body
@@ -5997,7 +6012,7 @@ impl CommandBus {
         let client = Self::build_org_http_client(&base, 6)?;
 
         let login_resp = client
-            .post(format!("{base}/v1/org/auth/login"))
+            .post(format!("{base}/v1/channel/auth/login"))
             .json(&json!({
                 "login_handle": login_handle.trim(),
                 "password": password,
@@ -6008,8 +6023,8 @@ impl CommandBus {
             .map_err(|e| {
                 fade_err(
                     ErrorCode::EnvUnavailable,
-                    format!("连接组织后台 `{base}` 失败: {e}"),
-                    "请确认组织后台地址可达。",
+                    format!("连接频道后台 `{base}` 失败: {e}"),
+                    "请确认频道后台地址可达。",
                 )
             })?;
 
@@ -6020,18 +6035,25 @@ impl CommandBus {
                 ErrorCode::AuthScopeViolation,
                 body.get("error")
                     .and_then(Value::as_str)
-                    .unwrap_or("组织独立成员登录失败")
+                    .unwrap_or("频道独立成员登录失败")
                     .to_string(),
-                "官网购买者账号不可直接登录组织后台，请使用组织管理员创建的独立成员账号。",
+                "官网购买者账号不可直接登录频道后台，请使用频道管理员创建的独立成员账号。",
             ));
         }
 
+        self.finish_channel_login(reg, base, client, body, device_label, request_offline_lease).await
+    }
+
+    async fn finish_channel_login(
+        &self, reg: &mut PersistedFadeRegistry, base: String, client: reqwest::Client,
+        body: Value, device_label: Option<String>, request_offline_lease: Option<bool>,
+    ) -> Result<Value, CommandError> {
         let tok = body["access_token"].as_str().unwrap_or("").to_string();
         let org_id = body["organization_id"].as_str().unwrap_or("").to_string();
         let inst_id = body["org_instance_id"].as_str().unwrap_or("").to_string();
         let org_name = body["organization_name"]
             .as_str()
-            .unwrap_or("Organization")
+            .unwrap_or("Channel")
             .to_string();
         let org_pubkey = body["org_public_key_b64"].as_str().unwrap_or("").to_string();
         let lic_state: FadeLicenseState =
@@ -6057,7 +6079,7 @@ impl CommandBus {
         {
             return Err(fade_err(
                 ErrorCode::AuthScopeViolation,
-                "组织登录身份或已绑定的公钥不匹配",
+                "频道登录身份或已绑定的公钥不匹配",
                 "",
             ));
         }
@@ -6071,7 +6093,7 @@ impl CommandBus {
 
         // Register device on org-server (`F02-05`)
         let dev_resp = client
-            .post(format!("{base}/v1/org/devices/register"))
+            .post(format!("{base}/v1/channel/devices/register"))
             .bearer_auth(&tok)
             .json(&json!({
                 "device_id": reg.device_id,
@@ -6087,13 +6109,13 @@ impl CommandBus {
                 ErrorCode::AuthScopeViolation,
                 err_b["error"]
                     .as_str()
-                    .unwrap_or("设备注册被组织后台拒绝")
+                    .unwrap_or("设备注册被频道后台拒绝")
                     .to_string(),
-                "请联系组织管理员检查设备授权或实例许可证状态。",
+                "请联系频道管理员检查设备授权或实例许可证状态。",
             ));
         }
         let invalid_device =
-            || fade_err(ErrorCode::AuthScopeViolation, "组织设备信息不完整", "");
+            || fade_err(ErrorCode::AuthScopeViolation, "频道设备信息不完整", "");
         let dev_json: Value = dev_resp.json().await.map_err(|_| invalid_device())?;
         let dev_rec: FadeDeviceRecord =
             serde_json::from_value(dev_json["device"].clone()).map_err(|_| invalid_device())?;
@@ -6111,7 +6133,7 @@ impl CommandBus {
         let mut offline_ok = false;
         if request_offline_lease.unwrap_or(true)
             && let Ok(l_resp) = client
-                .post(format!("{base}/v1/org/offline-leases/issue"))
+                .post(format!("{base}/v1/channel/offline-leases/issue"))
                 .bearer_auth(&tok)
                 .json(&json!({ "device_id": reg.device_id }))
                 .send()
@@ -6176,7 +6198,7 @@ impl CommandBus {
         {
             return Err(fade_err(
                 ErrorCode::AuthScopeViolation,
-                "组织登录后未通过权限复核",
+                "频道登录后未通过权限复核",
                 "",
             ));
         }
@@ -6186,7 +6208,7 @@ impl CommandBus {
         if let Some(org_url) = ws.org_server_url.as_ref()
             && let Some(t) = reg.org_tokens.get(&ws_id)
             && let Ok(p_resp) = client
-                .get(format!("{}/v1/org/projects", org_url))
+                .get(format!("{}/v1/channel/projects", org_url))
                 .bearer_auth(t)
                 .send()
                 .await
@@ -6213,7 +6235,7 @@ impl CommandBus {
                         .join(&env.asset_id);
                     if !env.remote_only {
                         fs::create_dir_all(&pdir).map_err(|_| {
-                            fade_err(ErrorCode::InternalError, "无法建立组织项目目录", "")
+                            fade_err(ErrorCode::InternalError, "无法建立频道项目目录", "")
                         })?;
                     }
                     part.projects.push(FadeProjectRecord {
@@ -6244,7 +6266,7 @@ impl CommandBus {
         if req.workspace_id.trim() == PERSONAL_WORKSPACE_ID {
             return Err(fade_err(
                 ErrorCode::AuthScopeViolation,
-                "个人免费空间不支持组织模板审核",
+                "个人免费空间不支持频道模板审核",
                 "",
             ));
         }
@@ -6258,12 +6280,12 @@ impl CommandBus {
         )?;
         let org_url = ws
             .org_server_url
-            .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "缺少组织服务地址", ""))?;
+            .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "缺少频道服务地址", ""))?;
         let tok = reg
             .org_tokens
             .get(&ws.workspace_id)
             .cloned()
-            .ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "未登录组织会话", ""))?;
+            .ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "未登录频道会话", ""))?;
         let tid = req.template_id.trim();
         if tid.is_empty() {
             return Err(fade_err(ErrorCode::InvalidParams, "缺少 template_id", ""));
@@ -6311,7 +6333,7 @@ impl CommandBus {
         let client = Self::build_org_http_client(&org_url, 20)?;
 
         let review_url = format!(
-            "{}/v1/org/templates/{tid}/review",
+            "{}/v1/channel/templates/{tid}/review",
             org_url.trim_end_matches('/')
         );
         let mut payload = serde_json::Map::new();
@@ -6370,7 +6392,7 @@ impl CommandBus {
             .json(&Value::Object(payload))
             .send()
             .await
-            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("组织模板审核请求失败: {e}"), ""))?;
+            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("频道模板审核请求失败: {e}"), ""))?;
         let st = resp.status();
         let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
         if !st.is_success() {
@@ -6384,7 +6406,7 @@ impl CommandBus {
             let srv_err = val
                 .get("error")
                 .and_then(Value::as_str)
-                .unwrap_or("组织模板审核失败");
+                .unwrap_or("频道模板审核失败");
             let msg = if srv_code.is_empty() {
                 srv_err.to_string()
             } else {
@@ -6417,7 +6439,7 @@ impl CommandBus {
         if workspace_id.trim() == PERSONAL_WORKSPACE_ID {
             return Err(fade_err(
                 ErrorCode::AuthScopeViolation,
-                "个人免费空间不支持组织模板策略配置",
+                "个人免费空间不支持频道模板策略配置",
                 "",
             ));
         }
@@ -6444,18 +6466,18 @@ impl CommandBus {
         {
             return Err(fade_err(
                 ErrorCode::AuthScopeViolation,
-                "更新组织模板存储与体积策略需要 Owner 或 Admin 权限",
+                "更新频道模板存储与体积策略需要 Owner 或 Admin 权限",
                 "",
             ));
         }
         let org_url = ws
             .org_server_url
-            .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "缺少组织服务地址", ""))?;
+            .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "缺少频道服务地址", ""))?;
         let tok = reg
             .org_tokens
             .get(&ws.workspace_id)
             .cloned()
-            .ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "未登录组织会话", ""))?;
+            .ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "未登录频道会话", ""))?;
 
         let mut normalized_policy = policy.clone();
         normalized_policy.storage_backend = match policy.storage_backend.trim().to_ascii_lowercase().as_str() {
@@ -6465,14 +6487,14 @@ impl CommandBus {
         };
 
         let client = Self::build_org_http_client(&org_url, 20)?;
-        let policy_url = format!("{}/v1/org/templates/policy", org_url.trim_end_matches('/'));
+        let policy_url = format!("{}/v1/channel/templates/policy", org_url.trim_end_matches('/'));
         let resp = client
             .put(&policy_url)
             .bearer_auth(&tok)
             .json(&normalized_policy)
             .send()
             .await
-            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("更新组织模板策略失败: {e}"), ""))?;
+            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("更新频道模板策略失败: {e}"), ""))?;
         let st = resp.status();
         let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
         if !st.is_success() {
@@ -6485,7 +6507,7 @@ impl CommandBus {
             };
             return Err(fade_err(
                 code,
-                val["error"].as_str().unwrap_or("更新组织模板策略失败").to_string(),
+                val["error"].as_str().unwrap_or("更新频道模板策略失败").to_string(),
                 "",
             ));
         }
@@ -7250,22 +7272,22 @@ impl CommandBus {
     ) -> Result<(Vec<u8>, String, Option<String>), CommandError> {
         let tid = template_id.trim();
         if tid.is_empty() || tid.contains('/') || tid.contains("..") {
-            return Err(fade_err(ErrorCode::InvalidParams, "非法的组织模板 template_id", ""));
+            return Err(fade_err(ErrorCode::InvalidParams, "非法的频道模板 template_id", ""));
         }
         let client = Self::build_org_http_client(org_url, 300)?;
-        let dl_url = format!("{}/v1/org/templates/{tid}/download", org_url.trim_end_matches('/'));
+        let dl_url = format!("{}/v1/channel/templates/{tid}/download", org_url.trim_end_matches('/'));
         let resp = client
             .get(&dl_url)
             .bearer_auth(bearer_tok)
             .send()
             .await
-            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("下载组织私有模板 `{tid}` 失败: {e}"), ""))?;
+            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("下载频道私有模板 `{tid}` 失败: {e}"), ""))?;
         let st = resp.status();
         if !st.is_success() {
             let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
             let msg = body["error"]
                 .as_str()
-                .unwrap_or("下载组织私有模板被拒绝或模板未审批")
+                .unwrap_or("下载频道私有模板被拒绝或模板未审批")
                 .to_string();
             let code = if st.as_u16() == 401 || st.as_u16() == 403 {
                 ErrorCode::AuthScopeViolation
@@ -7293,10 +7315,10 @@ impl CommandBus {
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("读取组织模板包字节流失败: {e}"), ""))?
+            .map_err(|e| fade_err(ErrorCode::EnvUnavailable, format!("读取频道模板包字节流失败: {e}"), ""))?
             .to_vec();
         if bytes.is_empty() {
-            return Err(fade_err(ErrorCode::ValidationFailed, "下载的组织模板归档为空", ""));
+            return Err(fade_err(ErrorCode::ValidationFailed, "下载的频道模板归档为空", ""));
         }
         let actual_sha = sha256_bytes(&bytes);
         if let Some(ref exp) = expected_sha
@@ -7304,7 +7326,7 @@ impl CommandBus {
         {
             return Err(fade_err(
                 ErrorCode::CorruptTrustStore,
-                format!("ARTIFACT_SHA256_MISMATCH: 组织模板 `{tid}` 传输校验失败 (expected={exp}, actual={actual_sha})"),
+                format!("ARTIFACT_SHA256_MISMATCH: 频道模板 `{tid}` 传输校验失败 (expected={exp}, actual={actual_sha})"),
                 "已拒绝落盘并丢弃损坏归档。",
             ));
         }
@@ -7326,8 +7348,8 @@ impl CommandBus {
         if ws_id == PERSONAL_WORKSPACE_ID {
             return Err(fade_err(
                 ErrorCode::AuthScopeViolation,
-                "个人空间不支持安装或挂载组织私有模板",
-                "请切换至对应的组织工作空间。",
+                "个人空间不支持安装或挂载频道私有模板",
+                "请切换至对应的频道工作空间。",
             ));
         }
         let ws = self.check_workspace_auth(
@@ -7341,12 +7363,12 @@ impl CommandBus {
         let org_url = ws
             .org_server_url
             .clone()
-            .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "缺少组织服务地址", ""))?;
+            .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "缺少频道服务地址", ""))?;
         let tok = reg
             .org_tokens
             .get(&ws.workspace_id)
             .cloned()
-            .ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "未登录组织会话", ""))?;
+            .ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "未登录频道会话", ""))?;
 
         // Fetch template metadata to check approval & defaults
         let client = Self::build_org_http_client(&org_url, 15)?;
@@ -7354,7 +7376,7 @@ impl CommandBus {
         let mut tpl_ver = "1.0.0".to_string();
         let mut tpl_kind = "app_template".to_string();
         if let Ok(list_resp) = client
-            .get(format!("{}/v1/org/templates", org_url.trim_end_matches('/')))
+            .get(format!("{}/v1/channel/templates", org_url.trim_end_matches('/')))
             .bearer_auth(&tok)
             .send()
             .await
@@ -7368,7 +7390,7 @@ impl CommandBus {
             if !approved {
                 return Err(fade_err(
                     ErrorCode::ValidationFailed,
-                    format!("组织模板 `{}` 尚未通过内部审批，禁止安装或挂载", req.template_id.trim()),
+                    format!("频道模板 `{}` 尚未通过内部审批，禁止安装或挂载", req.template_id.trim()),
                     "",
                 ));
             }
@@ -7443,7 +7465,7 @@ impl CommandBus {
 
                 let (drv, pid_opt, engine_cid_opt) = if target_host != "local" {
                     let cpath = compose_candidate.ok_or_else(|| {
-                        fade_err(ErrorCode::ValidationFailed, "远端安装组织模板需要包内包含 docker-compose.yml / compose.yml", "")
+                        fade_err(ErrorCode::ValidationFailed, "远端安装频道模板需要包内包含 docker-compose.yml / compose.yml", "")
                     })?;
                     let yaml = fs::read_to_string(&cpath)
                         .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
@@ -7460,9 +7482,9 @@ impl CommandBus {
                     let b_resp = self
                         .call_org_bastion(caller, "deploy", &bastion_req)
                         .await?
-                        .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "组织堡垒机未配置，无法执行远端部署", ""))?;
+                        .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "频道堡垒机未配置，无法执行远端部署", ""))?;
                     if !b_resp.ok {
-                        return Err(fade_err(ErrorCode::EnvUnavailable, format!("组织堡垒机部署失败: {}", b_resp.stderr_redacted), ""));
+                        return Err(fade_err(ErrorCode::EnvUnavailable, format!("频道堡垒机部署失败: {}", b_resp.stderr_redacted), ""));
                     }
                     ("remote_ssh_compose".to_string(), None, Some(format!("bastion_{dep_id}")))
                 } else if let Some(ref cpath) = compose_candidate
@@ -7757,7 +7779,7 @@ impl CommandBus {
                             let _ = fs::remove_dir_all(&tmp_dir);
                             return Err(fade_err(
                                 ErrorCode::ValidationFailed,
-                                "组织 Skill 归档包中未找到 SKILL.md 或 Markdown 技能定义文件",
+                                "频道 Skill 归档包中未找到 SKILL.md 或 Markdown 技能定义文件",
                                 "",
                             ));
                         }
@@ -7816,13 +7838,13 @@ impl CommandBus {
             }
             other => Err(fade_err(
                 ErrorCode::InvalidParams,
-                format!("不支持的组织模板物化模式 `{other}`（仅支持 install_app / create_project / mount_skill）"),
+                format!("不支持的频道模板物化模式 `{other}`（仅支持 install_app / create_project / mount_skill）"),
                 "",
             )),
         }
     }
 
-    /// O-03.2: Re-sync authorized Org Projects from `GET /v1/org/projects` and prune revoked projects.
+    /// O-03.2: Re-sync authorized Org Projects from `GET /v1/channel/projects` and prune revoked projects.
     pub(crate) async fn sync_org_projects_for_ws(
         &self,
         ws: &FadeWorkspace,
@@ -7837,7 +7859,7 @@ impl CommandBus {
         };
         let client = Self::build_org_http_client(org_url, 8)?;
         let Ok(resp) = client
-            .get(format!("{}/v1/org/projects", org_url.trim_end_matches('/')))
+            .get(format!("{}/v1/channel/projects", org_url.trim_end_matches('/')))
             .bearer_auth(tok)
             .send()
             .await
@@ -7914,7 +7936,7 @@ impl CommandBus {
         let client = Self::build_org_http_client(org_url, 8)?;
         let Ok(resp) = client
             .get(format!(
-                "{}/v1/org/mcp-gateway/connections",
+                "{}/v1/channel/mcp-gateway/connections",
                 org_url.trim_end_matches('/')
             ))
             .bearer_auth(tok)
@@ -7972,7 +7994,7 @@ impl CommandBus {
                 .unwrap_or(conn_id)
                 .to_string();
             let rpc_url = format!(
-                "{}/v1/org/mcp-gateway/{conn_id}/rpc",
+                "{}/v1/channel/mcp-gateway/{conn_id}/rpc",
                 org_url.trim_end_matches('/')
             );
 
@@ -8069,7 +8091,7 @@ impl CommandBus {
         Ok(())
     }
 
-    /// O-03.2: Auto-sync authorized Org Bastion hosts from `GET /v1/org/bastion/grants` (and `/v1/org/assets`) into `servers.json`.
+    /// O-03.2: Auto-sync authorized Org Bastion hosts from `GET /v1/channel/bastion/grants` (and `/v1/channel/assets`) into `servers.json`.
     pub(crate) async fn sync_org_bastion_servers_for_ws(
         &self,
         ws_id: &str,
@@ -8095,7 +8117,7 @@ impl CommandBus {
 
         if let Ok(resp) = client
             .get(format!(
-                "{}/v1/org/bastion/grants",
+                "{}/v1/channel/bastion/grants",
                 org_url.trim_end_matches('/')
             ))
             .bearer_auth(tok)
@@ -8123,7 +8145,7 @@ impl CommandBus {
             }
         }
 
-        // Enrich host display names (and Owner full host visibility) from `GET /v1/org/assets`
+        // Enrich host display names (and Owner full host visibility) from `GET /v1/channel/assets`
         let is_owner = reg
             .member_grants
             .get(&ws.workspace_id)
@@ -8142,7 +8164,7 @@ impl CommandBus {
         }
 
         if let Ok(a_resp) = client
-            .get(format!("{}/v1/org/assets", org_url.trim_end_matches('/')))
+            .get(format!("{}/v1/channel/assets", org_url.trim_end_matches('/')))
             .bearer_auth(tok)
             .send()
             .await
@@ -10983,7 +11005,7 @@ mod tests {
         let cap_sha_clone = Arc::clone(&captured_sha);
         let app = Router::new()
             .route(
-                "/v1/org/templates/upload",
+                "/v1/channel/templates/upload",
                 post(move |headers: HeaderMap, body: Bytes| {
                     let cs = Arc::clone(&cap_sha_clone);
                     async move {
@@ -11005,7 +11027,7 @@ mod tests {
                 }),
             )
             .route(
-                "/v1/org/templates/{id}/review",
+                "/v1/channel/templates/{id}/review",
                 post(|AxumPath(id): AxumPath<String>, axum::Json(body): axum::Json<Value>| async move {
                     axum::Json(json!({
                         "ok": true,
@@ -11017,13 +11039,13 @@ mod tests {
                 }),
             )
             .route(
-                "/v1/org/templates/policy",
+                "/v1/channel/templates/policy",
                 put(|axum::Json(body): axum::Json<Value>| async move {
                     axum::Json(json!({ "ok": true, "policy": body }))
                 }),
             )
             .route(
-                "/v1/org/templates",
+                "/v1/channel/templates",
                 get(|| async {
                     axum::Json(json!({
                         "templates": [{
@@ -11237,11 +11259,11 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/v1/org/info",
+                "/v1/channel/info",
                 get(|| async {
                     axum::Json(json!({
                         "ok": true,
-                        "service": "wpmmcc-org-server",
+                        "service": "wpmmcc-channel-server",
                         "org_instance_id": "inst_b3_demo",
                         "initialized": true,
                         "organization_id": "org_b3_demo",
@@ -11252,7 +11274,7 @@ mod tests {
                 }),
             )
             .route(
-                "/v1/org/invitations/accept",
+                "/v1/channel/invitations/accept",
                 post(move |axum::Json(body): axum::Json<Value>| {
                     let m = member_for_accept.clone();
                     async move {
@@ -11262,7 +11284,7 @@ mod tests {
                 }),
             )
             .route(
-                "/v1/org/auth/login",
+                "/v1/channel/auth/login",
                 post(move |axum::Json(body): axum::Json<Value>| {
                     let m = member_for_login.clone();
                     async move {
@@ -11281,7 +11303,7 @@ mod tests {
                 }),
             )
             .route(
-                "/v1/org/devices/register",
+                "/v1/channel/devices/register",
                 post(move || {
                     let did = dev_id_for_reg.clone();
                     let ts = now_for_dev.clone();
@@ -11305,11 +11327,11 @@ mod tests {
                 }),
             )
             .route(
-                "/v1/org/revocations/poll",
+                "/v1/channel/revocations/poll",
                 get(|| async { axum::Json(json!({ "ok": true, "revocations": [] })) }),
             )
             .route(
-                "/v1/org/auth/me",
+                "/v1/channel/auth/me",
                 get(move || {
                     let m = member_for_me.clone();
                     let did = dev_id_for_me.clone();
@@ -11328,11 +11350,11 @@ mod tests {
                 }),
             )
             .route(
-                "/v1/org/projects",
+                "/v1/channel/projects",
                 get(|| async { axum::Json(json!({ "ok": true, "projects": [] })) }),
             )
             .route(
-                "/v1/org/templates/{id}/review",
+                "/v1/channel/templates/{id}/review",
                 post(move |AxumPath(id): AxumPath<String>, axum::Json(body): axum::Json<Value>| {
                     let cap = Arc::clone(&cap_rev);
                     async move {

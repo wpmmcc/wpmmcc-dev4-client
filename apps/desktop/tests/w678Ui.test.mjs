@@ -182,8 +182,10 @@ test("W7 MachineView isolates 5 mutually-exclusive SubTabs cleanly", () => {
   );
   assert.ok(tplDefaultOss.includes('data-testid="templates-tab-oss"'));
   assert.ok(tplDefaultOss.includes('data-testid="templates-tab-tasks"'));
-  assert.ok(tplDefaultOss.includes('data-testid="templates-tab-skills"'));
-  assert.ok(tplDefaultOss.includes('data-testid="templates-tab-project-templates"'));
+  assert.ok(!tplDefaultOss.includes('data-testid="templates-tab-skills"'));
+  assert.ok(!tplDefaultOss.includes('data-testid="templates-tab-project-templates"'));
+
+  assert.ok(tplDefaultOss.includes('data-testid="official-catalog-advanced-source-toggle"'));
 
   const tplGlobalEmpty = renderWithLocale(
     "en",

@@ -136,7 +136,7 @@ test("2D-CORE-01: errorHumanizer maps raw protocol codes cleanly and App/AppChro
   assert.equal(CJK_RE.test(readyEn.replace(">中文<", "><")), false);
 });
 
-test("2D-CORE-02: navigation.ts exposes 5 core + secondary + org groups and dynamic PROJECT_NAV_ITEMS count eliminates 8-vs-9 conflict", () => {
+test("2D-CORE-02: navigation.ts exposes 7 core + secondary + channel groups and dynamic PROJECT_NAV_ITEMS count eliminates 8-vs-9 conflict", () => {
   assert.equal(PROJECT_NAV_ITEMS.length, 9);
   assert.equal(PROJECT_NAV_ITEMS.length, PROJECT_VIEWS.length);
 
@@ -144,8 +144,10 @@ test("2D-CORE-02: navigation.ts exposes 5 core + secondary + org groups and dyna
     "projects",
     "apps",
     "containers",
-    "templates",
+    "mcp",
     "agents",
+    "solutions",
+    "channels",
   ]);
   assert.deepEqual(SECONDARY_GLOBAL_VIEW_IDS, [
     "home",
@@ -154,12 +156,12 @@ test("2D-CORE-02: navigation.ts exposes 5 core + secondary + org groups and dyna
     "servers",
     "settings",
   ]);
-  assert.deepEqual(ORG_GLOBAL_VIEW_IDS, ["org_admin"]);
+  assert.deepEqual(ORG_GLOBAL_VIEW_IDS, ["templates", "org_admin"]);
 
   const personalGroups = groupedGlobalViewsForWorkspace(false);
   assert.equal(personalGroups.length, 2);
   assert.equal(personalGroups[0].id, "core");
-  assert.equal(personalGroups[0].items.length, 5);
+  assert.equal(personalGroups[0].items.length, 7);
   assert.equal(personalGroups[1].id, "secondary");
   assert.equal(personalGroups[1].items.length, 5);
 
@@ -168,7 +170,7 @@ test("2D-CORE-02: navigation.ts exposes 5 core + secondary + org groups and dyna
   assert.equal(orgGroups[2].id, "org");
   assert.deepEqual(
     orgGroups[2].items.map((i) => i.id),
-    ["org_admin"]
+    ["templates", "org_admin"]
   );
 
   // GlobalSidePanel renders grouped nav links when onSelectGlobal is provided
@@ -434,7 +436,11 @@ test("2D-CORE-03: TopBar in-place grouped workspace search popover, localization
     assert.ok(idx >= 0, `App.tsx missing ${viewTag}`);
     const slice = appSrc.slice(idx, idx + 200);
     assert.ok(
-      slice.includes("key={activeFadeWorkspace.workspace_id}"),
+      viewTag === "<TemplatesView"
+        ? slice.includes('key={`${activeFadeWorkspace.workspace_id}:${catalog}`}')
+        : viewTag === "<FadeAppsCenterView"
+          ? slice.includes('key={`${activeFadeWorkspace.workspace_id}:${location.view}`}')
+          : slice.includes("key={activeFadeWorkspace.workspace_id}"),
       `App.tsx ${viewTag} must remount with key={activeFadeWorkspace.workspace_id}`
     );
   }

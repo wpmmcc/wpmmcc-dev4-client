@@ -7,11 +7,14 @@ import {
   Container,
   FileText,
   KanbanSquare,
+  Layers,
   LayoutGrid,
   LayoutTemplate,
   Link2,
   ListChecks,
   PackageCheck,
+  Plug,
+  Radio,
   Server,
   Settings,
   Shield,
@@ -24,30 +27,16 @@ import {
 } from "lucide-react";
 import type { MessageKey, TranslateFn } from "../i18n";
 
-/**
- * FADE 11 Primary Workbench Entries (`docs/fade/README.md` §4 & `F07-01` + Phase 2C Workflows):
- * 1. home       -> Workbench (`工作台`)
- * 2. projects   -> Project Development (`项目开发`)
- * 3. apps       -> Application Center (`应用中心`)
- * 4. templates  -> Template Center (`模板中心`)
- * 5. workflows  -> Workflows (`工作流`)
- * 6. agents     -> Agent Center (`Agent 中心`)
- * 7. containers -> Container Management (`容器管理`)
- * 8. servers    -> Servers (`服务器`)
- * 9. org_admin  -> Organization Governance (`组织管理`, visible ONLY in Organization workspace)
- * 10. tasks     -> Task Center (`任务中心`)
- * 11. settings  -> System Settings (`系统设置`, houses Advanced Tools / CLI)
- *
- * `account` lives in the TopBar (`顶栏常驻账号`), and `cli` lives under Settings -> Advanced Tools,
- * while remaining valid `GlobalViewId` targets for programmatic navigation.
- */
 export type GlobalViewId =
   | "home"
   | "projects"
   | "apps"
+  | "mcp"
+  | "agents"
+  | "solutions"
+  | "channels"
   | "templates"
   | "workflows"
-  | "agents"
   | "containers"
   | "servers"
   | "org_admin"
@@ -99,11 +88,23 @@ export const GLOBAL_VIEWS: readonly GlobalViewDef[] = [
   { id: "home", labelKey: "shellGlobalWorkbench", descKey: "shellGlobalWorkbenchDesc", icon: Boxes, navGroup: "secondary" },
   { id: "projects", labelKey: "shellGlobalProjects", descKey: "shellGlobalProjectsDesc", icon: Code2, navGroup: "core" },
   { id: "apps", labelKey: "shellGlobalApps", descKey: "shellGlobalAppsDesc", icon: LayoutGrid, navGroup: "core" },
-  { id: "templates", labelKey: "shellGlobalTemplates", descKey: "shellGlobalTemplatesDesc", icon: LayoutTemplate, navGroup: "core" },
-  { id: "workflows", labelKey: "shellGlobalWorkflows", descKey: "shellGlobalWorkflowsDesc", icon: Workflow, navGroup: "secondary" },
-  { id: "agents", labelKey: "shellGlobalAgents", descKey: "shellGlobalAgentsDesc", icon: Bot, navGroup: "core" },
   { id: "containers", labelKey: "shellGlobalContainers", descKey: "shellGlobalContainersDesc", icon: Container, navGroup: "core" },
+  { id: "mcp", labelKey: "shellGlobalMcp", descKey: "shellGlobalMcpDesc", icon: Plug, navGroup: "core" },
+  { id: "agents", labelKey: "shellGlobalAgents", descKey: "shellGlobalAgentsDesc", icon: Bot, navGroup: "core" },
+  { id: "solutions", labelKey: "shellGlobalSolutions", descKey: "shellGlobalSolutionsDesc", icon: Layers, navGroup: "core" },
+  { id: "channels", labelKey: "shellGlobalChannels", descKey: "shellGlobalChannelsDesc", icon: Radio, navGroup: "core" },
+  { id: "workflows", labelKey: "shellGlobalWorkflows", descKey: "shellGlobalWorkflowsDesc", icon: Workflow, navGroup: "secondary" },
+  { id: "tasks", labelKey: "shellGlobalTasks", descKey: "shellGlobalTasksDesc", icon: ListChecks, navGroup: "secondary" },
   { id: "servers", labelKey: "shellGlobalServers", descKey: "shellGlobalServersDesc", icon: Server, navGroup: "secondary" },
+  { id: "settings", labelKey: "shellGlobalSettings", descKey: "shellGlobalSettingsDesc", icon: Settings, navGroup: "secondary" },
+  {
+    id: "templates",
+    labelKey: "shellGlobalTemplates",
+    descKey: "shellGlobalTemplatesDesc",
+    icon: LayoutTemplate,
+    navGroup: "org",
+    orgOnly: true,
+  },
   {
     id: "org_admin",
     labelKey: "shellGlobalOrgAdmin",
@@ -112,20 +113,20 @@ export const GLOBAL_VIEWS: readonly GlobalViewDef[] = [
     navGroup: "org",
     orgOnly: true,
   },
-  { id: "tasks", labelKey: "shellGlobalTasks", descKey: "shellGlobalTasksDesc", icon: ListChecks, navGroup: "secondary" },
-  { id: "settings", labelKey: "shellGlobalSettings", descKey: "shellGlobalSettingsDesc", icon: Settings, navGroup: "secondary" },
 ];
 
-/** Canonical 5-item core workbench order (D4 / 01-client.md). */
+/** Core workbench menus for all users. */
 export const CORE_GLOBAL_VIEW_IDS: readonly GlobalViewId[] = [
   "projects",
   "apps",
   "containers",
-  "templates",
+  "mcp",
   "agents",
+  "solutions",
+  "channels",
 ];
 
-/** Canonical secondary navigation order. */
+/** Secondary navigation order. */
 export const SECONDARY_GLOBAL_VIEW_IDS: readonly GlobalViewId[] = [
   "home",
   "workflows",
@@ -134,8 +135,8 @@ export const SECONDARY_GLOBAL_VIEW_IDS: readonly GlobalViewId[] = [
   "settings",
 ];
 
-/** Organization-only navigation entries (shown strictly in org workspaces). */
-export const ORG_GLOBAL_VIEW_IDS: readonly GlobalViewId[] = ["org_admin"];
+/** Channel-only navigation entries (shown strictly in channel workspaces). */
+export const ORG_GLOBAL_VIEW_IDS: readonly GlobalViewId[] = ["templates", "org_admin"];
 
 export const TOPBAR_EXTRA_VIEW_DEFS: Record<"account" | "cli", GlobalViewDef> = {
   account: {
@@ -165,12 +166,6 @@ export function visibleGlobalViewsForWorkspace(isOrgWorkspace: boolean): readonl
   return isOrgWorkspace ? GLOBAL_VIEWS : GLOBAL_VIEWS.filter((v) => !v.orgOnly);
 }
 
-/**
- * Grouped global sidebar navigation (`D4 / 01-client.md`):
- * - Core workbench (5 items): projects, apps, containers, templates, agents
- * - Secondary (5 items): home, workflows, tasks, servers, settings
- * - Organization (1 item, org workspaces only): org_admin
- */
 export function groupedGlobalViewsForWorkspace(
   isOrgWorkspace: boolean
 ): readonly GlobalNavGroupDef[] {
@@ -217,7 +212,6 @@ export const PROJECT_VIEWS: readonly ProjectViewDef[] = [
   { id: "delivery", labelKey: "navDelivery", icon: PackageCheck },
 ];
 
-/** Single source of truth for dynamic project menu count interpolation (`U01`). */
 export const PROJECT_NAV_ITEMS: readonly ProjectViewDef[] = PROJECT_VIEWS;
 
 export function projectProfileLabelKey(profile: string | null | undefined): MessageKey {
@@ -278,6 +272,7 @@ export function primaryCtaFor(
     case "projects":
       return { kind: "open_wizard", labelKey: "shellCtaNewProject" };
     case "templates":
+    case "solutions":
       return { kind: "open_wizard", labelKey: "shellCtaOpenWizard" };
     default:
       return null;

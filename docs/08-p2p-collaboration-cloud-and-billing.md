@@ -3,7 +3,7 @@
 | 文档属性 | 内容 |
 |---|---|
 | **文档编号** | `DOC-08`（对应文件名 `08-p2p-collaboration-cloud-and-billing.md`） |
-| **版本状态** | `v1.1.0` · 席位计费 + 组织容器 + 三阶段远程调用 |
+| **版本状态** | `v1.1.0` · 席位计费 + 频道容器 + 三阶段远程调用 |
 | **上游依赖文档** | [01-business-architecture-and-commercialization.md](./01-business-architecture-and-commercialization.md), [02-technical-architecture-and-oss-compliance.md](./02-technical-architecture-and-oss-compliance.md), [04-template-standard-and-acl-ecosystem.md](./04-template-standard-and-acl-ecosystem.md), [05-unified-control-plane-cli-mcp-protocol.md](./05-unified-control-plane-cli-mcp-protocol.md), [07-ui-ux-and-domain-adaptive-interaction.md](./07-ui-ux-and-domain-adaptive-interaction.md) |
 | **下游关联文档** | [10-qa-sre-dogfooding-and-roadmap.md](./10-qa-sre-dogfooding-and-roadmap.md) |
 | **对应工程模块** | `crates/p2p-sync`, `apps/cloud-api`, `apps/relay-server`, `apps/web-portal` |
@@ -12,24 +12,24 @@
 
 ## 一、双维项目管理与网络协同总览
 
-`wpmmcc-dev` 将项目管理明确分为两个维度，并以**席位 + 组织容器**承载付费协同：
+`wpmmcc-dev` 将项目管理明确分为两个维度，并以**席位 + 频道容器**承载付费协同：
 * **维度一（本地单机管理 · 免费免登录）**：完全本地运行，覆盖项目初始化、规范、看板、测试预览、Issue 与打包导出；到期不锁本地副本。
-* **维度二（组织内共享项目 P2P 协同 · $15/席位/年）**：有效席位方可创建/加入组织；共享项目归属 `org_id`；每组织默认 ≤ **100** 个共享项目；项目成员 ⊆ 组织成员；组织成员上限 = 已付费席位人数（取消「每项目硬 5 人」硬帽）。组织本身 **$0**，不收组织年费。
-* **远程调用三阶段**：① 组织内共享项目/模板/`visibility=org` Skill 包分发 → ② 组织环境绑定引用（无跨机明文密钥）→ ③ 组织 Staging（Secret-Broker）+ 协作期内 P2P 服务临时暴露。
+* **维度二（频道内共享项目 P2P 协同 · $15/席位/年）**：有效席位方可创建/加入频道；共享项目归属 `org_id`；每频道默认 ≤ **100** 个共享项目；项目成员 ⊆ 频道成员；频道成员上限 = 已付费席位人数（取消「每项目硬 5 人」硬帽）。频道本身 **$0**，不收频道年费。
+* **远程调用三阶段**：① 频道内共享项目/模板/`visibility=org` Skill 包分发 → ② 频道环境绑定引用（无跨机明文密钥）→ ③ 频道 Staging（Secret-Broker）+ 协作期内 P2P 服务临时暴露。
 
 ```mermaid
 flowchart LR
     Owner["席位 Owner"]
     Collab["席位协作者"]
-    Org["组织容器 $0\n(成员/项目/模板/Skill)"]
-    Cloud["cloud-api 轻云端控制面\n(席位配额/组织策略/信令 · 零代码存储)"]
+    Org["频道容器 $0\n(成员/项目/模板/Skill)"]
+    Cloud["cloud-api 轻云端控制面\n(席位配额/频道策略/信令 · 零代码存储)"]
     Relay["app-relay 计量中转\n(票据鉴权 · 10Mbps · 1TB/席)"]
 
     Owner --> Org
     Collab --> Org
     Owner <==>|"1. 优先直连 (免费不限速)"| Collab
     Owner -.->|"2. NAT 兜底 E2EE"| Relay
-    Relay -.->|"扣组织池或席位额度"| Collab
+    Relay -.->|"扣频道池或席位额度"| Collab
     Org --- Cloud
     Owner --- Cloud
     Collab --- Cloud
@@ -79,7 +79,7 @@ flowchart LR
      * 赠送额度**不跨年累积**，周期到期后自动失效；
      * 用户提前续费时，新周期顺延衔接 `[end_i, end_{i+1})`，完整保护当前周期剩余赠送额度；
      * 若后续退订/退款某笔续费订单，仅精准撤销对应周期窗口，不误伤当期仍有效的赠送额度；
-     * 另行购买的 **$3 / 1 TB** 增值流量包（`quota_topup_batches`）独立于年费赠送窗口并保持跨期有效；**优先扣组织管理员配置的组织中转池，否则扣个人席位额度**；额度耗尽时仅关闭中转隧道，**P2P 直连协同依然永久免费畅通**。
+     * 另行购买的 **$3 / 1 TB** 增值流量包（`quota_topup_batches`）独立于年费赠送窗口并保持跨期有效；**优先扣频道管理员配置的频道中转池，否则扣个人席位额度**；额度耗尽时仅关闭中转隧道，**P2P 直连协同依然永久免费畅通**。
 
 ---
 
@@ -94,17 +94,17 @@ flowchart LR
      * 收紧旧版 `wpmmcc://` 回调，禁止无确认自动登录与 URL 明文 Token；桌面端写入会话前必须经 `ConfirmL3Modal` 明确展示目标 `api_url` 并先验证 `GET /v1/me` 成功再落盘。
      * **安全登出（`POST /v1/auth/logout` · SQLite + PG 双实现）**：仅吊销当前桌面设备会话而不踢出网页端；`cloud.logout` 先吊销服务端会话再调用 `delete_account_secret` 真实删除本地钥匙串/凭证并**严格传播本地清理错误**（绝不用 `let _ =` 吞错，`K28`）；离线登出时先清本地凭证并返回结构化告警。`optional_cloud_token` 严格校验 `cloud-session.json` 存在且 `api_base_url` 匹配；`web-portal` 将 Token 绑定至签发 `apiBase`，修改 `apiBase` 须显式确认并先清空旧 Token。
      * **官方 API 白名单与内置模板仓 Ed25519 根公钥（`B5`）**：默认仅放行官方 HTTPS API（`api.wpmmcc.dev`），使用自定义 HTTPS API 须在设置中显式开启开关并通过确认弹窗；客户端内置官方模板仓 Ed25519 根公钥，对非官方仓**禁用静默 TOFU**（信任缓存 `trusted-template-registries.json` 损坏时返回 `ErrorCode::CorruptTrustStore` 阻断安装）。
-  2. **组织容器 + 共享项目严格邀请同意制（`K29` 风格）**：
-     * **组织模型**：`organizations` / `org_members`（`owner`|`admin`|`member`|`guest`，guest 亦占席）/ `org_invitations`；创建组织与接受邀请均要求有效席位；共享项目挂 `org_id`。
-     * **废除直加成员**：旧端点 `POST /v1/shared-projects/{id}/members` 返回 **`410 Gone`**；组织与共享项目均走邀请同意制。
-     * **完整邀请收件箱闭环**：组织邀请与共享项目邀请（`POST …/invitations`、收件箱、accept/decline）；对未注册、无席位或已禁用账号统一脱敏受理提示，叠加频控。
-     * **共享项目成员权限**：官网成员管理根据成员列表中的 `owner` / `collaborator` 角色显示操作。所有者可移除成员或确认将所有权转给有效付费协作者（`POST …/transfer-ownership`），转移后原所有者成为协作者。协作者可确认退出（`POST …/leave`），所有者不能直接退出。服务端校验资格并提高项目 `key_epoch`，不改组织角色、席位或订单。
-  3. **席位配额仲裁器与模板/Skill 组织 ACL（`K02` / `K03`）**：
-     * 硬性执行**席位**期限检查、组织级 `shared_projects ≤ 100`、成员 ⊆ 组织、设备并发 **3–5** 台及中转流量校验；支付对接海外 **Stripe** 与国内 **支付宝 RSA2 / 微信支付 v3**（按席位订阅）。
-     * 模板 `visibility` 含 `free_public` / `designated_paid` / **`org`**；组织成员对 `org` 模板默认 acquire；Skill 仅组织库元数据 + 签名包 CDN 分发（**无云端执行面**）。
+  2. **频道容器 + 共享项目严格邀请同意制（`K29` 风格）**：
+     * **频道模型**：`organizations` / `org_members`（`owner`|`admin`|`member`|`guest`，guest 亦占席）/ `org_invitations`；创建频道与接受邀请均要求有效席位；共享项目挂 `org_id`。
+     * **废除直加成员**：旧端点 `POST /v1/shared-projects/{id}/members` 返回 **`410 Gone`**；频道与共享项目均走邀请同意制。
+     * **完整邀请收件箱闭环**：频道邀请与共享项目邀请（`POST …/invitations`、收件箱、accept/decline）；对未注册、无席位或已禁用账号统一脱敏受理提示，叠加频控。
+     * **共享项目成员权限**：官网成员管理根据成员列表中的 `owner` / `collaborator` 角色显示操作。所有者可移除成员或确认将所有权转给有效付费协作者（`POST …/transfer-ownership`），转移后原所有者成为协作者。协作者可确认退出（`POST …/leave`），所有者不能直接退出。服务端校验资格并提高项目 `key_epoch`，不改频道角色、席位或订单。
+  3. **席位配额仲裁器与模板/Skill 频道 ACL（`K02` / `K03`）**：
+     * 硬性执行**席位**期限检查、频道级 `shared_projects ≤ 100`、成员 ⊆ 频道、设备并发 **3–5** 台及中转流量校验；支付对接海外 **Stripe** 与国内 **支付宝 RSA2 / 微信支付 v3**（按席位订阅）。
+     * 模板 `visibility` 含 `free_public` / `designated_paid` / **`org`**；频道成员对 `org` 模板默认 acquire；Skill 仅频道库元数据 + 签名包 CDN 分发（**无云端执行面**）。
      * **模板邀请码幂等兑换（`K02`）** 与 **授权 Webhook 防重放（`K03`）** 契约不变。
   4. **极轻 P2P 信令目录（Rendezvous）与双轨资产调度**：
-     * 仅帮同一共享项目内已认证的组织成员交换当前 `NodeId` 地址向量，**永不持久化用户业务源码**；阶段 3 P2P 服务暴露票据绑定 `org_id` + `shared_project_id`，默认超时关闭，禁止通用代理。
+     * 仅帮同一共享项目内已认证的频道成员交换当前 `NodeId` 地址向量，**永不持久化用户业务源码**；阶段 3 P2P 服务暴露票据绑定 `org_id` + `shared_project_id`，默认超时关闭，禁止通用代理。
      * 提供 Ed25519 签名的 `mirrors.json`、`agent-adapters.json` 与桌面端更新清单分发；依据区域网络策略优先调度低成本高性价比亚太/欧美中转边缘节点。
 
 ---

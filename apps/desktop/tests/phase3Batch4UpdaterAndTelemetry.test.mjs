@@ -488,7 +488,7 @@ test("D04: SettingsView opt-in install telemetry defaults OFF, clears pending qu
       "Org workspace must keep telemetry toggle permanently disabled"
     );
     if (locale === "zh") {
-      assert.ok(orgHtml.includes("组织空间已永久关闭安装遥测"));
+      assert.ok(orgHtml.includes("频道空间已永久关闭安装遥测"));
     } else {
       assert.equal(CJK_RE.test(orgHtml), false, "EN SettingsView(org) leaked CJK");
     }

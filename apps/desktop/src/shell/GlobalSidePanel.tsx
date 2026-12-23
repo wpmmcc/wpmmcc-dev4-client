@@ -28,6 +28,9 @@ const CONTEXT_GUIDE: Record<
   { titleKey: MessageKey; bodyKey: MessageKey }
 > = {
   apps: { titleKey: "shellCtxAppsTitle", bodyKey: "shellCtxAppsBody" },
+  mcp: { titleKey: "shellCtxMcpTitle", bodyKey: "shellCtxMcpBody" },
+  solutions: { titleKey: "shellCtxSolutionsTitle", bodyKey: "shellCtxSolutionsBody" },
+  channels: { titleKey: "shellCtxChannelsTitle", bodyKey: "shellCtxChannelsBody" },
   templates: { titleKey: "shellCtxTemplatesTitle", bodyKey: "shellCtxTemplatesBody" },
   workflows: { titleKey: "shellCtxWorkflowsTitle", bodyKey: "shellCtxWorkflowsBody" },
   containers: { titleKey: "shellCtxContainersTitle", bodyKey: "shellCtxContainersBody" },

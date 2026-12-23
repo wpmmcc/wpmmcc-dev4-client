@@ -35,21 +35,24 @@ function renderWithLocale(locale, element) {
   );
 }
 
-test("GLOBAL_VIEWS has 11 FADE primary items (10 in Personal, 11 in Org) and PROJECT_VIEWS has 9 items in canonical order", () => {
+test("Global and project views follow the canonical order for personal and channel workspaces", () => {
   assert.deepEqual(
     GLOBAL_VIEWS.map((v) => v.id),
     [
       "home",
       "projects",
       "apps",
-      "templates",
-      "workflows",
-      "agents",
       "containers",
-      "servers",
-      "org_admin",
+      "mcp",
+      "agents",
+      "solutions",
+      "channels",
+      "workflows",
       "tasks",
+      "servers",
       "settings",
+      "templates",
+      "org_admin",
     ]
   );
   assert.deepEqual(
@@ -58,12 +61,14 @@ test("GLOBAL_VIEWS has 11 FADE primary items (10 in Personal, 11 in Org) and PRO
       "home",
       "projects",
       "apps",
-      "templates",
-      "workflows",
-      "agents",
       "containers",
-      "servers",
+      "mcp",
+      "agents",
+      "solutions",
+      "channels",
+      "workflows",
       "tasks",
+      "servers",
       "settings",
     ]
   );
@@ -143,6 +148,10 @@ test("buildPaletteItems and filterPaletteItems support project menus, org filter
   assert.ok(personalItems.some((item) => item.id === "global:servers"));
   assert.ok(personalItems.some((item) => item.id === "global:agents"));
   assert.equal(personalItems.some((item) => item.id === "global:org_admin"), false);
+  assert.equal(personalItems.some((item) => item.id === "global:templates"), false);
+  for (const view of ["mcp", "solutions", "channels"]) {
+    assert.ok(personalItems.some((item) => item.id === `global:${view}`));
+  }
   assert.ok(personalItems.some((item) => item.id === "proj-view:resources"));
   assert.ok(personalItems.some((item) => item.id === "project:/p/a"));
 
@@ -153,6 +162,7 @@ test("buildPaletteItems and filterPaletteItems support project menus, org filter
     projects: [],
   });
   assert.ok(orgItems.some((item) => item.id === "global:org_admin"));
+  assert.ok(orgItems.some((item) => item.id === "global:templates"));
 
   const matched = filterPaletteItems(personalItems, "/p/a");
   assert.equal(matched.length, 1);
@@ -239,6 +249,7 @@ test("SSR AppChrome gates org_admin by workspace, puts L3 badge on home, and hig
   assert.equal(zhPersonalHtml.includes('data-testid="activity-group-org"'), false);
   assert.equal(zhPersonalHtml.includes('data-testid="activity-btn-org_admin"'), false);
 
+  assert.equal(zhPersonalHtml.includes('data-testid="activity-btn-templates"'), false);
   const zhOrgHtml = renderWithLocale(
     "zh",
     createElement(AppChrome, { ...baseProps, isOrgWorkspace: true })

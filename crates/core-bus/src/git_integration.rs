@@ -7,7 +7,7 @@
 //!   (`GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_0` / `GIT_CONFIG_VALUE_0`) are injected into `git` child process env only,
 //!   never persisted into `.git/config` or remote URLs on disk.
 //! - Organization Git operations (`clone`, `fetch`, `push`, `branch_list`, `pr_create`, `pr_list`, `pr_merge`)
-//!   enforce `FadeAction::GitManage` and proxy through `org-server` `/v1/org/git/*` (short-lived scoped tokens,
+//!   enforce `FadeAction::GitManage` and proxy through `org-server` `/v1/channel/git/*` (short-lived scoped tokens,
 //!   read/write grants, branch protection, merge approval).
 //! - Multi-Agent worktree isolation continues using `.wpmmcc-dev/worktrees/` untouched.
 //! - `git.org_gitea.deploy` (`L3HumanOnly`) deploys pinned MIT `gitea/gitea:1.22.6` (rejecting `:latest`).
@@ -251,7 +251,7 @@ impl CommandBus {
             ) else {
                 return Err(git_err(
                     ErrorCode::AuthScopeViolation,
-                    "组织 Git 代理需要已连接的 org-server 会话",
+                    "频道 Git 代理需要已连接的 org-server 会话",
                 ));
             };
             let base = org_url.trim_end_matches('/');
@@ -260,17 +260,17 @@ impl CommandBus {
             match action {
                 "repo_list" => {
                     let resp = client
-                        .get(format!("{base}/v1/org/git/repos"))
+                        .get(format!("{base}/v1/channel/git/repos"))
                         .bearer_auth(tok)
                         .send()
                         .await
                         .map_err(|e| {
-                            git_err(ErrorCode::EnvUnavailable, format!("查询组织 Git 仓库列表失败: {e}"))
+                            git_err(ErrorCode::EnvUnavailable, format!("查询频道 Git 仓库列表失败: {e}"))
                         })?;
                     let st = resp.status();
                     let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
                     if !st.is_success() {
-                        return Err(map_org_git_error(st, &val, "查询组织 Git 仓库列表失败"));
+                        return Err(map_org_git_error(st, &val, "查询频道 Git 仓库列表失败"));
                     }
                     return Ok(json!({
                         "ok": true,
@@ -283,17 +283,17 @@ impl CommandBus {
                 "pr_list" => {
                     let repo_id = req.repo_id.as_deref().map(str::trim).unwrap_or("");
                     let url = if repo_id.is_empty() {
-                        format!("{base}/v1/org/git/merge-requests")
+                        format!("{base}/v1/channel/git/merge-requests")
                     } else {
-                        format!("{base}/v1/org/git/merge-requests?repo_id={repo_id}")
+                        format!("{base}/v1/channel/git/merge-requests?repo_id={repo_id}")
                     };
                     let resp = client.get(&url).bearer_auth(tok).send().await.map_err(|e| {
-                        git_err(ErrorCode::EnvUnavailable, format!("查询组织 MR 列表失败: {e}"))
+                        git_err(ErrorCode::EnvUnavailable, format!("查询频道 MR 列表失败: {e}"))
                     })?;
                     let st = resp.status();
                     let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
                     if !st.is_success() {
-                        return Err(map_org_git_error(st, &val, "查询组织 MR 列表失败"));
+                        return Err(map_org_git_error(st, &val, "查询频道 MR 列表失败"));
                     }
                     return Ok(json!({
                         "ok": true,
@@ -362,16 +362,16 @@ impl CommandBus {
                         create_body["merge_method"] = json!(v);
                     }
                     let resp = client
-                        .post(format!("{base}/v1/org/git/merge-requests"))
+                        .post(format!("{base}/v1/channel/git/merge-requests"))
                         .bearer_auth(tok)
                         .json(&create_body)
                         .send()
                         .await
-                        .map_err(|e| git_err(ErrorCode::EnvUnavailable, format!("创建组织 MR 失败: {e}")))?;
+                        .map_err(|e| git_err(ErrorCode::EnvUnavailable, format!("创建频道 MR 失败: {e}")))?;
                     let st = resp.status();
                     let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
                     if !st.is_success() {
-                        return Err(map_org_git_error(st, &val, "创建组织合并请求失败"));
+                        return Err(map_org_git_error(st, &val, "创建频道合并请求失败"));
                     }
                     return Ok(json!({
                         "ok": true,
@@ -441,16 +441,16 @@ impl CommandBus {
                         approve_body["emergency_reason"] = json!(v);
                     }
                     let resp = client
-                        .post(format!("{base}/v1/org/git/merge-requests/{mr_id}/approve"))
+                        .post(format!("{base}/v1/channel/git/merge-requests/{mr_id}/approve"))
                         .bearer_auth(tok)
                         .json(&approve_body)
                         .send()
                         .await
-                        .map_err(|e| git_err(ErrorCode::EnvUnavailable, format!("审批/合并组织 MR 失败: {e}")))?;
+                        .map_err(|e| git_err(ErrorCode::EnvUnavailable, format!("审批/合并频道 MR 失败: {e}")))?;
                     let st = resp.status();
                     let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
                     if !st.is_success() {
-                        return Err(map_org_git_error(st, &val, "组织合并请求审批/合并被拒绝"));
+                        return Err(map_org_git_error(st, &val, "频道合并请求审批/合并被拒绝"));
                     }
                     let mr = &val["merge_request"];
                     let mr_status = val["status"]
@@ -503,9 +503,9 @@ impl CommandBus {
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .ok_or_else(|| git_err(ErrorCode::InvalidParams, format!("{action} 在组织空间需要 repo_id")))?;
+                        .ok_or_else(|| git_err(ErrorCode::InvalidParams, format!("{action} 在频道空间需要 repo_id")))?;
                     let resp = client
-                        .post(format!("{base}/v1/org/git/proxy/operate"))
+                        .post(format!("{base}/v1/channel/git/proxy/operate"))
                         .bearer_auth(tok)
                         .json(&json!({
                             "repo_id": repo_id,
@@ -514,11 +514,11 @@ impl CommandBus {
                         }))
                         .send()
                         .await
-                        .map_err(|e| git_err(ErrorCode::EnvUnavailable, format!("调用组织 Git 代理失败: {e}")))?;
+                        .map_err(|e| git_err(ErrorCode::EnvUnavailable, format!("调用频道 Git 代理失败: {e}")))?;
                     let st = resp.status();
                     let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
                     if !st.is_success() {
-                        return Err(map_org_git_error(st, &val, "组织 Git 代理操作被拒绝"));
+                        return Err(map_org_git_error(st, &val, "频道 Git 代理操作被拒绝"));
                     }
                     let proxy_token = val["proxy_token"].as_str().unwrap_or("");
                     let proxy_remote_opt = val["proxy_remote_url"]
@@ -894,7 +894,7 @@ impl CommandBus {
         {
             return Err(git_err(
                 ErrorCode::AuthScopeViolation,
-                "部署组织自建 Gitea 服务需要 Owner 或 Admin 权限",
+                "部署频道自建 Gitea 服务需要 Owner 或 Admin 权限",
             ));
         }
         let image = validate_pinned_gitea_image(req.image.as_deref())?;
@@ -913,7 +913,7 @@ impl CommandBus {
             )
         {
             let client = build_git_http_client()?;
-            let deploy_url = format!("{}/v1/org/git/gitea/deploy", org_url.trim_end_matches('/'));
+            let deploy_url = format!("{}/v1/channel/git/gitea/deploy", org_url.trim_end_matches('/'));
             let resp = client
                 .post(&deploy_url)
                 .bearer_auth(tok)
@@ -1072,7 +1072,7 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/v1/org/git/proxy/operate",
+                "/v1/channel/git/proxy/operate",
                 post(|axum::Json(body): axum::Json<Value>| async move {
                     if body["action"] == "push" && body["branch"] == "main" {
                         return (
@@ -1099,7 +1099,7 @@ mod tests {
                 }),
             )
             .route(
-                "/v1/org/git/merge-requests",
+                "/v1/channel/git/merge-requests",
                 post(|axum::Json(body): axum::Json<Value>| async move {
                     axum::Json(json!({
                         "ok": true,
@@ -1118,7 +1118,7 @@ mod tests {
                 }),
             )
             .route(
-                "/v1/org/git/merge-requests/{mr_id}/approve",
+                "/v1/channel/git/merge-requests/{mr_id}/approve",
                 post(|AxumPath(mr_id): AxumPath<String>, axum::Json(body): axum::Json<Value>| async move {
                     if body["upstream_pr_number"].as_u64().is_some() {
                         axum::Json(json!({
@@ -1154,7 +1154,7 @@ mod tests {
                 }),
             )
             .route(
-                "/v1/org/git/gitea/deploy",
+                "/v1/channel/git/gitea/deploy",
                 post(|axum::Json(body): axum::Json<Value>| async move {
                     axum::Json(json!({
                         "ok": true,

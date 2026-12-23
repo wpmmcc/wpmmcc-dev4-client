@@ -1577,6 +1577,8 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "backup_list",
   "backup_plan_list",
   "fade_workspace_list",
+  "channel_directory",
+  "channel_joined",
   "fade_workspace_probe_org_info",
   "fade_app_list",
   "fade_template_catalog_query",

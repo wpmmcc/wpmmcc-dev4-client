@@ -1032,8 +1032,8 @@ impl CommandBus {
         {
             return Err(CommandError {
                 code: ErrorCode::AuthScopeViolation,
-                message: "个人工作空间不支持 org_escrow 组织托管备份模式".into(),
-                hint: "请切换至组织工作空间或使用 personal 模式。".into(),
+                message: "个人工作空间不支持 org_escrow 频道托管备份模式".into(),
+                hint: "请切换至频道工作空间或使用 personal 模式。".into(),
                 retryable: false,
             });
         }
@@ -1330,22 +1330,22 @@ impl CommandBus {
 
         let (payload_bytes, encryption_meta, encryption_format) = if plan.encrypt {
             // O-04: In `org_escrow` mode (or in Org workspace unless explicit personal S3 keys + personal mode chosen),
-            // ALWAYS wrap DEK via `POST /v1/org/backups/escrow-wrap` — NEVER let a stray passphrase bypass org escrow!
+            // ALWAYS wrap DEK via `POST /v1/channel/backups/escrow-wrap` — NEVER let a stray passphrase bypass org escrow!
             if use_org_escrow {
                 let (Some(u), Some(tok)) = (org_url, org_tok.as_ref()) else {
                     return Err(CommandError {
                         code: ErrorCode::AuthScopeViolation,
-                        message: "组织托管备份需要已连接的 org-server 会话以执行密钥托管包装".into(),
-                        hint: "请先连接组织服务端。".into(),
+                        message: "频道托管备份需要已连接的 org-server 会话以执行密钥托管包装".into(),
+                        hint: "请先连接频道服务端。".into(),
                         retryable: false,
                     });
                 };
                 let rng = SystemRandom::new();
                 let mut dek = [0u8; 32];
                 rng.fill(&mut dek)
-                    .map_err(|_| err_validation("生成组织托管备份 DEK 失败"))?;
+                    .map_err(|_| err_validation("生成频道托管备份 DEK 失败"))?;
                 let client = build_backup_http_client()?;
-                let escrow_url = format!("{}/v1/org/backups/escrow-wrap", u.trim_end_matches('/'));
+                let escrow_url = format!("{}/v1/channel/backups/escrow-wrap", u.trim_end_matches('/'));
                 let resp = client
                     .post(&escrow_url)
                     .bearer_auth(tok)
@@ -1450,7 +1450,7 @@ impl CommandBus {
                 let u = org_url.expect("checked above");
                 let tok = org_tok.as_ref().expect("checked above");
                 let client = build_backup_http_client()?;
-                let presign_url = format!("{}/v1/org/backups/presign-upload", u.trim_end_matches('/'));
+                let presign_url = format!("{}/v1/channel/backups/presign-upload", u.trim_end_matches('/'));
                 let presign_resp = client
                     .post(&presign_url)
                     .bearer_auth(tok)
@@ -1464,7 +1464,7 @@ impl CommandBus {
                     }))
                     .send()
                     .await
-                    .map_err(|e| err_io(format!("请求组织备份预签名上传失败: {e}")))?;
+                    .map_err(|e| err_io(format!("请求频道备份预签名上传失败: {e}")))?;
                 if !presign_resp.status().is_success() {
                     let st = presign_resp.status().as_u16();
                     let body = presign_resp.text().await.unwrap_or_default();
@@ -1492,7 +1492,7 @@ impl CommandBus {
                     .body(payload_bytes.clone())
                     .send()
                     .await
-                    .map_err(|e| err_io(format!("预签名 PUT 上传组织备份失败: {e}")))?;
+                    .map_err(|e| err_io(format!("预签名 PUT 上传频道备份失败: {e}")))?;
                 let put_st = put_resp.status();
                 let etag = put_resp
                     .headers()
@@ -1531,7 +1531,7 @@ impl CommandBus {
             && let (Some(u), Some(tok)) = (org_url, org_tok.as_ref())
         {
             let client = build_backup_http_client()?;
-            let ledger_url = format!("{}/v1/org/backups/ledger", u.trim_end_matches('/'));
+            let ledger_url = format!("{}/v1/channel/backups/ledger", u.trim_end_matches('/'));
             let resp = client
                 .post(&ledger_url)
                 .bearer_auth(tok)
@@ -1553,7 +1553,7 @@ impl CommandBus {
                 }))
                 .send()
                 .await
-                .map_err(|e| err_io(format!("登记组织备份账本失败: {e}")))?;
+                .map_err(|e| err_io(format!("登记频道备份账本失败: {e}")))?;
             if !resp.status().is_success() {
                 let st = resp.status().as_u16();
                 let body = resp.text().await.unwrap_or_default();
@@ -1666,7 +1666,7 @@ impl CommandBus {
 
     /// Decrypt `WPMBAK1` (if encrypted) + verify SHA-256 + restore `.tar.zst` archive atomically.
     /// Supports all Phase 2D providers (`oss`, `cos`, `obs`, `r2`, `s3`, `minio`, `webdav`),
-    /// `org-server` `POST /v1/org/backups/presign-download`, and explicit personal `passphrase` (`O-04`).
+    /// `org-server` `POST /v1/channel/backups/presign-download`, and explicit personal `passphrase` (`O-04`).
     pub(crate) async fn restore_backup_phase2d_aware(
         &self,
         project_dir: Option<&Path>,
@@ -1774,7 +1774,7 @@ impl CommandBus {
             {
                 let client = build_backup_http_client()?;
                 let presign_dl_url = format!(
-                    "{}/v1/org/backups/presign-download",
+                    "{}/v1/channel/backups/presign-download",
                     u.trim_end_matches('/')
                 );
                 let presign_resp = client
@@ -1801,7 +1801,7 @@ impl CommandBus {
                         .get(dl_url)
                         .send()
                         .await
-                        .map_err(|e| err_io(format!("通过预签名链接下载组织备份包失败: {e}")))?;
+                        .map_err(|e| err_io(format!("通过预签名链接下载频道备份包失败: {e}")))?;
                     if !get_resp.status().is_success() {
                         return Err(err_io(format!(
                             "预签名 GET 下载返回 HTTP {}",
@@ -1858,14 +1858,14 @@ impl CommandBus {
                     org_tok.as_ref(),
                 ) else {
                     return Err(err_validation(
-                        "该备份采用组织托管密钥包装，但当前未连接组织服务端",
+                        "该备份采用频道托管密钥包装，但当前未连接频道服务端",
                     ));
                 };
                 if ws_type != FadeWorkspaceType::Organization {
-                    return Err(err_validation("非组织工作空间无权解封组织托管备份"));
+                    return Err(err_validation("非频道工作空间无权解封频道托管备份"));
                 }
                 let client = build_backup_http_client()?;
-                let unwrap_url = format!("{}/v1/org/backups/escrow-unwrap", u.trim_end_matches('/'));
+                let unwrap_url = format!("{}/v1/channel/backups/escrow-unwrap", u.trim_end_matches('/'));
                 let resp = client
                     .post(&unwrap_url)
                     .bearer_auth(tok)
@@ -2268,7 +2268,7 @@ mod tests {
 
         let app = Router::new()
             .route(
-                "/v1/org/backups/escrow-wrap",
+                "/v1/channel/backups/escrow-wrap",
                 post(|axum::Json(body): axum::Json<Value>| async move {
                     let dek = body["dek_b64"].as_str().unwrap().to_string();
                     axum::Json(json!({
@@ -2282,7 +2282,7 @@ mod tests {
                 }),
             )
             .route(
-                "/v1/org/backups/ledger",
+                "/v1/channel/backups/ledger",
                 post(move |axum::Json(body): axum::Json<Value>| {
                     let lr = Arc::clone(&lr_clone);
                     async move {

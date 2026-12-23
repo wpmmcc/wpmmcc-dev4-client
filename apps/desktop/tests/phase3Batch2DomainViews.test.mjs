@@ -104,7 +104,7 @@ test("TemplatesView (T04/T05/T06/T07/C05/C07/U04): parseCloudTemplatesResponse r
   assert.equal(formatSourceOriginBadge("official_curated", "zh").label, "官方制作");
   assert.equal(formatSourceOriginBadge("official_indexed", "zh").label, "官网收录");
   assert.equal(formatSourceOriginBadge("community", "zh").label, "社区");
-  assert.equal(formatSourceOriginBadge("org_private", "zh").label, "本组织");
+  assert.equal(formatSourceOriginBadge("org_private", "zh").label, "本频道");
 
   // Source contracts
   const src = readSrc("views/TemplatesView.tsx");
@@ -129,6 +129,7 @@ test("TemplatesView (T04/T05/T06/T07/C05/C07/U04): parseCloudTemplatesResponse r
     const html = renderWithLocale(
       locale,
       createElement(TemplatesView, {
+        initialSubTab: "projectTemplates",
         activeWorkspace: personal,
         projectDir: "",
         refreshToken: 0,
@@ -142,7 +143,7 @@ test("TemplatesView (T04/T05/T06/T07/C05/C07/U04): parseCloudTemplatesResponse r
     assert.ok(html.includes('data-testid="templates-unified-search-input"'));
     assert.ok(html.includes('data-testid="templates-source-filter"'));
     assert.ok(html.includes('data-testid="templates-tag-filter-input"'));
-    assert.ok(html.includes('data-testid="official-catalog-advanced-source-toggle"'));
+    assert.ok(!html.includes('data-testid="official-catalog-sync-bar"'));
     // Raw API URL input must be collapsed by default
     assert.equal(html.includes('data-testid="official-catalog-api-url-input"'), false);
     if (locale === "en") {

@@ -400,8 +400,8 @@ impl CommandBus {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| CommandError {
                 code: ErrorCode::AuthScopeViolation,
-                message: "组织工作区缺少 org_server_url，禁止绕过堡垒机直连 SSH".to_string(),
-                hint: "请重新连接组织工作区后再操作远程主机。".to_string(),
+                message: "频道工作区缺少 org_server_url，禁止绕过堡垒机直连 SSH".to_string(),
+                hint: "请重新连接频道工作区后再操作远程主机。".to_string(),
                 retryable: false,
             })?;
         let token = reg
@@ -412,12 +412,12 @@ impl CommandBus {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| CommandError {
                 code: ErrorCode::AuthScopeViolation,
-                message: "组织成员访问令牌缺失，无法通过堡垒机代理执行远端操作".to_string(),
-                hint: "请先完成组织工作区身份认证。".to_string(),
+                message: "频道成员访问令牌缺失，无法通过堡垒机代理执行远端操作".to_string(),
+                hint: "请先完成频道工作区身份认证。".to_string(),
                 retryable: false,
             })?;
         let url = format!(
-            "{}/v1/org/bastion/{}",
+            "{}/v1/channel/bastion/{}",
             base_url.trim_end_matches('/'),
             endpoint_suffix.trim_start_matches('/')
         );
@@ -434,7 +434,7 @@ impl CommandBus {
             .await
             .map_err(|e| CommandError {
                 code: ErrorCode::EnvUnavailable,
-                message: format!("调用组织堡垒机 `{url}` 失败: {e}"),
+                message: format!("调用频道堡垒机 `{url}` 失败: {e}"),
                 hint: "请检查 org-server 服务连通性与成员令牌状态。".to_string(),
                 retryable: true,
             })?;
@@ -443,8 +443,8 @@ impl CommandBus {
             let txt = resp.text().await.unwrap_or_default();
             return Err(CommandError {
                 code: ErrorCode::AuthScopeViolation,
-                message: format!("组织堡垒机鉴权或主机授权被拒绝 ({status}): {}", txt.trim()),
-                hint: "请联系组织管理员核对主机授权或成员权限。".to_string(),
+                message: format!("频道堡垒机鉴权或主机授权被拒绝 ({status}): {}", txt.trim()),
+                hint: "请联系频道管理员核对主机授权或成员权限。".to_string(),
                 retryable: false,
             });
         }
@@ -452,8 +452,8 @@ impl CommandBus {
             let txt = resp.text().await.unwrap_or_default();
             return Err(CommandError {
                 code: ErrorCode::EnvUnavailable,
-                message: format!("组织堡垒机执行返回异常 ({status}): {}", txt.trim()),
-                hint: "请检查组织服务器或远端 Docker 主机状态。".to_string(),
+                message: format!("频道堡垒机执行返回异常 ({status}): {}", txt.trim()),
+                hint: "请检查频道服务器或远端 Docker 主机状态。".to_string(),
                 retryable: true,
             });
         }
@@ -462,7 +462,7 @@ impl CommandBus {
             .await
             .map_err(|e| CommandError {
                 code: ErrorCode::EnvUnavailable,
-                message: format!("解析组织堡垒机响应失败: {e}"),
+                message: format!("解析频道堡垒机响应失败: {e}"),
                 hint: "请确认 org-server 已升级至 Phase 2A 版本。".to_string(),
                 retryable: false,
             })?;
@@ -1190,6 +1190,12 @@ impl CommandBus {
                     | CommandRequest::IntegrationVerify { .. }
                     | CommandRequest::BackupRestore { .. }
                     | CommandRequest::FadeWorkspaceList
+                    | CommandRequest::ChannelDirectory { .. }
+                    | CommandRequest::ChannelJoined
+                    | CommandRequest::ChannelApply { .. }
+                    | CommandRequest::ChannelEnter { .. }
+                    | CommandRequest::ChannelBind { .. }
+                    | CommandRequest::ChannelUnbind { .. }
                     | CommandRequest::FadeWorkspaceProbeOrgInfo { .. }
                     | CommandRequest::FadeWorkspaceConnectOrg { .. }
                     | CommandRequest::FadeWorkspaceAcceptInviteAndConnect { .. }
@@ -5774,6 +5780,12 @@ impl CommandBus {
                     | CommandRequest::IntegrationVerify { .. }
                     | CommandRequest::BackupRestore { .. }
                     | CommandRequest::FadeWorkspaceList
+                    | CommandRequest::ChannelDirectory { .. }
+                    | CommandRequest::ChannelJoined
+                    | CommandRequest::ChannelApply { .. }
+                    | CommandRequest::ChannelEnter { .. }
+                    | CommandRequest::ChannelBind { .. }
+                    | CommandRequest::ChannelUnbind { .. }
                     | CommandRequest::FadeWorkspaceProbeOrgInfo { .. }
                     | CommandRequest::FadeWorkspaceConnectOrg { .. }
                     | CommandRequest::FadeWorkspaceAcceptInviteAndConnect { .. }
@@ -7388,8 +7400,8 @@ impl CommandBus {
             if stores_creds && self.active_workspace_is_org() {
                 return Err(CommandError {
                     code: ErrorCode::AuthScopeViolation,
-                    message: "组织工作区禁止在本地存储服务器 SSH 密钥或口令".to_string(),
-                    hint: "请由组织管理员上传到 org-server 加密凭据库，并通过组织堡垒机代理执行。".to_string(),
+                    message: "频道工作区禁止在本地存储服务器 SSH 密钥或口令".to_string(),
+                    hint: "请由频道管理员上传到 org-server 加密凭据库，并通过频道堡垒机代理执行。".to_string(),
                     retryable: false,
                 });
             }
@@ -7772,11 +7784,11 @@ impl CommandBus {
                         return Err(CommandError {
                             code: ErrorCode::EnvUnavailable,
                             message: format!(
-                                "组织堡垒机部署服务 `{}` 失败: {}",
+                                "频道堡垒机部署服务 `{}` 失败: {}",
                                 b.service_id,
                                 resp.stderr_redacted.trim()
                             ),
-                            hint: "请检查组织主机授权或部署配置。".to_string(),
+                            hint: "请检查频道主机授权或部署配置。".to_string(),
                             retryable: true,
                         });
                     }
@@ -11472,7 +11484,7 @@ impl CommandBus {
                         ) {
                             (Some(url), Some(tok)) => {
                                 let endpoint =
-                                    format!("{}/v1/org/templates", url.trim_end_matches('/'));
+                                    format!("{}/v1/channel/templates", url.trim_end_matches('/'));
                                 let client = reqwest::Client::builder()
                                     .timeout(Duration::from_secs(5))
                                     .build()
@@ -11566,7 +11578,7 @@ impl CommandBus {
                                             Err(e) => {
                                                 degraded_sources.push(serde_json::json!({
                                                     "source": "org_templates",
-                                                    "reason": format!("解析组织模板列表失败: {e}"),
+                                                    "reason": format!("解析频道模板列表失败: {e}"),
                                                 }));
                                             }
                                         }
@@ -11574,13 +11586,13 @@ impl CommandBus {
                                     Ok(resp) => {
                                         degraded_sources.push(serde_json::json!({
                                             "source": "org_templates",
-                                            "reason": format!("组织模板服务返回 HTTP {}", resp.status().as_u16()),
+                                            "reason": format!("频道模板服务返回 HTTP {}", resp.status().as_u16()),
                                         }));
                                     }
                                     Err(e) => {
                                         degraded_sources.push(serde_json::json!({
                                             "source": "org_templates",
-                                            "reason": format!("组织模板服务不可达: {e}"),
+                                            "reason": format!("频道模板服务不可达: {e}"),
                                         }));
                                     }
                                 }
@@ -11588,7 +11600,7 @@ impl CommandBus {
                             _ => {
                                 degraded_sources.push(serde_json::json!({
                                     "source": "org_templates",
-                                    "reason": "组织模板服务缺少连接地址或有效令牌",
+                                    "reason": "频道模板服务缺少连接地址或有效令牌",
                                 }));
                             }
                         }
@@ -14528,15 +14540,15 @@ impl CommandBus {
             .bearer_auth(&token)
             .send()
             .await
-            .map_err(|e| cloud_transport_err("获取组织列表", &e))?;
+            .map_err(|e| cloud_transport_err("获取频道列表", &e))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(map_cloud_http_error(status, &body, "获取组织列表失败"));
+            return Err(map_cloud_http_error(status, &body, "获取频道列表失败"));
         }
         resp.json()
             .await
-            .map_err(|e| internal_err(&format!("解析组织列表失败: {e}")))
+            .map_err(|e| internal_err(&format!("解析频道列表失败: {e}")))
     }
 
     async fn handle_cloud_org_create(
@@ -14557,15 +14569,15 @@ impl CommandBus {
             .json(&body)
             .send()
             .await
-            .map_err(|e| cloud_transport_err("创建组织", &e))?;
+            .map_err(|e| cloud_transport_err("创建频道", &e))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(map_cloud_http_error(status, &body, "创建组织失败"));
+            return Err(map_cloud_http_error(status, &body, "创建频道失败"));
         }
         resp.json()
             .await
-            .map_err(|e| internal_err(&format!("解析创建组织响应失败: {e}")))
+            .map_err(|e| internal_err(&format!("解析创建频道响应失败: {e}")))
     }
 
     async fn handle_cloud_org_skill_catalog(
@@ -14581,15 +14593,15 @@ impl CommandBus {
             .bearer_auth(&token)
             .send()
             .await
-            .map_err(|e| cloud_transport_err("获取组织 Skill 目录", &e))?;
+            .map_err(|e| cloud_transport_err("获取频道 Skill 目录", &e))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(map_cloud_http_error(status, &body, "获取组织 Skill 目录失败"));
+            return Err(map_cloud_http_error(status, &body, "获取频道 Skill 目录失败"));
         }
         resp.json()
             .await
-            .map_err(|e| internal_err(&format!("解析组织 Skill 目录失败: {e}")))
+            .map_err(|e| internal_err(&format!("解析频道 Skill 目录失败: {e}")))
     }
 
     async fn handle_cloud_org_skill_import(
@@ -14609,11 +14621,11 @@ impl CommandBus {
             .bearer_auth(&token)
             .send()
             .await
-            .map_err(|e| cloud_transport_err("下载组织 Skill", &e))?;
+            .map_err(|e| cloud_transport_err("下载频道 Skill", &e))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(map_cloud_http_error(status, &body, "下载组织 Skill 失败"));
+            return Err(map_cloud_http_error(status, &body, "下载频道 Skill 失败"));
         }
         let bytes = resp
             .bytes()
@@ -14641,7 +14653,7 @@ impl CommandBus {
                 .map_err(|e| internal_err(&format!("创建 Skill 目录失败: {e}")))?;
         }
         fs::write(&target, &bytes)
-            .map_err(|e| internal_err(&format!("写入组织 Skill 失败: {e}")))?;
+            .map_err(|e| internal_err(&format!("写入频道 Skill 失败: {e}")))?;
         Ok(serde_json::json!({
             "ok": true,
             "org_id": clean_org,
@@ -16982,6 +16994,14 @@ fn extract_member_pubkeys_and_rotation(
 fn redact_request_json_for_queue(req: &CommandRequest) -> String {
     let mut cloned = req.clone();
     match &mut cloned {
+        CommandRequest::ChannelBind { password, .. }
+        | CommandRequest::FadeWorkspaceConnectOrg { password, .. } => {
+            *password = "***REDACTED***".to_string();
+        }
+        CommandRequest::FadeWorkspaceAcceptInviteAndConnect { password, invite_code, .. } => {
+            *password = "***REDACTED***".to_string();
+            *invite_code = "***REDACTED***".to_string();
+        }
         CommandRequest::SecretSet { value, .. } => {
             *value = "***REDACTED***".to_string();
         }

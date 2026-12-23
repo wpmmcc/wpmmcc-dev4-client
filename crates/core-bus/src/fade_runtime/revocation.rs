@@ -2038,7 +2038,7 @@ impl CommandBus {
                 && w.active_member_id.as_ref() == Some(&order.member_id)
                 && w.device_id == reg.device_id
                 && order.target_device_id.as_ref().is_none_or(|d| d == &reg.device_id)
-        }).ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "撤权单与当前组织、成员或设备不匹配", ""))?;
+        }).ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "撤权单与当前频道、成员或设备不匹配", ""))?;
         let url = ws.org_server_url.clone();
         ws.connection_state = FadeConnectionState::RevokedLocked;
         ws.updated_at = Utc::now().to_rfc3339();
@@ -2109,7 +2109,7 @@ impl CommandBus {
                     key.as_deref(), simulate_failure,
                 );
                 // O-03.3: If `ensure_handoff` just generated `handoff.json` without `handoff.sig` and `org_server_url`
-                // is configured, upload `manifest` + `files_b64` via `POST /v1/org/revocations/{id}/handoff`,
+                // is configured, upload `manifest` + `files_b64` via `POST /v1/channel/revocations/{id}/handoff`,
                 // verify `receipt_signature_b64`, write `handoff.sig`, and complete cleanup in the SAME cycle!
                 if failed.as_slice() == ["handoff_pending"]
                     && let (Some(u), Some(pk)) = (url.as_deref(), key.as_deref())
@@ -2290,7 +2290,7 @@ async fn upload_handoff_and_store_receipt(
         return false;
     };
     let endpoint = format!(
-        "{}/v1/org/revocations/{}/handoff",
+        "{}/v1/channel/revocations/{}/handoff",
         org_url.trim_end_matches('/'),
         order.revocation_id
     );
@@ -2357,7 +2357,7 @@ async fn send_receipt(url: &str, device: &str, order: &FadeRevocationOrder) -> b
         return false;
     };
     let Ok(response) = client
-        .post(format!("{}/v1/org/revocations/{}/receipt", url.trim_end_matches('/'), order.revocation_id))
+        .post(format!("{}/v1/channel/revocations/{}/receipt", url.trim_end_matches('/'), order.revocation_id))
         .json(&json!({
             "device_id": device,
             "state": order.state,

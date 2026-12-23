@@ -556,7 +556,7 @@ impl OwnerServer {
         if !bus.has_storage_init_error() {
             reconcile_startup_orphans(&bus, &owner_instance_id, safe_mode);
             bus.invalidate_stale_online_state().map_err(|_| {
-                owner_unavailable("启动时无法复核组织工作空间状态")
+                owner_unavailable("启动时无法复核频道工作空间状态")
             })?;
         }
 

@@ -1290,6 +1290,22 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	target_dir?: string | null,
 	prefer_remote_download?: boolean | null,
 	passphrase?: string | null,
+} } | { command: "channel_directory"; params: {
+	query?: string | null,
+	offset?: number | null,
+} } | { command: "channel_joined" } | { command: "channel_apply"; params: {
+	channel_id: string,
+	login_handle: string,
+	note?: string | null,
+} } | { command: "channel_enter"; params: {
+	channel_id: string,
+	homepage_url: string,
+} } | { command: "channel_bind"; params: {
+	channel_id: string,
+	homepage_url: string,
+	password: string,
+} } | { command: "channel_unbind"; params: {
+	channel_id: string,
 } } | { command: "fade_workspace_list" } | { command: "fade_workspace_probe_org_info"; params: {
 	org_server_url: string,
 } } | { command: "fade_workspace_connect_org"; params: {
@@ -2312,6 +2328,22 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	target_dir: string | null,
 	prefer_remote_download: boolean | null,
 	passphrase: string | null,
+} } | { command: "channel_directory"; params: {
+	query: string | null,
+	offset: number | null,
+} } | { command: "channel_joined" } | { command: "channel_apply"; params: {
+	channel_id: string,
+	login_handle: string,
+	note: string | null,
+} } | { command: "channel_enter"; params: {
+	channel_id: string,
+	homepage_url: string,
+} } | { command: "channel_bind"; params: {
+	channel_id: string,
+	homepage_url: string,
+	password: string,
+} } | { command: "channel_unbind"; params: {
+	channel_id: string,
 } } | { command: "fade_workspace_list" } | { command: "fade_workspace_probe_org_info"; params: {
 	org_server_url: string,
 } } | { command: "fade_workspace_connect_org"; params: {

@@ -975,8 +975,8 @@ impl CommandBus {
             if sync["revoked"] == true {
                 return Err(CommandError {
                     code: ErrorCode::AuthScopeViolation,
-                    message: "组织工作空间已撤权，禁止安装行业解决方案".into(),
-                    hint: "请联系组织管理员核实授权。".into(),
+                    message: "频道工作空间已撤权，禁止安装行业解决方案".into(),
+                    hint: "请联系频道管理员核实授权。".into(),
                     retryable: false,
                 });
             }

@@ -140,6 +140,7 @@ interface Props {
   projects?: readonly IndexedProjectDto[];
   focusId?: string | null;
   initialRetainedAppData?: FadeRetainedAppDataDto[];
+  connectorsOnly?: boolean;
   initialMcpPlatforms?: McpPlatformCatalogItemDto[];
   initialSimulationMode?: SimulationModeState;
 }
@@ -317,6 +318,7 @@ export default function FadeAppsCenterView({
   projects = [],
   focusId = null,
   initialRetainedAppData = [],
+  connectorsOnly = false,
   initialMcpPlatforms = [],
   initialSimulationMode,
 }: Props) {
@@ -336,7 +338,8 @@ export default function FadeAppsCenterView({
   } | null>(null);
   const [appSearch, setAppSearch] = useState("");
   const [highlightedAppId, setHighlightedAppId] = useState<string | null>(focusId);
-  const [typeFilter, setTypeFilter] = useState<AppTypeFilter>("all");
+  const [selectedType, setTypeFilter] = useState<AppTypeFilter>("all");
+  const typeFilter = connectorsOnly ? "data_connection" : selectedType;
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [dcCatalogOpen, setDcCatalogOpen] = useState(false);
   const [registerType, setRegisterType] = useState<"shortcut" | "data_connection">("shortcut");
@@ -479,7 +482,7 @@ export default function FadeAppsCenterView({
           command: "fade_app_list",
           params: { workspace_id: activeWorkspace.workspace_id },
         }),
-        dispatch(null, {
+        connectorsOnly ? null : dispatch(null, {
           command: "fade_template_catalog_query",
           params: {
             workspace_id: activeWorkspace.workspace_id,
@@ -554,7 +557,7 @@ export default function FadeAppsCenterView({
       const msg = err instanceof Error ? err.message : String(err ?? "");
       showHumanError(msg);
     }
-  }, [activeWorkspace.workspace_id, prefillTemplateId, showHumanError]);
+  }, [activeWorkspace.workspace_id, connectorsOnly, prefillTemplateId, showHumanError]);
 
   // U08: Probe real installed/capable agents instead of hardcoding any fixed agent ID.
   const loadDetectedAgents = useCallback(async () => {
@@ -1580,6 +1583,7 @@ export default function FadeAppsCenterView({
         </div>
       )}
 
+      {!connectorsOnly && (
       <Panel>
         <PanelHeader
           title={t("fadeAppsTitle")}
@@ -1760,8 +1764,9 @@ export default function FadeAppsCenterView({
           </div>
         </div>
       </Panel>
+      )}
 
-      {drawerOpen && (
+      {!connectorsOnly && drawerOpen && (
         <Panel data-testid="fade-apps-register-drawer">
           <PanelHeader
             title={t("fadeAppCreateDrawerTitle")}
@@ -2133,6 +2138,7 @@ export default function FadeAppsCenterView({
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-2">
+        {!connectorsOnly && (
         <div
           data-testid="fade-apps-type-filter-tabs"
           className="flex flex-wrap gap-1.5"
@@ -2159,6 +2165,8 @@ export default function FadeAppsCenterView({
             </Button>
           ))}
         </div>
+
+        )}
 
         {/* C03: Dedicated installed-application search box (distinct from MCP catalog search) */}
         <div className="relative min-w-[210px]">
@@ -2873,7 +2881,7 @@ export default function FadeAppsCenterView({
           if (act) await act.run();
         }}
       />
-      <FadeRetainedAppDataSection items={retainedAppData} />
+      {!connectorsOnly && <FadeRetainedAppDataSection items={retainedAppData} />}
 
       <ExternalTunnelDrawer
         open={tunnelDrawerTarget !== null}
@@ -3036,7 +3044,7 @@ export default function FadeAppsCenterView({
             )}
 
             {connectTransport === "org_mcp_gateway" || connectAuthMode === "org_gateway" ? (
-              <Field label="Org Connection ID">
+              <Field label={t("channelConnectionId")}>
                 <input
                   type="text"
                   data-testid="dc-connect-org-conn-input"

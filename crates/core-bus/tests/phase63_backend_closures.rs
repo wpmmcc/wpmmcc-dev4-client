@@ -11,12 +11,12 @@
 //! 4. `C-05`: `TunnelRouteList` 2D route merge + `TunnelReverseUnbind` clearing `ManagedContainerRecord.tunnel_domain`,
 //!    `DataConnectionTest` live JSON-RPC `tools/list` probe, `FadeAppRegisterTyped` in-place `app_id` edit +
 //!    `FadeAppShortcutLaunch`, and `ProjectResourceBindingsSave` / `ProjectResourceBindingsGet`.
-//! 5. `O-01`, `O-03`, `O-04`: Two-step UTF-8 Chinese org template upload (`/v1/org/templates/uploads` + `PUT .../content`),
+//! 5. `O-01`, `O-03`, `O-04`: Two-step UTF-8 Chinese org template upload (`/v1/channel/templates/uploads` + `PUT .../content`),
 //!    SHA-256 verified download & `OrgTemplateMaterialize` (`install_app`, `create_project`, `mount_skill`),
 //!    empty-grant security + auto-sync of Org MCP Gateway (`mcpgw_...`) & Org Bastion hosts,
 //!    Org Git `proxy_remote_url` + F02 PR fields, Org escrowed backup (`presign-upload` / `presign-download` +
 //!    stray-passphrase escrow enforcement) + personal `WPMBAK1` `BackupRestore` with explicit `passphrase`,
-//!    and HTTP revocation handoff upload (`POST /v1/org/revocations/{id}/handoff`) reaching `CleanedVerified` in one cycle.
+//!    and HTTP revocation handoff upload (`POST /v1/channel/revocations/{id}/handoff`) reaching `CleanedVerified` in one cycle.
 
 use std::collections::HashMap;
 use std::fs;
@@ -1075,7 +1075,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
                 "latest_version": "1.2.0",
                 "approved_internal": true,
                 "review_status": "approved",
-                "summary": "已审批组织应用模板"
+                "summary": "已审批频道应用模板"
             }),
             app_tar_gz,
         ),
@@ -1085,12 +1085,12 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
         (
             json!({
                 "template_id": "otpl_proj_1",
-                "name": "组织标准工程脚手架",
+                "name": "频道标准工程脚手架",
                 "resource_kind": "project_template",
                 "latest_version": "2.0.0",
                 "approved_internal": true,
                 "review_status": "approved",
-                "summary": "已审批组织开发项目模板"
+                "summary": "已审批频道开发项目模板"
             }),
             proj_tar_gz,
         ),
@@ -1100,12 +1100,12 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
         (
             json!({
                 "template_id": "otpl_skill_1",
-                "name": "组织财务合规审查技能",
+                "name": "频道财务合规审查技能",
                 "resource_kind": "skill",
                 "latest_version": "1.0.0",
                 "approved_internal": true,
                 "review_status": "approved",
-                "summary": "已审批组织私有 Skill"
+                "summary": "已审批频道私有 Skill"
             }),
             skill_tar_gz,
         ),
@@ -1174,7 +1174,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
 
     let router = Router::new()
         .route(
-            "/v1/org/info",
+            "/v1/channel/info",
             get({
                 let pubkey = pubkey_b64.clone();
                 move || {
@@ -1196,7 +1196,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
             }),
         )
         .route(
-            "/v1/org/auth/login",
+            "/v1/channel/auth/login",
             post({
                 let mg = mg_for_routes.clone();
                 let pk = pubkey_b64.clone();
@@ -1222,7 +1222,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
             }),
         )
         .route(
-            "/v1/org/devices/register",
+            "/v1/channel/devices/register",
             post(|AxumJson(body): AxumJson<Value>| async move {
                 let dev_id = body["device_id"].as_str().unwrap_or("dev_1").to_string();
                 let rec = FadeDeviceRecord {
@@ -1241,7 +1241,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
             }),
         )
         .route(
-            "/v1/org/revocations/poll",
+            "/v1/channel/revocations/poll",
             get({
                 let ws_c = ws_id_for_routes.clone();
                 move |State(st): State<MockOrg63State>| {
@@ -1276,7 +1276,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
             }),
         )
         .route(
-            "/v1/org/auth/me",
+            "/v1/channel/auth/me",
             get({
                 let mg = mg_for_routes.clone();
                 move |State(st): State<MockOrg63State>| {
@@ -1299,11 +1299,11 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
             }),
         )
         .route(
-            "/v1/org/projects",
+            "/v1/channel/projects",
             get(|| async move { AxumJson(json!({ "ok": true, "projects": [] })) }),
         )
         .route(
-            "/v1/org/mcp-gateway/connections",
+            "/v1/channel/mcp-gateway/connections",
             get(|| async move {
                 AxumJson(json!({
                     "ok": true,
@@ -1320,7 +1320,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
             }),
         )
         .route(
-            "/v1/org/bastion/grants",
+            "/v1/channel/bastion/grants",
             get(|| async move {
                 AxumJson(json!({
                     "ok": true,
@@ -1336,7 +1336,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
             }),
         )
         .route(
-            "/v1/org/assets",
+            "/v1/channel/assets",
             get(|| async move {
                 AxumJson(json!({
                     "ok": true,
@@ -1350,7 +1350,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
         )
         // O-01.1: Two-step UTF-8 JSON init + binary PUT content
         .route(
-            "/v1/org/templates/uploads",
+            "/v1/channel/templates/uploads",
             post(|State(st): State<MockOrg63State>, AxumJson(body): AxumJson<Value>| async move {
                 let uid = format!("upl_{}", &Uuid::new_v4().simple().to_string()[..8]);
                 st.uploads_init.lock().unwrap().insert(uid.clone(), body);
@@ -1358,7 +1358,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
             }),
         )
         .route(
-            "/v1/org/templates/uploads/{upload_id}/content",
+            "/v1/channel/templates/uploads/{upload_id}/content",
             put(
                 |State(st): State<MockOrg63State>,
                  AxumPath(upload_id): AxumPath<String>,
@@ -1397,7 +1397,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
             ),
         )
         .route(
-            "/v1/org/templates",
+            "/v1/channel/templates",
             get(|State(st): State<MockOrg63State>| async move {
                 let list: Vec<Value> = st
                     .templates
@@ -1410,7 +1410,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
             }),
         )
         .route(
-            "/v1/org/templates/{template_id}/download",
+            "/v1/channel/templates/{template_id}/download",
             get(
                 |State(st): State<MockOrg63State>, AxumPath(tid): AxumPath<String>| async move {
                     let Some((_, raw)) = st.templates.lock().unwrap().get(&tid).cloned() else {
@@ -1434,7 +1434,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
         )
         // O-04: Org Git proxy endpoints
         .route(
-            "/v1/org/git/repos",
+            "/v1/channel/git/repos",
             get(|| async move {
                 AxumJson(json!({
                     "ok": true,
@@ -1443,7 +1443,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
             }),
         )
         .route(
-            "/v1/org/git/proxy/operate",
+            "/v1/channel/git/proxy/operate",
             post({
                 let proxy_path = bare_repo_str.clone();
                 move |AxumJson(_body): AxumJson<Value>| {
@@ -1461,7 +1461,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
             }),
         )
         .route(
-            "/v1/org/git/merge-requests",
+            "/v1/channel/git/merge-requests",
             get(|| async move {
                 AxumJson(json!({ "ok": true, "merge_requests": [{ "mr_id": "mr_1" }] }))
             })
@@ -1472,7 +1472,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
         )
         // O-04: Org Backup Escrow + Presign Upload/Download
         .route(
-            "/v1/org/backups/escrow-wrap",
+            "/v1/channel/backups/escrow-wrap",
             post(|State(st): State<MockOrg63State>, AxumJson(body): AxumJson<Value>| async move {
                 let dek_b64 = body["dek_b64"].as_str().unwrap().to_string();
                 let kid = format!("ekey_{}", &Uuid::new_v4().simple().to_string()[..8]);
@@ -1486,7 +1486,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
             }),
         )
         .route(
-            "/v1/org/backups/escrow-unwrap",
+            "/v1/channel/backups/escrow-unwrap",
             post(|State(st): State<MockOrg63State>, AxumJson(body): AxumJson<Value>| async move {
                 let kid = body["key_id"].as_str().unwrap_or("");
                 let dek = st.escrow_keys.lock().unwrap().get(kid).cloned().unwrap();
@@ -1494,7 +1494,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
             }),
         )
         .route(
-            "/v1/org/backups/presign-upload",
+            "/v1/channel/backups/presign-upload",
             post(|State(st): State<MockOrg63State>, AxumJson(body): AxumJson<Value>| async move {
                 let base = st.base_url.lock().unwrap().clone();
                 let key = body["object_key"].as_str().unwrap_or("obj.bin");
@@ -1506,7 +1506,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
             }),
         )
         .route(
-            "/v1/org/backups/presign-download",
+            "/v1/channel/backups/presign-download",
             post(|State(st): State<MockOrg63State>, AxumJson(body): AxumJson<Value>| async move {
                 let base = st.base_url.lock().unwrap().clone();
                 let key = body["object_key"].as_str().unwrap_or("obj.bin");
@@ -1520,7 +1520,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
             }),
         )
         .route(
-            "/v1/org/backups/ledger",
+            "/v1/channel/backups/ledger",
             post(|AxumJson(body): AxumJson<Value>| async move {
                 AxumJson(json!({ "ok": true, "record": body }))
             }),
@@ -1549,7 +1549,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
         )
         // O-03.3: HTTP Revocation Handoff Upload
         .route(
-            "/v1/org/revocations/{revocation_id}/handoff",
+            "/v1/channel/revocations/{revocation_id}/handoff",
             post(
                 |State(st): State<MockOrg63State>,
                  AxumPath(rev_id): AxumPath<String>,
@@ -1574,7 +1574,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
             ),
         )
         .route(
-            "/v1/org/revocations/{revocation_id}/receipt",
+            "/v1/channel/revocations/{revocation_id}/receipt",
             post(
                 |AxumPath(rev_id): AxumPath<String>, AxumJson(body): AxumJson<Value>| async move {
                     AxumJson(json!({
@@ -2040,7 +2040,7 @@ async fn o01_o03_o04_org_utf8_templates_materialize_autosync_git_proxy_escrow_ba
         .await;
 
     // 7. O-03.3: Seed unsynced file in org workspace, flip `revoked = true`, run `FadeRevocationSync`,
-    //    and verify `POST /v1/org/revocations/{id}/handoff` uploads bytes, verifies receipt signature, and reaches `CleanedVerified` in one cycle!
+    //    and verify `POST /v1/channel/revocations/{id}/handoff` uploads bytes, verifies receipt signature, and reaches `CleanedVerified` in one cycle!
     let org_ws_root = profile.data_dir.join("fade").join("workspaces").join(&ws_id);
     let unsynced_file = org_ws_root.join("unsynced").join("draft_patch.diff");
     fs::create_dir_all(unsynced_file.parent().unwrap()).unwrap();

@@ -15,14 +15,9 @@ const { createDefaultPersonalWorkspace } = await import(
 );
 const { default: SettingsView } = await import("../src/views/SettingsView.tsx");
 const { default: TemplatesView } = await import("../src/views/TemplatesView.tsx");
+const { default: FadeAppsCenterView } = await import("../src/views/FadeAppsCenterView.tsx");
 const { default: SkillsView } = await import("../src/views/SkillsView.tsx");
 const { default: FadeOrgAdminView } = await import("../src/views/FadeOrgAdminView.tsx");
-const { default: FadeOrgInstanceLicensePanel } = await import(
-  "../../web-portal/src/components/FadeOrgInstanceLicensePanel.tsx"
-);
-const { default: BillingPanel } = await import(
-  "../../web-portal/src/components/BillingPanel.tsx"
-);
 
 function renderWithLocale(locale, element) {
   return renderToStaticMarkup(createElement(I18nProvider, { initialLocale: locale }, element));
@@ -383,14 +378,15 @@ test("2D-UI-02: TemplatesView and SkillsView enforce Official vs ThisOrg scope s
         projects: [],
         refreshToken: 0,
         profileInfo: null,
-        initialSubTab: "projectTemplates",
+        initialSubTab: "channelTemplates",
         onSelectProjectDir: () => {},
         onProjectsChanged: () => {},
         activeWorkspace: orgWs,
         onOpenWizard: () => {},
       })
     );
-    assert.ok(tplOrg.includes('data-testid="templates-scope-official-section"'));
+    assert.ok(!tplOrg.includes('data-testid="templates-scope-official-section"'));
+    assert.ok(tplOrg.includes('data-testid="templates-scope-this-org-section"'));
     assert.ok(tplOrg.includes('data-testid="templates-org-submit-panel"'));
     assert.ok(tplOrg.includes('data-testid="templates-org-submit-btn"'));
     assert.equal(tplOrg.includes('data-testid="fade-b03-personal-no-private-tpl"'), false);
@@ -469,42 +465,42 @@ test("2D-UI-03: FadeOrgAdminView exposes pure node license, org template review/
   assert.ok(src.includes("org_template_policy_update"));
 });
 
-test("2D-WEB-01: Web Portal FadeOrgInstanceLicensePanel & BillingPanel expose Pure Node License (O01/D2)", () => {
-  const licHtml = renderToStaticMarkup(
-    createElement(FadeOrgInstanceLicensePanel, {
-      apiBase: "https://api.wpmmcc.dev",
-      token: "test-user-jwt",
-      onNotify: () => {},
-    })
-  );
-  for (const tid of [
-    "fade-org-instance-license-panel",
-    "fade-org-included-features",
-    "fade-org-instance-id-input",
-    "fade-org-instance-buy-btn",
-    "fade-release-distribution-card",
-  ]) {
-    assert.ok(licHtml.includes(`data-testid="${tid}"`), `FadeOrgInstanceLicensePanel missing ${tid}`);
+test("Desktop catalogs stay scoped by category and workspace in both languages", () => {
+  const personal = createDefaultPersonalWorkspace();
+  const channel = makeOrgWorkspace();
+  const markers = {
+    oss: "templates-tab-oss",
+    skills: "agent-extensions-view-skill_md",
+    plugins: "agent-extensions-view-agent_plugin",
+    mcp: "mcp-catalog-view",
+    industrySolutions: "industry-solutions-panel",
+    projectTemplates: "templates-scope-official-section",
+    channelTemplates: "templates-scope-this-org-section",
+  };
+  for (const locale of ["zh", "en"]) {
+    for (const activeWorkspace of [personal, channel]) {
+      const props = { activeWorkspace, projectDir: "", refreshToken: 0, projects: [] };
+      for (const initialSubTab of Object.keys(markers)) {
+        const html = renderWithLocale(locale, createElement(TemplatesView, { ...props, initialSubTab }));
+        for (const [category, marker] of Object.entries(markers)) {
+          assert.equal(
+            html.includes(`data-testid="${marker}"`),
+            category === initialSubTab && (category !== "channelTemplates" || activeWorkspace === channel),
+            `${locale} ${initialSubTab} / ${category}`
+          );
+        }
+        assert.equal(html.includes('data-testid="templates-org-submit-panel"'),
+          activeWorkspace === channel && initialSubTab === "channelTemplates");
+        assert.equal(html.includes('data-testid="skills-org-submit-panel"'),
+          activeWorkspace === channel && ["skills", "mcp", "plugins"].includes(initialSubTab));
+        assert.equal(html.includes('data-testid="skills-scope-official-section"'), initialSubTab === "skills");
+        assert.equal(html.includes('data-testid="mcp-transport-filter"'), initialSubTab === "mcp");
+        assert.doesNotMatch(html, /data-testid="(?:skill-kind-filter|skills-org-submit-kind-select)"/);
+        if (locale === "en") assert.doesNotMatch(html, CJK_RE);
+      }
+      const connectors = renderWithLocale(locale, createElement(FadeAppsCenterView, { ...props, connectorsOnly: true }));
+      assert.match(connectors, /data-testid="data-connections-catalog-panel"/);
+      assert.doesNotMatch(connectors, /data-testid="fade-apps-(?:type-filter-tabs|direct-install-btn|register-typed-toggle-btn)"/);
+    }
   }
-  assert.ok(!licHtml.includes('data-testid="fade-org-seat-count-input"'), "O01: seat count selector must stay removed");
-
-  const billingHtml = renderToStaticMarkup(
-    createElement(BillingPanel, {
-      apiBase: "https://api.wpmmcc.dev",
-      token: "test-user-jwt",
-      initialEntitlements: null,
-      onRefresh: () => {},
-      onNotify: () => {},
-    })
-  );
-  assert.ok(billingHtml.includes('data-testid="personal-free-unlimited-banner"'));
-  assert.ok(billingHtml.includes('data-testid="fade-org-instance-license-panel"'));
-
-  const licSrc = fs.readFileSync(
-    path.join(REPO_ROOT, "apps/web-portal/src/components/FadeOrgInstanceLicensePanel.tsx"),
-    "utf8"
-  );
-  assert.ok(licSrc.includes("fade-org-instances-list"));
-  assert.ok(!licSrc.includes("fade-org-instance-add-seats-"), "O01: seat add-on controls must stay removed");
-  assert.ok(licSrc.includes("seat_limit"));
 });

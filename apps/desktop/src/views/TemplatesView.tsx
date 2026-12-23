@@ -18,7 +18,7 @@ import {
   Search,
   Server,
   ShieldCheck,
-  Sparkles,
+
   Upload,
   Workflow,
   X,
@@ -80,7 +80,9 @@ import type { ManagedContainerDto } from "./ContainersView";
 
 export type TemplateSubTab =
   | "oss"
-  | "tasks"
+  | "mcp"
+  | "plugins"
+  | "channelTemplates"
   | "skills"
   | "projectTemplates"
   | "industrySolutions";
@@ -316,7 +318,11 @@ export default function TemplatesView({
   initialIndustrySolutions = [],
 }: Props) {
   const { t, lang } = useI18n();
-  const [subTab, setSubTab] = useState<TemplateSubTab>(initialSubTab);
+  const [showTasks, setShowTasks] = useState(false);
+  const subTab = initialSubTab === "oss" && showTasks ? "tasks" : initialSubTab;
+  const isChannelCatalog = subTab === "channelTemplates" && activeWorkspace?.workspace_type === "organization";
+  const isProjectCatalog = subTab === "projectTemplates";
+  const extensionKind = subTab === "skills" ? "skill" : subTab === "plugins" ? "plugin" : subTab === "mcp" ? "mcp" : null;
   const hasProjectDir = Boolean(projectDir.trim());
   const [selectedPrimaryCat, setSelectedPrimaryCat] = useState<string>("all");
   const [selectedSubCat, setSelectedSubCat] = useState<string>("all");
@@ -326,7 +332,7 @@ export default function TemplatesView({
     "all" | TemplateSourceOrigin
   >("all");
   const canOpenPersonalProject = !activeWorkspace || activeWorkspace.workspace_type === "personal";
-  const demoController = useTemplateDemos(canOpenPersonalProject);
+  const demoController = useTemplateDemos(canOpenPersonalProject, isProjectCatalog);
   const [officialTemplates, setOfficialTemplates] = useState<OfficialTemplateSummaryDto[]>([]);
   const [cloudTemplates, setCloudTemplates] = useState<CloudTemplateItemDto[]>([]);
   const [cloudPageMeta, setCloudPageMeta] = useState<{
@@ -360,7 +366,7 @@ export default function TemplatesView({
   const [autoSyncError, setAutoSyncError] = useState<string | null>(null);
   const requestVersionRef = useRef(0);
   const autoSyncedRef = useRef(false);
-  const isPersonalFadeWorkspace = activeWorkspace?.workspace_type === "personal";
+  const isPersonalFadeWorkspace = activeWorkspace?.workspace_type !== "organization";
   const activeWorkspaceId = activeWorkspace?.workspace_id ?? "personal";
 
   const [notice, setNotice] = useState<string | null>(null);
@@ -386,8 +392,8 @@ export default function TemplatesView({
           : null;
 
     const [offRes, cldRes, rawFadeRes] = await Promise.all([
-      dispatch(null, { command: "template_catalog_official" }).catch(() => null),
-      dispatch(null, {
+      isChannelCatalog ? null : dispatch(null, { command: "template_catalog_official" }).catch(() => null),
+      isChannelCatalog ? null : dispatch(null, {
         command: "cloud_templates_list",
         params: {
           api_base_url: catalogApiUrl.trim() || null,
@@ -447,13 +453,13 @@ export default function TemplatesView({
         org_catalog_error?: string | null;
       };
       if (Array.isArray(data.templates)) {
-        setFadeTemplates(data.templates);
+        setFadeTemplates(data.templates.filter((item) => isThisOrgEvaluatedTemplate(item) === isChannelCatalog));
       } else {
         const fadeList = await fetchFadeTemplateCatalog(activeWorkspaceId).catch(() => []);
         if (reqVersion !== requestVersionRef.current) return;
-        setFadeTemplates(fadeList);
+        setFadeTemplates(fadeList.filter((item) => isThisOrgEvaluatedTemplate(item) === isChannelCatalog));
       }
-      setOrgCatalogTemplates(Array.isArray(data.org_templates) ? data.org_templates : []);
+      setOrgCatalogTemplates(isChannelCatalog && Array.isArray(data.org_templates) ? data.org_templates : []);
       if (data.org_catalog_unavailable === true) {
         setOrgCatalogUnavailable(true);
         setOrgCatalogError(data.org_catalog_error ?? null);
@@ -464,10 +470,11 @@ export default function TemplatesView({
     } else {
       const fadeList = await fetchFadeTemplateCatalog(activeWorkspaceId).catch(() => []);
       if (reqVersion !== requestVersionRef.current) return;
-      setFadeTemplates(fadeList);
+      setFadeTemplates(fadeList.filter((item) => isThisOrgEvaluatedTemplate(item) === isChannelCatalog));
       setOrgCatalogTemplates([]);
     }
   }, [
+    isChannelCatalog,
     activeWorkspaceId,
     catalogApiUrl,
     cloudTagFilter,
@@ -488,6 +495,7 @@ export default function TemplatesView({
   }, [activeWorkspaceId]);
 
   useEffect(() => {
+    if (!isProjectCatalog && !isChannelCatalog) return;
     const timer = window.setTimeout(() => {
       void loadTemplateCatalogs();
     }, unifiedQuery.trim() || cloudTagFilter.trim() ? 220 : 0);
@@ -495,7 +503,7 @@ export default function TemplatesView({
       window.clearTimeout(timer);
       requestVersionRef.current += 1;
     };
-  }, [loadTemplateCatalogs, refreshToken, orgSubmitReload, unifiedQuery, cloudTagFilter]);
+  }, [isProjectCatalog, isChannelCatalog, loadTemplateCatalogs, refreshToken, orgSubmitReload, unifiedQuery, cloudTagFilter]);
 
   function handleInstallTemplateWithContext(item: ExtendedFadeEvaluatedTemplateDto) {
     try {
@@ -633,7 +641,7 @@ export default function TemplatesView({
     setOrgSubmitSummary(tpl.summary ?? "");
     setOrgSubmitError(null);
     setOrgSubmitNotice(null);
-    setSubTab("projectTemplates");
+    document.getElementById("channel-template-submission")?.scrollIntoView({ block: "start" });
   }
 
   async function handleBrowseOrgTemplateArchive() {
@@ -715,7 +723,9 @@ export default function TemplatesView({
   // 3. Skills Catalog state
   const [skillQuery, setSkillQuery] = useState("");
   const [skillDomainFilter, setSkillDomainFilter] = useState("all");
-  const [skillKindFilter, setSkillKindFilter] = useState("all");
+  const [transport, setTransport] = useState<"mcp_stdio" | "mcp_http">("mcp_stdio");
+  const skillKindFilter = subTab === "mcp" ? transport : subTab === "plugins" ? "agent_plugin" : "skill_md";
+  const skillRequest = useRef(0);
   const [skillTotal, setSkillTotal] = useState(0);
   const [skillItems, setSkillItems] = useState<SkillItem[]>([]);
   const [mountAgent, setMountAgent] = useState("claude-code");
@@ -815,18 +825,20 @@ export default function TemplatesView({
       forceSync = false,
       overrideApiUrl?: string
     ) => {
+      const request = ++skillRequest.current;
       const res = await dispatch(null, {
         command: "skill_catalog_search",
         params: {
           query: q || null,
           category_id: domain === "all" ? null : domain,
-          kind: kind === "all" ? null : kind,
+          kind,
           api_base_url: (overrideApiUrl ?? catalogApiUrl).trim() || null,
           force_sync: forceSync || null,
           page: 1,
           page_size: 24,
         },
       });
+      if (request !== skillRequest.current) return null;
       if (res.ok && res.data) {
         const d = res.data as {
           total: number;
@@ -835,8 +847,9 @@ export default function TemplatesView({
           sequence?: number;
           sync_source?: string;
         };
-        setSkillTotal(d.total ?? 0);
-        setSkillItems(d.items ?? []);
+        const matches = (d.items ?? []).filter((item) => item.kind === kind);
+        setSkillTotal(matches.length === d.items?.length ? d.total ?? matches.length : matches.length);
+        setSkillItems(matches);
         if (d.catalog_version) setCatalogVersion(d.catalog_version);
         if (typeof d.sequence === "number") setCatalogSeq(d.sequence);
         if (d.sync_source) setCatalogSyncSource(d.sync_source);
@@ -869,6 +882,7 @@ export default function TemplatesView({
             d.sync_source === "cloud_api" ? "official_cloud_synced" : "local_verified_cache"
           );
         }
+        return d;
       }
     },
     [catalogApiUrl]
@@ -914,15 +928,14 @@ export default function TemplatesView({
     setAutoSyncStatus("syncing");
     setAutoSyncError(null);
     try {
-      const d = await loadOss(ossQuery, ossDomainFilter, ossFormFilter, true, catalogApiUrl);
-      await Promise.all([
-        loadSkills(skillQuery, skillDomainFilter, skillKindFilter, false, catalogApiUrl),
-        loadIndustrySolutions(true, catalogApiUrl),
-        loadTemplateCatalogs(),
-      ]);
+      const d = extensionKind
+        ? await loadSkills(skillQuery, skillDomainFilter, skillKindFilter, true, catalogApiUrl)
+        : subTab === "industrySolutions"
+          ? await loadIndustrySolutions(true, catalogApiUrl)
+          : await loadOss(ossQuery, ossDomainFilter, ossFormFilter, true, catalogApiUrl);
       if (d && d.sequence) {
         setAutoSyncStatus(
-          d.sync_source === "official_cloud_synced" ? "synced" : "offline_cache"
+          d.sync_source === "official_cloud_synced" || d.sync_source === "cloud_api" ? "synced" : "offline_cache"
         );
         setNotice(
           t("officialCatSyncedOkMsg", {
@@ -945,7 +958,8 @@ export default function TemplatesView({
     loadIndustrySolutions,
     loadOss,
     loadSkills,
-    loadTemplateCatalogs,
+    extensionKind,
+    subTab,
     ossDomainFilter,
     ossFormFilter,
     ossQuery,
@@ -956,6 +970,7 @@ export default function TemplatesView({
   ]);
 
   useEffect(() => {
+    if (subTab !== "oss") return;
     void (async () => {
       const d = await loadOss(ossQuery, ossDomainFilter, ossFormFilter);
       // U04: In personal workspace, automatically sync official catalog once on first mount when catalog is empty.
@@ -973,23 +988,25 @@ export default function TemplatesView({
         setAutoSyncStatus("offline_cache");
       }
     })();
-  }, [ossDomainFilter, ossFormFilter, refreshToken, activeWorkspaceId]);
+  }, [subTab, ossDomainFilter, ossFormFilter, refreshToken, activeWorkspaceId]);
 
   useEffect(() => {
+    if (!extensionKind) return;
     void loadSkills(skillQuery, skillDomainFilter, skillKindFilter);
-  }, [skillDomainFilter, skillKindFilter, refreshToken]);
+    return () => { skillRequest.current += 1; };
+  }, [extensionKind, skillDomainFilter, skillKindFilter, refreshToken]);
 
   useEffect(() => {
-    void loadIndustrySolutions(false);
-  }, [loadIndustrySolutions, refreshToken]);
+    if (subTab === "industrySolutions") void loadIndustrySolutions(false);
+  }, [subTab, loadIndustrySolutions, refreshToken]);
 
   useEffect(() => {
-    void loadInstallTargetsAndAgents();
-  }, [loadInstallTargetsAndAgents, refreshToken]);
+    if (subTab === "industrySolutions") void loadInstallTargetsAndAgents();
+  }, [subTab, loadInstallTargetsAndAgents, refreshToken]);
 
   useEffect(() => {
-    void loadContainersAndTasks();
-  }, [loadContainersAndTasks, refreshToken]);
+    if (initialSubTab === "oss") void loadContainersAndTasks();
+  }, [initialSubTab, loadContainersAndTasks, refreshToken]);
 
   useEffect(() => {
     if (projectDir && !exportSourceDir) {
@@ -1046,7 +1063,7 @@ export default function TemplatesView({
         await loadContainersAndTasks();
         if (delegateToAgent) {
           setNotice(t("v2OssDelegatedToAgentMsg"));
-          setSubTab("tasks");
+          setShowTasks(true);
         } else {
           setNotice(t("v2OssInstalledMsg"));
         }
@@ -1318,14 +1335,15 @@ export default function TemplatesView({
 
   return (
     <div data-testid="templates-view" className="mx-auto max-w-6xl space-y-4">
-      <TipBanner id="templates">{t("tipTemplates")}</TipBanner>
+      {isProjectCatalog && <TipBanner id="templates">{t("tipTemplates")}</TipBanner>}
 
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      {initialSubTab === "oss" && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap gap-1.5">
           <Button
             size="sm"
             variant={subTab === "oss" ? "primary" : "secondary"}
-            data-testid="templates-tab-oss" onClick={() => setSubTab("oss")}
+            data-testid="templates-tab-oss" onClick={() => setShowTasks(false)}
           >
             <GitBranch className="h-3.5 w-3.5" />
             <span>{t("v2TplTabOss", { count: ossTotal })}</span>
@@ -1333,37 +1351,10 @@ export default function TemplatesView({
           <Button
             size="sm"
             variant={subTab === "tasks" ? "primary" : "secondary"}
-            data-testid="templates-tab-tasks" onClick={() => setSubTab("tasks")}
+            data-testid="templates-tab-tasks" onClick={() => setShowTasks(true)}
           >
             <ClipboardList className="h-3.5 w-3.5" />
             <span>{t("v2TplTabTasks", { count: tasks.length })}</span>
-          </Button>
-          <Button
-            size="sm"
-            variant={subTab === "skills" ? "primary" : "secondary"}
-            data-testid="templates-tab-skills" onClick={() => setSubTab("skills")}
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            <span>{t("v2TplTabSkills", { count: skillTotal })}</span>
-          </Button>
-          <Button
-            size="sm"
-            variant={subTab === "projectTemplates" ? "primary" : "secondary"}
-            data-testid="templates-tab-project-templates" onClick={() => setSubTab("projectTemplates")}
-          >
-            <Package className="h-3.5 w-3.5" />
-            <span>{t("v2TplTabProjectTpl")}</span>
-          </Button>
-          <Button
-            size="sm"
-            variant={subTab === "industrySolutions" ? "primary" : "secondary"}
-            data-testid="templates-tab-industry-solutions"
-            onClick={() => setSubTab("industrySolutions")}
-          >
-            <Layers className="h-3.5 w-3.5" />
-            <span>
-              {t("industrySolutionsTab")} ({industrySolutions.length})
-            </span>
           </Button>
         </div>
 
@@ -1372,6 +1363,7 @@ export default function TemplatesView({
           <span>{t("shellCtaOpenWizard")}</span>
         </Button>
       </div>
+      )}
 
       {industryInstallReport && industryInstallReport.warnings.length > 0 && (
         <div
@@ -1457,6 +1449,7 @@ export default function TemplatesView({
         </div>
       )}
 
+      {(subTab === "oss" || extensionKind || subTab === "industrySolutions") && (
       <div
         data-testid="official-catalog-sync-bar"
         className="space-y-2.5 rounded-xl border border-ink-200 bg-white px-4 py-3 text-xs"
@@ -1529,7 +1522,7 @@ export default function TemplatesView({
         </div>
 
         {(autoSyncStatus === "failed" ||
-          (catalogSyncSource === "uninitialized_offline" && ossItems.length === 0)) && (
+          (catalogSyncSource === "uninitialized_offline" && !ossItems.length && !skillItems.length && !industrySolutions.length)) && (
           <div
             data-testid="official-catalog-offline-fallback"
             className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900"
@@ -1546,18 +1539,6 @@ export default function TemplatesView({
               >
                 <RotateCcw className="h-3 w-3" />
                 <span>{t("tplCatalogRetrySyncBtn")}</span>
-              </Button>
-              <Button size="sm" variant="secondary" onClick={onOpenWizard}>
-                <FolderPlus className="h-3 w-3" />
-                <span>{t("tplCatalogNewBlankProjectBtn")}</span>
-              </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => setSubTab("projectTemplates")}
-              >
-                <Package className="h-3 w-3" />
-                <span>{t("tplCatalogImportTplpkgBtn")}</span>
               </Button>
             </div>
           </div>
@@ -1582,7 +1563,10 @@ export default function TemplatesView({
           </div>
         )}
       </div>
+      )}
 
+      {(isProjectCatalog || isChannelCatalog) && (
+        <>
       {/* Unified Template Search & Filter Bar (T05 / T06 / C07) */}
       <div
         data-testid="templates-unified-search-bar"
@@ -1599,7 +1583,9 @@ export default function TemplatesView({
             className="w-full rounded-lg border border-ink-200 py-1.5 pl-8 pr-3 text-xs"
           />
         </div>
-        <select
+        {isProjectCatalog && (
+          <>
+            <select
           data-testid="templates-source-filter"
           value={sourceOriginFilter}
           onChange={(e) =>
@@ -1611,9 +1597,6 @@ export default function TemplatesView({
           <option value="official_curated">{t("tplSrcOfficialCurated")}</option>
           <option value="official_indexed">{t("tplSrcOfficialIndexed")}</option>
           <option value="community">{t("tplSrcCommunity")}</option>
-          {!isPersonalFadeWorkspace && (
-            <option value="org_private">{t("tplSrcThisOrg")}</option>
-          )}
         </select>
         <input
           type="text"
@@ -1623,6 +1606,8 @@ export default function TemplatesView({
           placeholder={t("tplUnifiedTagFilterPlaceholder")}
           className="w-44 rounded-lg border border-ink-200 px-2.5 py-1.5 font-mono text-xs"
         />
+        </>
+      )}
         {(unifiedQuery || cloudTagFilter || sourceOriginFilter !== "all") && (
           <Button
             size="sm"
@@ -1639,7 +1624,7 @@ export default function TemplatesView({
         )}
       </div>
 
-      {orgCatalogUnavailable && (
+      {isChannelCatalog && orgCatalogUnavailable && (
         <div
           data-testid="templates-org-catalog-unavailable-banner"
           role="alert"
@@ -1693,11 +1678,12 @@ export default function TemplatesView({
 
       <Panel>
         <PanelHeader
-          title={t("fadeTplMaturityTitle")}
-          desc={t("fadeTplMaturityDesc")}
+          title={isChannelCatalog ? t("shellGlobalTemplates") : t("fadeTplMaturityTitle")}
+          desc={isChannelCatalog ? t("shellGlobalTemplatesDesc") : t("fadeTplMaturityDesc")}
         />
         <div data-testid="fade-template-maturity-panel" className="space-y-4 px-4 py-3">
           {/* Scope 1: Public / Official / Community (never mixed with This Org) */}
+          {isProjectCatalog && (
           <div data-testid="templates-scope-official-section" className="space-y-2">
             <div className="flex items-center gap-2">
               <Badge tone="good">{t("tplScopeOfficialBadge")}</Badge>
@@ -1708,7 +1694,6 @@ export default function TemplatesView({
             <div className="grid gap-2.5 md:grid-cols-2 lg:grid-cols-3">
               {fadeTemplates
                 .filter((item) => {
-                  if (isThisOrgEvaluatedTemplate(item)) return false;
                   const origin = resolveTemplateSourceOrigin(item);
                   if (sourceOriginFilter !== "all" && origin !== sourceOriginFilter) return false;
                   const kw = unifiedQuery.trim().toLowerCase();
@@ -1829,9 +1814,10 @@ export default function TemplatesView({
                 })}
             </div>
           </div>
+          )}
 
           {/* Scope 2: This Org (strictly separated from Official) */}
-          {(!isPersonalFadeWorkspace && (fadeTemplates.some(isThisOrgEvaluatedTemplate) || orgCatalogTemplates.length > 0)) && (
+          {isChannelCatalog && (
             <div data-testid="templates-scope-this-org-section" className="space-y-2 border-t border-ink-200 pt-3">
               <div className="flex items-center gap-2">
                 <Badge tone="warn">{t("tplScopeThisOrgBadge")}</Badge>
@@ -1842,10 +1828,6 @@ export default function TemplatesView({
               <div className="grid gap-2.5 md:grid-cols-2 lg:grid-cols-3">
                 {fadeTemplates
                   .filter((item) => {
-                    if (!isThisOrgEvaluatedTemplate(item)) return false;
-                    if (sourceOriginFilter !== "all" && sourceOriginFilter !== "org_private") {
-                      return false;
-                    }
                     const kw = unifiedQuery.trim().toLowerCase();
                     if (!kw) return true;
                     return (
@@ -1940,9 +1922,6 @@ export default function TemplatesView({
                 {orgCatalogTemplates
                   .filter((ot) => {
                     if (fadeTemplates.some((ft) => ft.entry.template_id === ot.template_id)) {
-                      return false;
-                    }
-                    if (sourceOriginFilter !== "all" && sourceOriginFilter !== "org_private") {
                       return false;
                     }
                     const kw = unifiedQuery.trim().toLowerCase();
@@ -2042,6 +2021,8 @@ export default function TemplatesView({
           )}
         </div>
       </Panel>
+        </>
+      )}
 
       {/* Sub-tab 1: Open-Source Projects Auto-Probe & Container Install */}
       {subTab === "oss" && (
@@ -2386,13 +2367,11 @@ export default function TemplatesView({
         </div>
       )}
 
-      {/* Sub-tab 3: 7,917 Skills / MCP / Plugins Catalog */}
-      {subTab === "skills" && (
-        <div className="space-y-4">
-          <SkillsView projectDir={projectDir} refreshToken={refreshToken} activeWorkspace={activeWorkspace} />
+      {extensionKind && (
+        <div className="space-y-4" data-testid={extensionKind === "mcp" ? "mcp-catalog-view" : `agent-extensions-view-${skillKindFilter}`}>
           <Panel>
-          <PanelHeader
-            title={t("v2SkillCatalogTitle")}
+            <PanelHeader
+            title={t(extensionKind === "mcp" ? "shellCtxMcpTitle" : extensionKind === "plugin" ? "agentsSubTabPlugins" : "agentsSubTabSkills")}
             desc={t("v2SkillCatalogDesc", { total: skillTotal })}
             action={
               <div className="flex flex-wrap items-center gap-2">
@@ -2412,18 +2391,21 @@ export default function TemplatesView({
                   <option value="client-apps">{t("officialCatDomainClientApps")}</option>
                   <option value="hardware-iot">{t("officialCatDomainHardwareIot")}</option>
                 </select>
-                <select
-                  data-testid="skill-kind-filter"
-                  value={skillKindFilter}
-                  onChange={(e) => setSkillKindFilter(e.target.value)}
-                  className="rounded-lg border border-ink-200 bg-white px-2 py-1 text-xs"
-                >
-                  <option value="all">{t("officialSkillKindAll")}</option>
-                  <option value="skill_md">{t("officialSkillKindMd")}</option>
-                  <option value="mcp_stdio">{t("officialSkillKindMcpStdio")}</option>
-                  <option value="mcp_http">{t("officialSkillKindMcpHttp")}</option>
-                  <option value="agent_plugin">{t("officialSkillKindPlugin")}</option>
-                </select>
+                {extensionKind === "mcp" && (
+                  <select
+                    data-testid="mcp-transport-filter"
+                    value={transport}
+                    onChange={(e) => {
+                      setSkillItems([]);
+                      setSkillTotal(0);
+                      setTransport(e.target.value === "mcp_http" ? "mcp_http" : "mcp_stdio");
+                    }}
+                    className="rounded-lg border border-ink-200 bg-white px-2 py-1 text-xs"
+                  >
+                    <option value="mcp_stdio">{t("officialSkillKindMcpStdio")}</option>
+                    <option value="mcp_http">{t("officialSkillKindMcpHttp")}</option>
+                  </select>
+                )}
                 <select
                   value={mountAgent}
                   onChange={(e) => setMountAgent(e.target.value)}
@@ -2493,28 +2475,30 @@ export default function TemplatesView({
             </div>
           )}
         </Panel>
+          {(extensionKind === "skill" || !isPersonalFadeWorkspace) && (
+            <SkillsView resourceKind={extensionKind} projectDir={projectDir} refreshToken={refreshToken} activeWorkspace={activeWorkspace} />
+          )}
         </div>
       )}
 
-      {/* Sub-tab 4: Paid Project Templates (Code + Selectable Docs & Task-Board Configs) */}
-      {subTab === "projectTemplates" && (
-        <>
-          {isPersonalFadeWorkspace && (
+      {isProjectCatalog && isPersonalFadeWorkspace && (
             <div
               data-testid="fade-b03-personal-no-private-tpl"
               className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-950"
             >
               {t("fadeTplPersonalNoPrivateNotice")}
             </div>
-          )}
-          {!isPersonalFadeWorkspace && activeWorkspace && (
+      )}
+
+      {isChannelCatalog && (
+        <>
             <Panel>
               <PanelHeader
                 title={t("orgTplSubmitTitle")}
                 desc={t("orgTplSizeLimitHint")}
                 action={<Badge tone="warn">{t("tplScopeThisOrgBadge")}</Badge>}
               />
-              <div data-testid="templates-org-submit-panel" className="space-y-3 px-4 py-3 text-xs">
+              <div id="channel-template-submission" data-testid="templates-org-submit-panel" className="space-y-3 px-4 py-3 text-xs">
                 {orgSubmitTargetTemplateId && (
                   <div
                     data-testid="templates-org-submit-target-banner"
@@ -2539,7 +2523,7 @@ export default function TemplatesView({
                       type="text"
                       value={orgSubmitName}
                       onChange={(e) => setOrgSubmitName(e.target.value)}
-                      placeholder="org-starter-template"
+                      placeholder="channel-starter-template"
                       className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
                     />
                   </Field>
@@ -2656,7 +2640,7 @@ export default function TemplatesView({
                 </div>
               </div>
             </Panel>
-          )}
+
           <Panel>
             <PanelHeader
               title={t("v2ProjectTplTitle")}
@@ -2724,7 +2708,11 @@ export default function TemplatesView({
               </Button>
             </div>
           </Panel>
+        </>
+      )}
 
+      {isProjectCatalog && (
+        <>
           <Panel>
             <PanelHeader
               title={t("v2RestoreProjectTplTitle")}
@@ -2796,7 +2784,7 @@ export default function TemplatesView({
                     size="sm"
                     variant="secondary"
                     data-testid="templates-import-git-btn"
-                    onClick={() => setSubTab("oss")}
+                    onClick={() => onUseGitHubRepository ? onUseGitHubRepository("") : onOpenWizard()}
                   >
                     <GitBranch className="h-3.5 w-3.5" />
                     <span>{t("templatesImportGitInWizardBtn")}</span>
@@ -3041,7 +3029,6 @@ export default function TemplatesView({
         </>
       )}
 
-      {/* Sub-tab 5: 18 Official Industry Solutions & 1-Click Suite Installer */}
       {subTab === "industrySolutions" && (
         <Panel data-testid="industry-solutions-panel">
           <PanelHeader

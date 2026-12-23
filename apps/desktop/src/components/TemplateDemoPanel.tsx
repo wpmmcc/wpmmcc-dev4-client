@@ -46,7 +46,7 @@ export function isAbsolutePath(path: string): boolean {
   return /^(\/|[A-Za-z]:[\\/]|\\\\)/.test(path);
 }
 
-export function useTemplateDemos(isPersonalWorkspace: boolean) {
+export function useTemplateDemos(isPersonalWorkspace: boolean, enabled = true) {
   const { t, lang } = useI18n();
   const [demos, setDemos] = useState<TemplateDemoSummaryDto[]>([]);
   const [reports, setReports] = useState<Record<string, TemplateDemoRunReportDto>>({});
@@ -78,17 +78,17 @@ export function useTemplateDemos(isPersonalWorkspace: boolean) {
   }, [errorText]);
 
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    if (enabled) void refresh();
+  }, [enabled, refresh]);
 
   const waiting =
     runningTemplateId !== null ||
     demos.some((demo) => demo.status === "starting" || demo.status === "prepared");
   useEffect(() => {
-    if (!waiting) return;
+    if (!enabled || !waiting) return;
     const timer = window.setInterval(() => void refresh(), STARTING_POLL_MS);
     return () => window.clearInterval(timer);
-  }, [waiting, refresh]);
+  }, [enabled, waiting, refresh]);
 
   const run = async (templateId: string) => {
     setRunningTemplateId(templateId);
