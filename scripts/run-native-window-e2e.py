@@ -577,8 +577,8 @@ def main() -> int:
                     f"created_project_dir={created_raw}",
                 ),
                 (
-                    "tabs_verified >= 8",
-                    isinstance(report.get("tabs_verified"), int) and report["tabs_verified"] >= 8,
+                    "tabs_verified == 9 (exact 9 project views)",
+                    isinstance(report.get("tabs_verified"), int) and report["tabs_verified"] == 9,
                     f"tabs_verified={report.get('tabs_verified')}",
                 ),
                 (

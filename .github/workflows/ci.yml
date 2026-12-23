@@ -74,5 +74,6 @@ jobs:
       - run: pnpm build
       - run: rustup default stable
       - run: cargo check --workspace --locked
-      - run: cargo test --locked -p wpmmcc-protocol -p wpmmcc-pm-engine -p wpmmcc-workflow-engine -p wpmmcc-app-cli -p wpmmcc-app-mcp --lib
+      - run: cargo test --locked -p wpmmcc-protocol -p wpmmcc-pm-engine -p wpmmcc-workflow-engine --lib
+      - run: cargo test --locked -p wpmmcc-app-cli -p wpmmcc-app-mcp --bins
       - run: cargo test --locked -p wpmmcc-core-bus --lib

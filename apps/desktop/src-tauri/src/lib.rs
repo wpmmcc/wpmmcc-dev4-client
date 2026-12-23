@@ -6294,7 +6294,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         report.deeplink_received &&
         report.bus_event_received &&
         report.wizard_project_created &&
-        report.tabs_verified >= 8 &&
+        report.tabs_verified === 9 &&
         report.board_audit_rendered &&
         report.issue_created_from_preview &&
         report.l3_cancel_worked &&
