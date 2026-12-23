@@ -5,21 +5,14 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  frontend-and-protocol:
+    name: Frontend, Interactive DOM & Shared Protocol
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      CARGO_BUILD_JOBS: "2"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
@@ -29,10 +22,57 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - run: pnpm build
-      - name: Install Linux dependencies
+      - name: Install Linux desktop headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libdbus-1-dev zstd libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev zstd
+      - run: rustup default stable
+      - run: cargo test --locked -p wpmmcc-protocol --lib
+      - run: cargo clippy --locked -p wpmmcc-protocol -p wpmmcc-core-bus --lib -- -D warnings
+
+  rust-6platform-matrix:
+    name: "6-Platform Client Verification (${{ matrix.label }})"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            os: ubuntu-24.04
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+          - label: macos-arm64
+            os: macos-15
+          - label: macos-x64
+            os: macos-15-intel
+          - label: windows-x64
+            os: windows-2022
+          - label: windows-arm64
+            os: windows-11-arm
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev zstd
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
       - run: rustup default stable
       - run: cargo check --workspace --locked
-      - run: cargo test --locked -p wpmmcc-protocol --lib
+      - run: cargo test --locked -p wpmmcc-protocol -p wpmmcc-pm-engine -p wpmmcc-workflow-engine -p wpmmcc-app-cli -p wpmmcc-app-mcp --lib
+      - run: cargo test --locked -p wpmmcc-core-bus --lib

@@ -92,7 +92,18 @@ export default function AccountView({
         </div>
       </Panel>
 
-      {/* Section 2: Connect Independent Organization */}
+      {/* Section 2: Official Portal Cloud Sign-In (for Channel Discovery, Applications & Binding) */}
+      <div data-testid="account-cloud-signin-section" className="space-y-2">
+        <CloudCollabTab
+          sections={["account"]}
+          projectDir=""
+          refreshToken={refreshToken}
+          profileInfo={profileInfo}
+          onProjectsChanged={onProjectsChanged}
+        />
+      </div>
+
+      {/* Section 3: Connect Independent Organization */}
       <Panel data-testid="account-connect-org-section">
         <PanelHeader
           title={
@@ -118,7 +129,7 @@ export default function AccountView({
         </div>
       </Panel>
 
-      {/* Section 3: Legacy Website Account & Historical Order Migration (Collapsed Read-Only) */}
+      {/* Section 4: Legacy Website Account & Historical Order Migration (Collapsed Read-Only) */}
       <div
         data-testid="account-legacy-migration-section"
         className="rounded-2xl border border-ink-200 bg-white shadow-sm"
@@ -136,13 +147,6 @@ export default function AccountView({
               {t("accountLegacySectionNotice")}
             </div>
             <OrgSeatPanel refreshToken={refreshToken} />
-            <CloudCollabTab
-              sections={["account"]}
-              projectDir=""
-              refreshToken={refreshToken}
-              profileInfo={profileInfo}
-              onProjectsChanged={onProjectsChanged}
-            />
           </div>
         </details>
       </div>

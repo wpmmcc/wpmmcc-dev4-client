@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import type { dispatch as send, CloudSessionInfoDto } from "../services/bridge";
+import { RiskConfirmModal } from "../components/RiskConfirmModal";
 
 interface Channel {
   channel_id: string;
@@ -23,13 +24,18 @@ type Props = {
   onConnect: (url: string) => void;
   activeUrl?: string | null;
   onAccount: () => void;
+  onOpenChannelTemplates?: () => void;
 };
+
+function normalizeOrigin(raw: string | null | undefined): string {
+  return (raw ?? "").trim().replace(/\/+$/, "").toLowerCase();
+}
 
 const button = "rounded-lg border border-ink-200 bg-white px-3 py-2 text-sm font-medium text-ink-800 hover:bg-ink-50 disabled:opacity-50";
 const primary = "rounded-lg bg-ink-900 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50";
 const input = "min-w-0 rounded-lg border border-ink-200 bg-white px-3 py-2 text-sm";
 
-export default function ChannelsView({ dispatch, onEntered, onConnect, activeUrl, onAccount }: Props) {
+export default function ChannelsView({ dispatch, onEntered, onConnect, activeUrl, onAccount, onOpenChannelTemplates }: Props) {
   const { t } = useI18n();
   const [mine, setMine] = useState(false);
   const [query, setQuery] = useState("");
@@ -40,10 +46,12 @@ export default function ChannelsView({ dispatch, onEntered, onConnect, activeUrl
   const [email, setEmail] = useState("");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [justEntered, setJustEntered] = useState(false);
   const [revision, setRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [form, setForm] = useState<{ id: string; bind: boolean } | null>(null);
+  const [unbindTarget, setUnbindTarget] = useState<Channel | null>(null);
   const pending = useRef(false);
 
   async function call<T>(request: Parameters<typeof send>[1]) {
@@ -86,20 +94,28 @@ export default function ChannelsView({ dispatch, onEntered, onConnect, activeUrl
       const channel_id = row.channel_id;
       const homepage_url = row.profile.homepage_url;
       if (action === "apply") {
-        await call({ command: "channel_apply", params: { channel_id, login_handle: String(values?.get("handle")), note: String(values?.get("note")) } });
+        const cleanHandle = String(values?.get("handle") ?? "").trim();
+        const cleanNote = String(values?.get("note") ?? "").trim();
+        await call({ command: "channel_apply", params: { channel_id, login_handle: cleanHandle, note: cleanNote } });
+        setForm(null);
+        setJustEntered(false);
         setNotice(t("channelHubSubmitted"));
       } else if (action === "enter") {
         await call({ command: "channel_enter", params: { channel_id, homepage_url } });
         await onEntered();
+        setJustEntered(true);
         setNotice(t("channelHubEntered"));
       } else if (action === "bind") {
         const session = await call<CloudSessionInfoDto>({ command: "cloud_session_status" });
         if (!email || session.email !== email || !session.logged_in) throw new Error(t("channelHubAccountChanged"));
         await call({ command: "channel_bind", params: { channel_id, homepage_url, password: String(values?.get("password")) } });
+        setForm(null);
+        setJustEntered(false);
         setNotice(t("channelHubLinked"));
       } else {
-        if (!window.confirm(t("channelHubUnlinkConfirm"))) return;
         await call({ command: "channel_unbind", params: { channel_id } });
+        setUnbindTarget(null);
+        setJustEntered(false);
         setNotice(t("channelHubUnlinked"));
       }
       setMine(true);
@@ -134,9 +150,18 @@ export default function ChannelsView({ dispatch, onEntered, onConnect, activeUrl
           <input className={`${input} flex-1`} placeholder={t("channelHubSearchHint")} value={query} onChange={e => setQuery(e.target.value)} />
           <button className={button}>{t("channelHubSearch")}</button>
         </form>}
-        {!loading && !email && <button className={button} onClick={onAccount}>{t("channelHubSignIn")}</button>}
-        {error && <p role="alert" className="break-words text-sm text-red-700">{error}</p>}
-        {notice && <p role="status" className="text-sm text-emerald-700">{notice}</p>}
+        {!loading && !email && <button type="button" data-testid="channels-signin-btn" className={button} onClick={onAccount}>{t("channelHubSignIn")}</button>}
+        {error && <div role="alert" data-testid="channels-error" className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-800 break-words">{error}</div>}
+        {notice && (
+          <div role="status" data-testid="channels-notice" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-sm text-emerald-900">
+            <span>{notice}</span>
+            {justEntered && onOpenChannelTemplates && (
+              <button type="button" data-testid="channels-open-templates-btn" className={primary} onClick={onOpenChannelTemplates}>
+                {t("shellGlobalTemplates")}
+              </button>
+            )}
+          </div>
+        )}
         {loading ? <p>{t("channelHubLoading")}</p> : !error && !rows.length && (!mine || email) &&
           <p className="rounded-xl border border-ink-200 bg-white p-6 text-sm text-ink-600">{mine ? t("channelHubEmptyMine") : t("channelHubEmptyDirectory")}</p>}
         <div className="grid gap-4 lg:grid-cols-2">
@@ -153,11 +178,11 @@ export default function ChannelsView({ dispatch, onEntered, onConnect, activeUrl
               </div>
               {app && <p className="text-sm">{status[app.status]} {app.review_note}</p>}
               <div className="flex flex-wrap gap-2">
-                {row.can_enter && <button className={primary} onClick={() => void act(row, "enter")}>{t("channelHubEnter")}</button>}
-                {email && (!mine || app?.status === "rejected") && <button className={primary} onClick={() => setForm({ id, bind: false })}>{t("channelHubApply")}</button>}
-                {row.binding ? <button className={button} onClick={() => void act(row, "unbind")}>{t("channelHubUnbind")} · {row.binding.login_handle}</button>
-                  : email && !mine && <button className={button} onClick={() => activeUrl === p.homepage_url ? setForm({ id, bind: true }) : onConnect(p.homepage_url)}>
-                    {activeUrl === p.homepage_url ? t("channelHubBind") : t("channelHubConnectFirst")}</button>}
+                {row.can_enter && <button type="button" className={primary} onClick={() => void act(row, "enter")}>{t("channelHubEnter")}</button>}
+                {email && (!mine || app?.status === "rejected") && app?.status !== "approved" && app?.status !== "pending" && <button type="button" className={primary} onClick={() => setForm({ id, bind: false })}>{t("channelHubApply")}</button>}
+                {row.binding ? <button type="button" data-testid={`channel-unbind-btn-${id}`} className={button} onClick={() => setUnbindTarget(row)}>{t("channelHubUnbind")} · {row.binding.login_handle}</button>
+                  : email && !mine && app?.status !== "approved" && app?.status !== "revoked" && <button type="button" className={button} onClick={() => normalizeOrigin(activeUrl) === normalizeOrigin(p.homepage_url) ? setForm({ id, bind: true }) : onConnect(p.homepage_url)}>
+                    {normalizeOrigin(activeUrl) === normalizeOrigin(p.homepage_url) ? t("channelHubBind") : t("channelHubConnectFirst")}</button>}
               </div>
               {active && <form key={String(form.bind)} className="grid gap-2" onSubmit={e => {
                 e.preventDefault();
@@ -169,6 +194,7 @@ export default function ChannelsView({ dispatch, onEntered, onConnect, activeUrl
                   <input className={input} required type="password" name="password" autoComplete="current-password" placeholder={t("channelHubPassword")} />
                 </label> : <>
                   <input className={input} name="handle" pattern="[a-zA-Z0-9_.\-]{2,32}" required placeholder={t("channelHubHandle")} />
+                  <span className="text-[11px] text-ink-500">2–32: a-z, 0-9, ., _, -</span>
                   <textarea className={input} name="note" maxLength={300} placeholder={t("channelHubNote")} />
                 </>}
                 <div className="flex gap-2"><button className={primary}>{t("channelHubConfirm")}</button>
@@ -178,10 +204,26 @@ export default function ChannelsView({ dispatch, onEntered, onConnect, activeUrl
           })}
         </div>
         {!mine && (total > 20 || offset > 0) && <div className="flex gap-2">
-          <button className={button} disabled={loading || !offset} onClick={() => setOffset(n => Math.max(n - 20, 0))}>{t("channelHubPrev")}</button>
-          <button className={button} disabled={loading || offset + 20 >= total} onClick={() => setOffset(n => n + 20)}>{t("channelHubNext")}</button>
+          <button type="button" className={button} disabled={loading || !offset} onClick={() => setOffset(n => Math.max(n - 20, 0))}>{t("channelHubPrev")}</button>
+          <button type="button" className={button} disabled={loading || offset + 20 >= total} onClick={() => setOffset(n => n + 20)}>{t("channelHubNext")}</button>
         </div>}
       </fieldset>
+      <RiskConfirmModal
+        open={unbindTarget !== null}
+        risk="medium"
+        title={t("channelHubUnbind")}
+        summary={t("channelHubUnlinkConfirm")}
+        impacts={unbindTarget ? [
+          { label: t("channelHubTitle"), value: unbindTarget.profile.name },
+          { label: t("channelHubHandle"), value: unbindTarget.binding?.login_handle ?? "-" },
+        ] : []}
+        confirmLabel={t("channelHubUnbind")}
+        busy={saving}
+        onCancel={() => setUnbindTarget(null)}
+        onConfirm={async () => {
+          if (unbindTarget) await act(unbindTarget, "unbind");
+        }}
+      />
     </section>
   );
 }

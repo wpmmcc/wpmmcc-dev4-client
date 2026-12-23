@@ -2194,7 +2194,7 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
       {byoModalOpen && (
         <div
           data-testid="wf-byo-modal"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-sm"
           role="dialog"
           aria-modal="true"
         >
@@ -2330,7 +2330,7 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
       {runnerModalOpen && (
         <div
           data-testid="wf-runner-deploy-modal"
-          className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-sm"
           role="dialog"
           aria-modal="true"
         >

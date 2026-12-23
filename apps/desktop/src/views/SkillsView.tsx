@@ -51,6 +51,7 @@ interface OrgTemplateSkillDraft {
 export default function SkillsView({ projectDir, refreshToken, activeWorkspace, resourceKind = "skill" }: Props) {
   const { locale, t } = useI18n();
   const [skills, setSkills] = useState<SkillItem[]>([]);
+  const [skillsLoading, setSkillsLoading] = useState(true);
   const [orgTemplateSkills, setOrgTemplateSkills] = useState<OrgTemplateSkillDraft[]>([]);
   const [orgCatalogError, setOrgCatalogError] = useState<string | null>(null);
   const [detectedWorkspace, setDetectedWorkspace] = useState<FadeWorkspaceDto | null>(null);
@@ -86,6 +87,7 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace, 
 
   const load = useCallback(async () => {
     setError(null);
+    setSkillsLoading(true);
     try {
       const env = await dispatch(null, { command: "skill_catalog" }, null);
       if (!env.ok) {
@@ -96,6 +98,8 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace, 
       setSkills(data?.skills ?? []);
     } catch (e) {
       setError(formatHumanErrorText(e instanceof Error ? e.message : String(e), locale));
+    } finally {
+      setSkillsLoading(false);
     }
   }, [locale, t]);
 
@@ -327,14 +331,36 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace, 
   return (
     <div className="mx-auto max-w-6xl space-y-4" data-testid="skills-workbench">
           {notice && (
-            <p className="text-emerald-700" data-testid="skills-org-submit-notice">
-              {notice}
-            </p>
+            <div
+              role="status"
+              data-testid="skills-org-submit-notice"
+              className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-900"
+            >
+              <span>{notice}</span>
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                className="rounded px-1.5 py-0.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100"
+              >
+                {t("close")}
+              </button>
+            </div>
           )}
           {error && (
-            <p className="text-rose-700" data-testid="skills-error">
-              {error}
-            </p>
+            <div
+              role="alert"
+              data-testid="skills-error"
+              className="flex items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900"
+            >
+              <span>{error}</span>
+              <button
+                type="button"
+                onClick={() => setError(null)}
+                className="rounded px-1.5 py-0.5 text-[11px] font-medium text-rose-800 hover:bg-rose-100"
+              >
+                {t("close")}
+              </button>
+            </div>
           )}
       {!isOrgWorkspace && (
         <p className="text-xs text-ink-500" data-testid="org-skills-personal-hint">
@@ -435,9 +461,13 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace, 
               </div>
             </Panel>
           ))}
-          {skills.length === 0 && !error && (
+          {skillsLoading && skills.length === 0 ? (
+            <p className="px-1 text-xs text-ink-500" data-testid="skills-loading">
+              ...
+            </p>
+          ) : skills.length === 0 && !error ? (
             <p className="px-1 text-xs text-ink-500">{t("skillsEmpty")}</p>
-          )}
+          ) : null}
         </div>
       </Panel>
         </>

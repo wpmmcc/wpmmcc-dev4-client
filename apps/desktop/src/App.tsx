@@ -2164,6 +2164,7 @@ export default function App() {
                   setConnectOrgModalOpen(true);
                 }}
                 onAccount={() => setLocation({ kind: "global", view: "account" })}
+                onOpenChannelTemplates={() => setLocation({ kind: "global", view: "templates" })}
               />
             )}
 
@@ -2198,7 +2199,14 @@ export default function App() {
                   setConnectOrgModalOpen(true);
                 }}
                 onAddExisting={() => void handleBrowseProject()}
-                onGoGlobal={(view) => setLocation({ kind: "global", view })}
+                onGoGlobal={(view) => {
+                  if (view === "templates" && !isOrgWorkspace) {
+                    setProjectsSubTab("projectTemplates");
+                    setLocation({ kind: "global", view: "projects" });
+                    return;
+                  }
+                  setLocation({ kind: "global", view });
+                }}
                 onOpenProjectSafety={() => setLocation({ kind: "project", view: "safety" })}
               />
             )}
@@ -2430,6 +2438,8 @@ export default function App() {
       {wizardOpen && (
         <div
           data-testid="wizard-modal"
+          role="dialog"
+          aria-modal="true"
           className="fixed inset-0 z-40 flex items-center justify-center bg-ink-950/50 p-4 backdrop-blur-[1px]"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) {
@@ -2488,7 +2498,7 @@ export default function App() {
       {deleteModalOpen && projectToDelete && (
         <div
           data-testid="project-delete-modal"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-sm"
           role="dialog"
           aria-modal="true"
         >
@@ -2685,8 +2695,20 @@ export default function App() {
           className="fixed inset-0 z-50 flex items-center justify-center bg-ink-950/55 p-4 backdrop-blur-[1px]"
           role="dialog"
           aria-modal="true"
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && !connectOrgBusy) {
+              e.preventDefault();
+              setConnectOrgModalOpen(false);
+            }
+          }}
         >
-          <div className="w-full max-w-lg space-y-3 rounded-2xl border border-ink-200 bg-white p-5 shadow-2xl">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleConnectOrgSubmit();
+            }}
+            className="w-full max-w-lg space-y-3 rounded-2xl border border-ink-200 bg-white p-5 shadow-2xl"
+          >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold text-ink-900">{t("fadeWsConnectOrgBtn")}</h3>
               <button
@@ -2924,10 +2946,9 @@ export default function App() {
                 {t("close")}
               </button>
               <button
-                type="button"
+                type="submit"
                 data-testid="connect-org-submit-btn"
                 disabled={connectOrgBusy || connectOrgProbing}
-                onClick={() => void handleConnectOrgSubmit()}
                 className="rounded-lg bg-accent px-3.5 py-1.5 font-semibold text-white hover:bg-accent-strong disabled:opacity-50"
               >
                 {connectOrgBusy
@@ -2937,7 +2958,7 @@ export default function App() {
                     : t("fadeWsConnectSubmit")}
               </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
 

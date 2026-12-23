@@ -241,7 +241,7 @@ export default function AppChrome({
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <nav
           aria-label={t("shellActivityLabel")}
-          className="flex w-[58px] shrink-0 flex-col items-center gap-0.5 overflow-y-auto border-r border-ink-900 bg-ink-950 py-2 text-white"
+          className="flex w-[64px] shrink-0 flex-col items-center gap-0.5 overflow-y-auto border-r border-ink-900 bg-ink-950 py-2 text-white"
         >
           <button
             type="button"
@@ -280,10 +280,11 @@ export default function AppChrome({
                     key={item.id}
                     type="button"
                     data-testid={`activity-btn-${item.id}`}
+                    title={fullLabel}
                     aria-label={fullLabel}
                     aria-current={active ? "page" : undefined}
                     onClick={() => onSelectGlobal(item.id)}
-                    className={`activity-btn group relative flex h-auto w-[50px] shrink-0 flex-col items-center gap-0.5 rounded-lg px-1 py-1.5 transition-colors ${
+                    className={`activity-btn group relative flex h-auto w-[56px] shrink-0 flex-col items-center gap-0.5 rounded-lg px-1 py-1.5 transition-colors ${
                       active
                         ? "bg-white/15 text-white ring-1 ring-white/20"
                         : "text-ink-400 hover:bg-white/10 hover:text-white"
@@ -305,7 +306,7 @@ export default function AppChrome({
                     </span>
                     <span
                       data-testid={`activity-label-${item.id}`}
-                      className={`text-[10px] leading-none ${
+                      className={`max-w-[52px] truncate text-[10px] leading-none ${
                         active ? "font-semibold text-white" : "text-white/55 group-hover:text-white/90"
                       }`}
                     >

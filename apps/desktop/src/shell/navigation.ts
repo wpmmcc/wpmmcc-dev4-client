@@ -316,6 +316,15 @@ export function buildPaletteItems(params: {
       action: { kind: "global", view: g.id },
     });
   }
+  for (const extra of Object.values(TOPBAR_EXTRA_VIEW_DEFS)) {
+    items.push({
+      id: `global:${extra.id}`,
+      groupKey: "shellCommandGroupGlobal",
+      label: t(extra.labelKey),
+      keywords: `${extra.id} ${t(extra.labelKey)} ${t(extra.descKey)}`,
+      action: { kind: "global", view: extra.id },
+    });
+  }
 
   if (hasActiveProject) {
     for (const p of PROJECT_VIEWS) {

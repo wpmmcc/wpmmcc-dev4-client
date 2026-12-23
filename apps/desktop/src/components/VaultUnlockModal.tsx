@@ -260,7 +260,7 @@ export default function VaultUnlockModal({
     <>
       <div
         data-testid="vault-unlock-modal"
-        className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
+        className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-sm"
         role="dialog"
         aria-modal="true"
       >

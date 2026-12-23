@@ -64,6 +64,18 @@ export function RiskConfirmModal({
     }
   }, [open, initialReason]);
 
+  useEffect(() => {
+    if (!open || busy) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCancel();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, busy, onCancel]);
+
   if (!open) return null;
 
   const isHigh = risk === "high";

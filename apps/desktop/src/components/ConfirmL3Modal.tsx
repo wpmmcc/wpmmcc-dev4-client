@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
 import { ShieldAlert, X } from "lucide-react";
 import { useI18n } from "../i18n";
 
@@ -32,6 +32,18 @@ export default function ConfirmL3Modal({
   onConfirm,
 }: ConfirmL3ModalProps) {
   const { t } = useI18n();
+  useEffect(() => {
+    if (!open || busy) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCancel();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, busy, onCancel]);
+
   if (!open) return null;
   const resolvedConfirmLabel = confirmLabel ?? t("confirmActionBtn");
   const resolvedCancelLabel = cancelLabel ?? t("cancelBtn");
@@ -39,7 +51,7 @@ export default function ConfirmL3Modal({
   return (
     <div
       data-testid="confirm-l3-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-xs"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
     >

@@ -5604,10 +5604,11 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       );
     }
 
-    // 6. Click through ALL 8 project views + global views in the real DOM
+    // 6. Click through ALL 9 project views + global views in the real DOM
     const expectedTabs = [
       "概览与规范",
       "项目环境",
+      "关联映射",
       "任务看板",
       "测试与预览",
       "问题与 Agent",
@@ -6056,6 +6057,9 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       3000,
       80
     );
+    if (document.querySelectorAll('[data-testid="machine-tab-docker"]').length !== 1) {
+      throw new Error(`Expected exactly 1 machine-tab-docker button, found ${document.querySelectorAll('[data-testid="machine-tab-docker"]').length}`);
+    }
     if (dockerTabBtn) {
       dockerTabBtn.click();
     }

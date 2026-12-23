@@ -1969,27 +1969,6 @@ export default function SettingsView({
       {/* Tier 2 Sub: Local Host Environment & Runtimes */}
       {showLocalEnvContent && (
         <div className="space-y-3">
-          <div className="flex flex-wrap gap-1.5 rounded-xl border border-ink-200 bg-white p-2">
-            {(
-              [
-                ["hardware", "v2MachineSubTabHardware"],
-                ["capacity", "v2MachineSubTabCapacity"],
-                ["docker", "v2MachineSubTabDocker"],
-                ["catalog", "v2MachineSubTabCatalog"],
-                ["runtimes", "v2MachineSubTabRuntimes"],
-              ] as const
-            ).map(([subId, labelKey]) => (
-              <Button
-                key={subId}
-                size="sm"
-                data-testid={`machine-tab-${subId}`}
-                variant={currentMachineTab === subId ? "primary" : "secondary"}
-                onClick={() => handleMachineTab(subId)}
-              >
-                <span>{t(labelKey)}</span>
-              </Button>
-            ))}
-          </div>
           <MachineView
             refreshToken={refreshToken}
             profileInfo={profileInfo}

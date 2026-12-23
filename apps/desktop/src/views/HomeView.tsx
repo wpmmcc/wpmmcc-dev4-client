@@ -507,7 +507,7 @@ export default function HomeView({
       {publishedReceipt && (
         <div
           data-testid="fade-projects-publish-receipt"
-          className="space-y-2 rounded-xl border border-emerald-200 bg-white px-4 py-3 text-xs text-ink-800 shadow-xs"
+          className="space-y-2 rounded-xl border border-emerald-200 bg-white px-4 py-3 text-xs text-ink-800 shadow-sm"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 font-semibold text-emerald-900">
