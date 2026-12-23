@@ -312,22 +312,47 @@ pub fn normalize_channel_origin(raw: &str) -> Result<String, String> {
     } else {
         return Err("频道地址须以 https:// 开头".into());
     };
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split_once(']').map(|(ip, _)| ip).unwrap_or("")
+    if authority.is_empty() || authority.contains(['/', '?', '#', '@', '\\']) {
+        return Err("频道地址只能包含域名和端口，不能带路径、账号或参数".into());
+    }
+    let (host, port, is_ipv6_literal) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ip, after)) = rest.split_once(']') else {
+            return Err("频道地址只能包含域名和端口，不能带路径、账号或参数".into());
+        };
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("频道地址方括号内必须是合法的 IPv6 地址".into());
+        }
+        (ip, after, true)
     } else {
-        authority.split(':').next().unwrap_or("")
+        match authority.split_once(':') {
+            Some((h, _)) => (h, &authority[h.len()..], false),
+            None => (authority, "", false),
+        }
     };
-    let port = authority.get(authority.find(host).unwrap_or(0) + host.len()..).unwrap_or("");
-    let port = port.strip_prefix(']').unwrap_or(port);
     let port_ok = port.is_empty()
         || port.strip_prefix(':').is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0));
-    let host_ok = !host.is_empty()
-        && host.len() <= 253
-        && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
+    let host_ok = if is_ipv6_literal {
+        true
+    } else {
+        !host.is_empty()
+            && host.len() <= 253
+            && !host.starts_with('.')
+            && !host.ends_with('.')
+            && !host.contains("..")
+            && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+            && host.split('.').all(|label| {
+                !label.is_empty() && !label.starts_with('-') && !label.ends_with('-')
+            })
+    };
     if !port_ok || !host_ok {
         return Err("频道地址只能包含域名和端口，不能带路径、账号或参数".into());
     }
-    if !secure && !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+    let is_loopback = if is_ipv6_literal {
+        host.parse::<std::net::Ipv6Addr>().is_ok_and(|ip| ip.is_loopback())
+    } else {
+        matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost")
+    };
+    if !secure && !is_loopback {
         return Err("非本机的频道地址必须使用 https".into());
     }
     Ok(value.to_string())
@@ -375,11 +400,15 @@ impl ChannelProfile {
         };
         let m = self.media_accounts;
         let website = media("网站", m.website)?;
-        if website.as_deref().is_some_and(|w| {
-            !(w.starts_with("https://") || w.starts_with("http://"))
-                || w.chars().any(char::is_whitespace)
-        }) {
-            return Err("网站须为 http 或 https 地址".into());
+        if let Some(w) = website.as_deref() {
+            let rest = w
+                .strip_prefix("https://")
+                .or_else(|| w.strip_prefix("http://"))
+                .unwrap_or("");
+            let host_part = rest.split(['/', '?', '#']).next().unwrap_or("");
+            if rest.is_empty() || host_part.is_empty() || w.chars().any(char::is_whitespace) {
+                return Err("网站须为合法的 http 或 https 地址".into());
+            }
         }
         Ok(Self {
             name: clean("频道名称", &self.name, 2, 60)?,
@@ -504,6 +533,9 @@ mod tests {
             "https://u:p@c.example.com", "https://c.example.com/x", "https://c.example.com?q=1",
             "https://c.example.com#x", "https://", "https://c.example.com:0", "https://c.example.com:99999",
             "http://127.0.0.1@evil.com", "https://[::1", "https://a b",
+            "http://[localhost]:9890", "http://[127.0.0.1]:9890", "https://[evil.com]",
+            "https://example..com", "https://-bad.example.com", "https://bad-.example.com",
+            "http://[fe80::1]:9890", "https://c.example.com\\x",
         ] {
             assert!(normalize_channel_origin(bad).is_err(), "{bad}");
         }
@@ -535,6 +567,9 @@ mod tests {
         fails(|p| p.tags = (0..11).map(|i| format!("t{i}")).collect());
         fails(|p| p.pricing = ChannelPricing::Paid);
         fails(|p| p.media_accounts.website = Some("javascript:alert(1)".into()));
+        fails(|p| p.media_accounts.website = Some("https://".into()));
+        fails(|p| p.media_accounts.website = Some("http://".into()));
+        fails(|p| p.media_accounts.website = Some("https:///only-path".into()));
         fails(|p| p.homepage_url = "http://10.0.0.1".into());
     }
 
