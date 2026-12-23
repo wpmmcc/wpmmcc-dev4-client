@@ -4,7 +4,7 @@
 //! signed messages below; `CHANNEL_CONTRACT.md` next to this crate describes the full flows.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use ring::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use specta::Type;
@@ -406,7 +406,7 @@ impl ChannelProfile {
 mod tests {
     use super::*;
     use chrono::{Duration, TimeZone, Utc};
-    use ring::rand::SystemRandom;
+    use ring::{rand::SystemRandom, signature::KeyPair};
 
     fn key() -> Ed25519KeyPair {
         let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
