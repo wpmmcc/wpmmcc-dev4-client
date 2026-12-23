@@ -321,6 +321,18 @@ async fn c01_c08_workspace_object_search_all_types_scoring_and_zero_cross_worksp
     let home = TempDirGuard::new("c01-home");
     let proj_dir = TempDirGuard::new("c01-proj");
     let bus = CommandBus::new(ProfileConfig::resolve_with_home(home.path(), Some("c01")));
+    let set_pw = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            None,
+            CommandRequest::VaultSetMasterPassword {
+                current_passphrase: None,
+                new_passphrase: "Test-Master-Vault-Password-C01!".into(),
+                idle_lock_secs: Some(3600),
+            },
+        )
+        .await;
+    assert!(set_pw.ok, "{:?}", set_pw.error);
 
     // 1. Project
     let init = bus
@@ -782,6 +794,18 @@ async fn c01_c08_workspace_object_search_all_types_scoring_and_zero_cross_worksp
 async fn t05_t06_cloud_search_forwarding_org_degraded_flag_and_source_origin_taxonomy() {
     let home = TempDirGuard::new("t05-home");
     let bus = CommandBus::new(ProfileConfig::resolve_with_home(home.path(), Some("t05")));
+    let set_pw = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            None,
+            CommandRequest::VaultSetMasterPassword {
+                current_passphrase: None,
+                new_passphrase: "Test-Master-Vault-Password-T05!".into(),
+                idle_lock_secs: Some(3600),
+            },
+        )
+        .await;
+    assert!(set_pw.ok, "{:?}", set_pw.error);
 
     // 1. Mock cloud-api capturing exact query params forwarded by CloudTemplatesList
     let captured_queries: Arc<StdMutex<Vec<HashMap<String, String>>>> =

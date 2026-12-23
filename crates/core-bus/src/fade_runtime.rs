@@ -415,8 +415,13 @@ pub(crate) struct PersistedFadeRegistry {
     pub device_id: String,
     pub active_workspace_id: String,
     pub workspaces: Vec<FadeWorkspace>,
-    #[serde(default)]
+    /// Runtime channel access tokens; persisted in `SecretBackend` (OS Keychain / encrypted vault)
+    /// and kept on this struct only in memory and for one-way migration from legacy JSON files.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub org_tokens: BTreeMap<String, String>,
+    /// Workspace IDs whose channel access token is stored in `SecretBackend`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub org_token_workspaces: Vec<String>,
     #[serde(default)]
     pub org_pubkeys: BTreeMap<String, String>,
     #[serde(default)]
@@ -2077,6 +2082,15 @@ impl CommandBus {
         Ok(())
     }
 
+    fn use_secret_backend_for_org_tokens(&self) -> Result<bool, CommandError> {
+        let secrets = self.effective_secrets();
+        if secrets.backend_kind() == "os_keyring" {
+            return Ok(true);
+        }
+        let status = secrets.vault_status().map_err(crate::pm_err_to_cmd_err)?;
+        Ok(status.master_password_configured || status.unlocked)
+    }
+
     pub(crate) fn load_fade_registry(&self) -> Result<PersistedFadeRegistry, CommandError> {
         let path = self.fade_registry_path();
         if path.is_file() {
@@ -2114,6 +2128,44 @@ impl CommandBus {
                     FadeWorkspace::personal_default(&reg.device_id, &Utc::now().to_rfc3339()),
                 );
             }
+            // compat: since 2026-12-23 (dev4 org_tokens keychain/vault migration), remove from v2
+            let use_secret_backend =
+                !reg.org_token_workspaces.is_empty() || self.use_secret_backend_for_org_tokens()?;
+            if use_secret_backend {
+                let mut migrated_legacy_tokens = false;
+                if !reg.org_tokens.is_empty() {
+                    let secrets = self.effective_secrets();
+                    let mut tracked: std::collections::BTreeSet<String> =
+                        reg.org_token_workspaces.iter().cloned().collect();
+                    for (ws_id, tok) in &reg.org_tokens {
+                        if !tok.trim().is_empty() {
+                            secrets
+                                .set_membership_secret(ws_id, "org_bearer_token", tok)
+                                .map_err(crate::pm_err_to_cmd_err)?;
+                            tracked.insert(ws_id.clone());
+                        }
+                    }
+                    reg.org_token_workspaces = tracked.into_iter().collect();
+                    migrated_legacy_tokens = true;
+                }
+                if !reg.org_token_workspaces.is_empty() {
+                    let secrets = self.effective_secrets();
+                    for ws_id in &reg.org_token_workspaces {
+                        if !reg.org_tokens.contains_key(ws_id)
+                            && let Some(tok) = secrets
+                                .get_membership_secret(ws_id, "org_bearer_token")
+                                .map_err(crate::pm_err_to_cmd_err)?
+                        {
+                            reg.org_tokens.insert(ws_id.clone(), tok);
+                        }
+                    }
+                }
+                if migrated_legacy_tokens {
+                    let mut disk_reg = reg.clone();
+                    disk_reg.org_tokens.clear();
+                    write_secret_json_0600(&path, &disk_reg)?;
+                }
+            }
             return Ok(reg);
         }
 
@@ -2131,7 +2183,60 @@ impl CommandBus {
     }
 
     pub(crate) fn save_fade_registry(&self, reg: &PersistedFadeRegistry) -> Result<(), CommandError> {
-        write_secret_json_0600(&self.fade_registry_path(), reg)
+        let path = self.fade_registry_path();
+        let mut previously_tracked: std::collections::BTreeSet<String> =
+            reg.org_token_workspaces.iter().cloned().collect();
+        if path.is_file()
+            && let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(existing) = serde_json::from_str::<PersistedFadeRegistry>(&raw)
+        {
+            previously_tracked.extend(existing.org_token_workspaces);
+            previously_tracked.extend(existing.org_tokens.into_keys());
+        }
+
+        let use_secret_backend =
+            !previously_tracked.is_empty() && !reg.org_token_workspaces.is_empty()
+                || self.use_secret_backend_for_org_tokens()?;
+        if !use_secret_backend {
+            let mut disk_reg = reg.clone();
+            disk_reg.org_token_workspaces.clear();
+            return write_secret_json_0600(&path, &disk_reg);
+        }
+
+        let mut active_token_workspaces: Vec<String> = Vec::new();
+        let has_writes = reg.org_tokens.values().any(|v| !v.trim().is_empty());
+        let stale_workspaces: Vec<String> = previously_tracked
+            .into_iter()
+            .filter(|ws_id| {
+                reg.org_tokens
+                    .get(ws_id)
+                    .is_none_or(|tok| tok.trim().is_empty())
+            })
+            .collect();
+
+        if has_writes || !stale_workspaces.is_empty() {
+            let secrets = self.effective_secrets();
+            for (ws_id, tok) in &reg.org_tokens {
+                if !tok.trim().is_empty() {
+                    secrets
+                        .set_membership_secret(ws_id, "org_bearer_token", tok)
+                        .map_err(crate::pm_err_to_cmd_err)?;
+                    active_token_workspaces.push(ws_id.clone());
+                }
+            }
+            for ws_id in &stale_workspaces {
+                secrets
+                    .delete_membership_secret(ws_id, "org_bearer_token")
+                    .map_err(crate::pm_err_to_cmd_err)?;
+            }
+        }
+        active_token_workspaces.sort();
+        active_token_workspaces.dedup();
+
+        let mut disk_reg = reg.clone();
+        disk_reg.org_token_workspaces = active_token_workspaces;
+        disk_reg.org_tokens.clear();
+        write_secret_json_0600(&path, &disk_reg)
     }
 
     pub(crate) fn load_workspace_partition(
@@ -11484,6 +11589,96 @@ mod tests {
         assert!(sent.get("visibility_mode").is_none(), "must preserve original audience");
         assert!(sent.get("visible_department_ids").is_none(), "must not overwrite with empty array");
         assert!(sent.get("visible_member_ids").is_none(), "must not overwrite with empty array");
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn org_tokens_are_persisted_in_secret_backend_and_migrated_from_legacy_json() {
+        let base = std::env::temp_dir().join(format!("wpmmcc-org-tok-mig-{}", Uuid::new_v4().simple()));
+        let profile = ProfileConfig::resolve_with_home(&base, Some("org-tok-mig"));
+        let bus = CommandBus::new(profile);
+        let ws_id = "org:oinst_mig:org_mig".to_string();
+
+        // Configure & unlock encrypted ProfileFileVault (mirrors real encrypted vault / OsKeyring).
+        let set_pw = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::VaultSetMasterPassword {
+                    current_passphrase: None,
+                    new_passphrase: "OrgTokenMigrationVault!2026".into(),
+                    idle_lock_secs: Some(3600),
+                },
+            )
+            .await;
+        assert!(set_pw.ok, "VaultSetMasterPassword failed: {:?}", set_pw.error);
+
+        // 1. Seed a legacy dev3-style workspaces_registry.json containing a plaintext org_token.
+        let mut legacy = bus.load_fade_registry().expect("init registry");
+        legacy.org_tokens.insert(ws_id.clone(), "legacy_plain_tok_123".to_string());
+        write_secret_json_0600(&bus.fade_registry_path(), &legacy).expect("write legacy json");
+        let raw_before = fs::read_to_string(bus.fade_registry_path()).expect("read legacy json");
+        assert!(raw_before.contains("legacy_plain_tok_123"), "precondition: legacy plaintext present");
+
+        // 2. Loading must migrate the plaintext token into SecretBackend and scrub it from disk.
+        let loaded = bus.load_fade_registry().expect("load and migrate legacy registry");
+        assert_eq!(loaded.org_tokens.get(&ws_id).map(String::as_str), Some("legacy_plain_tok_123"));
+        assert!(loaded.org_token_workspaces.contains(&ws_id));
+        let raw_after_mig = fs::read_to_string(bus.fade_registry_path()).expect("read scrubbed json");
+        assert!(!raw_after_mig.contains("legacy_plain_tok_123"), "plaintext token must be scrubbed from JSON");
+        assert_eq!(
+            bus.effective_secrets()
+                .get_membership_secret(&ws_id, "org_bearer_token")
+                .expect("read secret backend")
+                .as_deref(),
+            Some("legacy_plain_tok_123")
+        );
+
+        // 3. Updating and saving persists only in SecretBackend, never in workspaces_registry.json.
+        let mut updated = loaded;
+        updated.org_tokens.insert(ws_id.clone(), "rotated_secret_tok_456".to_string());
+        bus.save_fade_registry(&updated).expect("save updated token");
+        let raw_after_save = fs::read_to_string(bus.fade_registry_path()).expect("read saved json");
+        assert!(!raw_after_save.contains("rotated_secret_tok_456"));
+        let reloaded = bus.load_fade_registry().expect("reload updated registry");
+        assert_eq!(reloaded.org_tokens.get(&ws_id).map(String::as_str), Some("rotated_secret_tok_456"));
+
+        // 4. Locking the vault must fail closed rather than silently dropping the token.
+        let lock_res = bus
+            .dispatch(&CallerContext::HumanUi, None, CommandRequest::VaultLock)
+            .await;
+        assert!(lock_res.ok, "VaultLock failed: {:?}", lock_res.error);
+        let locked_err = bus
+            .load_fade_registry()
+            .expect_err("locked vault must fail closed when reading channel token");
+        assert_eq!(locked_err.code, ErrorCode::VaultLocked);
+
+        // Unlock again and confirm removing the token deletes it from SecretBackend as well.
+        let unlock_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::VaultUnlock {
+                    passphrase: "OrgTokenMigrationVault!2026".into(),
+                    idle_lock_secs: Some(3600),
+                },
+            )
+            .await;
+        assert!(unlock_res.ok, "VaultUnlock failed: {:?}", unlock_res.error);
+
+        let mut cleared = bus.load_fade_registry().expect("reload after unlock");
+        cleared.org_tokens.remove(&ws_id);
+        bus.save_fade_registry(&cleared).expect("save cleared token");
+        assert_eq!(
+            bus.effective_secrets()
+                .get_membership_secret(&ws_id, "org_bearer_token")
+                .expect("read deleted secret"),
+            None
+        );
+        let reloaded_empty = bus.load_fade_registry().expect("reload empty registry");
+        assert!(!reloaded_empty.org_tokens.contains_key(&ws_id));
+        assert!(reloaded_empty.org_token_workspaces.is_empty());
 
         let _ = fs::remove_dir_all(base);
     }

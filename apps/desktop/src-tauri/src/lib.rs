@@ -5645,7 +5645,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
     report.tabs_verified = report.tabs.filter((t) => t.ok).length;
 
-    for (const gid of ["apps", "templates", "agents", "containers", "servers", "tasks", "settings"]) {
+    for (const gid of ["projects", "apps", "containers", "mcp", "agents", "solutions", "channels", "workflows", "servers", "tasks", "settings"]) {
       const gBtn = document.querySelector(`[data-testid="activity-btn-${gid}"]`);
       if (!gBtn) {
         throw new Error(`Global activity button not found: ${gid}`);
@@ -5657,6 +5657,11 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       }, 4000, 100);
       if (!globalContent) {
         throw new Error(`Global view rendered empty content: ${gid}`);
+      }
+    }
+    for (const orgOnlyId of ["templates", "org_admin"]) {
+      if (document.querySelector(`[data-testid="activity-btn-${orgOnlyId}"]`)) {
+        throw new Error(`Channel-only activity button must be hidden in personal workspace: ${orgOnlyId}`);
       }
     }
 
@@ -6019,7 +6024,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     if (!registryPubkey) {
       throw new Error("WPMMCC_E2E_REGISTRY_PUBKEY missing from window.__WPMMCC_E2E_CONFIG__");
     }
-    for (const railId of ["home", "projects", "apps", "templates", "agents", "containers", "servers", "tasks", "settings"]) {
+    for (const railId of ["home", "projects", "apps", "containers", "mcp", "agents", "solutions", "channels", "workflows", "servers", "tasks", "settings"]) {
       if (!document.querySelector(`[data-testid="activity-btn-${railId}"]`)) {
         throw new Error(`Missing left-rail activity button: activity-btn-${railId}`);
       }
@@ -6182,12 +6187,12 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       report.project_delete_error = document.querySelector('[data-testid="project-delete-error"]')?.textContent.trim() || null;
     }
 
-    const templatesGlobalBtn = document.querySelector('[data-testid="activity-btn-templates"]');
-    if (templatesGlobalBtn) {
-      templatesGlobalBtn.click();
+    const projectsGlobalBtn = document.querySelector('[data-testid="activity-btn-projects"]');
+    if (projectsGlobalBtn) {
+      projectsGlobalBtn.click();
     }
     const projTplSubBtn = await waitUntil(
-      () => document.querySelector('[data-testid="templates-tab-project-templates"]'),
+      () => document.querySelector('[data-testid="projects-subtab-projectTemplates"]'),
       3000,
       80
     );

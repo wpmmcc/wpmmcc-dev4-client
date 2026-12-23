@@ -2189,7 +2189,11 @@ impl CommandBus {
                         }
                     }
                 }
-                let _ = secrets.delete_membership_secret(&id, "org_bearer_token");
+                if let Err(e) = secrets.delete_membership_secret(&id, "org_bearer_token")
+                    && !matches!(e, wpmmcc_pm_engine::PmError::KeyringUnavailable(_))
+                {
+                    vault_purge_failed = true;
+                }
                 if vault_purge_failed {
                     failed.push("org_vault_secrets".to_string());
                 }
