@@ -1,0 +1,21 @@
+{
+  "bundle": {
+    "externalBin": [
+      "binaries/wpmmcc-dev",
+      "binaries/wpmmcc-dev-mcp"
+    ],
+    "macOS": {
+      "infoPlist": "Info.plist"
+    },
+    "windows": {
+      "nsis": {
+        "installerHooks": "windows/hooks.nsh"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "dangerousInsecureTransportProtocol": false
+    }
+  }
+}

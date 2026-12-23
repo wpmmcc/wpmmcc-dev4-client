@@ -1,0 +1,19 @@
+{
+  "name": "wpmmcc-client",
+  "version": "0.1.0",
+  "private": true,
+  "description": "wpmmcc client: desktop app, local core bus, CLI and MCP server",
+  "scripts": {
+    "dev": "pnpm --filter wpmmcc-desktop dev",
+    "build": "pnpm --filter wpmmcc-desktop build",
+    "test": "pnpm --filter wpmmcc-desktop test",
+    "tauri": "tauri",
+    "tauri:dev": "pnpm --filter wpmmcc-desktop tauri:dev",
+    "tauri:build": "pnpm --filter wpmmcc-desktop tauri:build",
+    "export:bindings": "cargo test -p wpmmcc-desktop export_ts_bindings"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.1.0",
+    "typescript": "^5.6.3"
+  }
+}
