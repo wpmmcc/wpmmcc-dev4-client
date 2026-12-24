@@ -7,9 +7,9 @@ Exercises:
      (real `DaemonHandle` + `/api/ui/events`, with fallback loopback HTTP daemon matching `daemon.rs`).
   2. Real `wpmmcc-dev-mcp --profile mcp-full-e2e` over stdio speaking newline-delimited MCP JSON-RPC 2.0
      (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`).
-  3. Strict security & surface checks: exactly 11 L0-L2 MCP tools (contract v2.1, 0 L3 tools),
+  3. Strict security & surface checks: exactly the 20 L0-L2 MCP tools of contract v2.2 (0 L3 tools),
      and L3 guardrail blocking `update_board_card(column="done")` with `AUTH_HUMAN_APPROVAL_REQUIRED`.
-  4. All 11 MCP tools + L3 PTY CLI & HumanUi governance workflows:
+  4. The 11 core MCP tools + L3 PTY CLI & HumanUi governance workflows:
      - `get_project_brief`
      - `vcs_checkpoint` (`status`, `create`) + L3 CLI `checkpoint restore`
      - `request_user_decision` + L3 CLI `decision resolve`
@@ -692,7 +692,7 @@ class McpFullE2eRunner:
         web_port = self.configure_ephemeral_web_service()
         self.pass_check(f"Initialized official-web-vite-api project `{project_id}` (web port {web_port})")
 
-        # 3. Verify --self-check contract v2.1 & spawn real wpmmcc-dev-mcp over stdio locked to project_dir
+        # 3. Verify --self-check contract v2.2 & spawn real wpmmcc-dev-mcp over stdio locked to project_dir
         sc_proc = subprocess.run(
             [str(self.mcp_bin), "--self-check"],
             env=build_isolated_env(self.isolated_home),
@@ -742,7 +742,7 @@ class McpFullE2eRunner:
             op_miss.get("ok") is False and (op_miss.get("error") or {}).get("code") == "PROJECT_NOT_FOUND",
             f"Expected PROJECT_NOT_FOUND from manage_operation(get unknown), got: {op_miss}",
         )
-        self.pass_check("MCP `--self-check` & `tools/list` returned strictly 11 L0-L2 tools (contract v2.1, 0 L3) + `manage_operation` verified")
+        self.pass_check(f"MCP `--self-check` & `tools/list` returned strictly {len(EXPECTED_MCP_TOOLS)} L0-L2 tools (contract v2.2, 0 L3) + `manage_operation` verified")
 
         # 4. Tool #1: get_project_brief
         brief_env = self.mcp.call_tool(

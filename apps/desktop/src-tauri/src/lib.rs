@@ -5285,12 +5285,17 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     created_project_dir: null,
     tabs_verified: 0,
     tabs: [],
+    global_views: [],
     board_audit_rendered: false,
     preview_proxy_url: null,
     preview_telemetry_count: 0,
     issue_created_from_preview: false,
     l3_cancel_worked: false,
+    l3_cancel_kept_file: false,
     checkpoint_restored: false,
+    checkpoint_file_restored: false,
+    ade_stale_review_rejected: false,
+    ade_review_merged: false,
     tarball_exported: false,
     exported_tarball_path: null,
     registry_refreshed: false,
@@ -5298,6 +5303,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     machine_ui_aligned: false,
     templates_global_scoped: false,
     project_reindexed: false,
+    completed_operations: [],
     project_deleted_safe: false,
     js_errors: jsErrors,
     error: null,
@@ -5486,6 +5492,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     const PROJECT_NAV_BY_LABEL = {
       "概览与规范": "overview",
       "项目环境": "environment",
+      "关联映射": "resources",
       "任务看板": "board",
       "测试与预览": "preview",
       "问题与 Agent": "issues",
@@ -5639,44 +5646,20 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
 
     // 6. Click through ALL 9 project views + global views in the real DOM
-    const expectedTabs = [
-      "概览与规范",
-      "项目环境",
-      "关联映射",
-      "任务看板",
-      "测试与预览",
-      "问题与 Agent",
-      "安全与密钥",
-      "项目协同",
-      "交付导出",
-    ];
+    const expectedTabs = Object.keys(PROJECT_NAV_BY_LABEL);
     for (const tabLabel of expectedTabs) {
       clickNavTab(tabLabel);
-      await sleep(220);
-      const contentEl = document.querySelector("main > div");
+      const id = PROJECT_NAV_BY_LABEL[tabLabel];
+      const marker = { environment: "environment-view", resources: "project-resources-view", board: "board-audit-feed" }[id];
+      const contentEl = await waitUntil(() => {
+        const active = document.querySelector(`[data-testid="project-nav-${id}"][aria-current="page"]`);
+        const main = document.querySelector("main > div");
+        if (!active || !main || (marker && !main.querySelector(`[data-testid="${marker}"]`))) return null;
+        return main.innerText.trim().length > 20 ? main : null;
+      }, 4000, 100);
       const textLen = contentEl ? contentEl.innerText.trim().length : 0;
-      let tabOk = textLen > 20;
-      if (tabLabel === "项目环境") {
-        const envRoot = await waitUntil(
-          () => document.querySelector('[data-testid="environment-view"]'),
-          3000,
-          100
-        );
-        tabOk = Boolean(envRoot) && textLen > 20;
-      }
-      if (tabLabel === "任务看板") {
-        const auditSection = await waitUntil(
-          () =>
-            document.querySelector('[data-testid="board-audit-feed"]') ||
-            ((contentEl?.innerText || "").includes("本地 Agent 与控制面操作审计流")
-              ? contentEl
-              : null),
-          3000,
-          100
-        );
-        report.board_audit_rendered = Boolean(auditSection);
-      }
-      report.tabs.push({ label: tabLabel, tab_text_length: textLen, ok: tabOk });
+      if (id === "board") report.board_audit_rendered = Boolean(contentEl);
+      report.tabs.push({ id, label: tabLabel, tab_text_length: textLen, ok: Boolean(contentEl) });
     }
     report.tabs_verified = report.tabs.filter((t) => t.ok).length;
 
@@ -5688,11 +5671,13 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       gBtn.click();
       const globalContent = await waitUntil(() => {
         const mainEl = document.querySelector("main");
-        return mainEl && mainEl.innerText.trim().length > 20 ? mainEl : null;
+        const active = document.querySelector(`[data-testid="activity-btn-${gid}"][aria-current="page"]`);
+        return active && mainEl && mainEl.innerText.trim().length > 20 ? mainEl : null;
       }, 4000, 100);
       if (!globalContent) {
-        throw new Error(`Global view rendered empty content: ${gid}`);
+        throw new Error(`Global view did not become active with content: ${gid}`);
       }
+      report.global_views.push(gid);
     }
     for (const orgOnlyId of ["templates", "org_admin"]) {
       if (document.querySelector(`[data-testid="activity-btn-${orgOnlyId}"]`)) {
@@ -5869,6 +5854,13 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     if (!cpSection) {
       throw new Error("WorkspaceSafetyTab checkpoint section did not render");
     }
+    const projectFile = async (content) => {
+      const query = new URLSearchParams({ dir: createdDir });
+      if (content !== undefined) query.set("content", content);
+      const got = await invoke("e2e_loopback_get", { url: `${helperUrl}/project-file?${query}` });
+      return String(got?.body ?? "");
+    };
+    await projectFile("before-checkpoint");
     const checkpointNote = `Native E2E ${Date.now()}`;
     const checkpointInput = cpSection.querySelector('[data-testid="checkpoint-note"]');
     if (!checkpointInput) {
@@ -5894,6 +5886,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       throw new Error("Newly created checkpoint row did not appear");
     }
     const checkpointId = createdCheckpoint.dataset.checkpointId;
+    await projectFile("after-checkpoint");
     const restoreButton = () =>
       document.querySelector(`[data-checkpoint-id="${CSS.escape(checkpointId)}"] [data-testid="checkpoint-restore"]`);
     const restoreBtn1 = restoreButton();
@@ -5924,6 +5917,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     );
     const notRestoredYet = !checkpointFeedback().includes("已恢复");
     report.l3_cancel_worked = Boolean(l3ClosedAfterCancel && notRestoredYet);
+    report.l3_cancel_kept_file = (await projectFile()) === "after-checkpoint";
 
     const restoreBtn2 = restoreButton();
     if (!restoreBtn2) {
@@ -5952,6 +5946,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       return feedback.includes(`已恢复 ${checkpointId}`) || feedback.includes("回滚失败") ? feedback : null;
     }, 12000, 120);
     report.checkpoint_restored = Boolean(restoredFeedback?.includes(`已恢复 ${checkpointId}`));
+    report.checkpoint_file_restored = (await projectFile()) === "before-checkpoint";
     if (!report.checkpoint_restored) {
       report.checkpoint_restore_diagnostic =
         `${l3Dialog2.isConnected ? "confirmation still open" : "confirmation closed"}: ${checkpointFeedback() || "no checkpoint feedback"}`;
@@ -6054,6 +6049,70 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       const m2 = exportOutputText.match(/"(?:archive_path|output_path|tarball_path)"\s*:\s*"([^"]+\.tar\.gz)"/);
       report.exported_tarball_path = (m1 && m1[1]) || (m2 && m2[1]) || null;
     }
+
+    // Human review of agent work: the helper plays the agent through the CLI, the page plays the reviewer.
+    const agentStep = async (step) => {
+      const query = new URLSearchParams({ dir: createdDir, step });
+      const got = await invoke("e2e_loopback_get", { url: `${helperUrl}/ade-agent?${query}` });
+      if (Number(got?.status) !== 200) {
+        throw new Error(`Agent step ${step} failed: ${String(got?.body).slice(0, 300)}`);
+      }
+      return String(got?.body ?? "");
+    };
+    const buttonWith = (text) =>
+      Array.from(document.querySelectorAll("main button")).find(
+        (b) => !b.disabled && (b.textContent || "").includes(text)
+      );
+    const shownDiffSha = () =>
+      document.querySelector('[data-testid="ade-diff-sha-lock-bar"] span[title]')?.getAttribute("title") || "";
+    clickNavTab("任务看板");
+    const adeTitleInput = await waitUntil(
+      () => document.querySelector('main input[placeholder^="例如：修复登录态"]'),
+      4000,
+      100
+    );
+    if (!adeTitleInput) {
+      throw new Error("ADE assignment title input not found");
+    }
+    const adeTitle = `Native E2E ADE ${suffix}`;
+    setReactInputValue(adeTitleInput, adeTitle);
+    await sleep(120);
+    buttonWith("指派 Agent")?.click();
+    if (!(await waitUntil(() => document.querySelector("main")?.innerText.includes(adeTitle), 8000, 120))) {
+      throw new Error("Assigned ADE task did not appear");
+    }
+    await agentStep("submit");
+    const reviewBtn = await waitUntil(() => buttonWith("审查 Diff (1)"), 10000, 150);
+    if (!reviewBtn) {
+      throw new Error("Agent submission did not appear for review");
+    }
+    reviewBtn.click();
+    const firstSha = await waitUntil(shownDiffSha, 6000, 100);
+    if (!firstSha) {
+      throw new Error("Review did not show a diff version");
+    }
+    await agentStep("change");
+    buttonWith("审查通过并合并")?.click();
+    const staleAlert = await waitUntil(() => {
+      const alert = document.querySelector('[data-testid="ade-review-conflict-alert"]');
+      return alert?.innerText.includes("ADE_REVIEW_DIFF_STALE") ? alert : null;
+    }, 8000, 100);
+    report.ade_stale_review_rejected = Boolean(staleAlert) && (await agentStep("merged-file")) === "";
+    document.querySelector('[data-testid="ade-conflict-refresh-diff-btn"]')?.click();
+    const secondSha = await waitUntil(() => {
+      const sha = shownDiffSha();
+      return sha && sha !== firstSha ? sha : null;
+    }, 6000, 100);
+    if (!secondSha) {
+      throw new Error("Refreshing the review did not show the changed diff");
+    }
+    buttonWith("审查通过并合并")?.click();
+    const mergedNotice = await waitUntil(
+      () => document.querySelector("main")?.innerText.includes("Diff 审查通过"),
+      12000,
+      120
+    );
+    report.ade_review_merged = Boolean(mergedNotice) && (await agentStep("merged-file")) === "second version";
 
     // Track-B Signed Registry Hot-Update via Settings > MachineView UI
     if (!registryPubkey) {
@@ -6180,6 +6239,8 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       return msg.includes("项目本地索引已重建");
     }, 5000, 100);
     report.project_reindexed = Boolean(reindexOk);
+    const finished = await invoke("list_operations", { projectDir: createdDir, activeOnly: false });
+    report.completed_operations = Array.from(new Set(finished.map((op) => `${op.command_id}:${op.state}`))).sort();
 
     const deleteBtn = await waitUntil(() => {
       const btn = document.querySelector('[data-testid="project-delete-btn"]');
@@ -6294,12 +6355,16 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         report.deeplink_received &&
         report.bus_event_received &&
         report.wizard_project_created &&
-        report.tabs_verified === 9 &&
+        report.tabs_verified === expectedTabs.length &&
         report.board_audit_rendered &&
         report.issue_created_from_preview &&
         report.l3_cancel_worked &&
+        report.l3_cancel_kept_file &&
         report.checkpoint_restored &&
+        report.checkpoint_file_restored &&
         report.safety_scope_aligned &&
+        report.ade_stale_review_rejected &&
+        report.ade_review_merged &&
         report.tarball_exported &&
         report.registry_refreshed &&
         report.machine_ui_aligned &&
@@ -7484,7 +7549,7 @@ mod tests {
     }
 
     #[test]
-    fn native_ui_e2e_script_covers_ipc_and_all_8_views() {
+    fn native_ui_e2e_script_covers_ipc_and_project_views() {
         for needle in [
             "get_profile_info",
             "run_hardware_doctor",
@@ -7504,7 +7569,13 @@ mod tests {
             "board_audit_rendered",
             "issue_created_from_preview",
             "l3_cancel_worked",
+            "l3_cancel_kept_file",
             "checkpoint_restored",
+            "checkpoint_file_restored",
+            "global_views",
+            "completed_operations",
+            "ade_stale_review_rejected",
+            "ade_review_merged",
             "tarball_exported",
             "registry_refreshed",
             "project_reindexed",

@@ -5,8 +5,8 @@ Spins up a local mock Tauri v2 updater manifest server, launches the real
 `wpmmcc-desktop` native binary in `--ui-e2e <report.json>` mode under an
 isolated `--profile native-win-e2e`, verifies real WebView DOM interactions,
 IPC commands, updater endpoint hits, DeepLink/BusEvent delivery, 3-step project
-wizard, i18n toggle, and all 8 project navigation views, then cleans up isolated
-profile and temp project directories.
+wizard, i18n toggle, 9 project and 11 global views, checkpoint file restore and the
+Owner's own operation records, then stops that Owner and removes the isolated profile.
 
 Usage:
   python3 scripts/run-native-window-e2e.py
@@ -31,12 +31,14 @@ import pathlib
 import re
 import runpy
 import shutil
+import signal
 import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from typing import Any
 
 sys.dont_write_bytecode = True
@@ -133,7 +135,42 @@ def format_ephemeral_minisign_updater_pubkey(raw_pub_b64: str) -> str:
     return base64.b64encode(outer_text).decode("ascii")
 
 
-def build_mock_helper_server() -> tuple[socketserver.TCPServer, int, list[str], threading.Thread, str]:
+def play_agent(cli: list[str], project: pathlib.Path, step: str) -> str:
+    """Act as an external agent: only the public CLI and files inside its own worktree."""
+    merged = project / "native-e2e-ade.txt"
+    if step == "merged-file":
+        return merged.read_text(encoding="utf-8") if merged.is_file() else ""
+
+    def run(args: list[str]) -> str:
+        done = subprocess.run(args, capture_output=True, text=True, timeout=60, cwd=project)
+        if done.returncode != 0:
+            raise RuntimeError(f"{args[-1]}: {(done.stdout + done.stderr)[-300:]}")
+        return done.stdout.strip()
+
+    ade = [*cli, "--project-dir", str(project), "ade"]
+    assignment = json.loads(run([*ade, "list"]))["data"]["assignments"][0]["assignment_id"]
+    worktree = project / ".wpmmcc-dev" / "worktrees" / assignment
+    if step == "change":
+        (worktree / "native-e2e-ade.txt").write_text("second version", encoding="utf-8")
+        return "changed"
+    worktree.mkdir(parents=True)
+    git = ["git", "-C", str(worktree)]
+    run([*git, "init", "-q"])
+    # A plumbing commit works on machines without a configured Git identity.
+    tree = run([*git, "write-tree"])
+    commit = subprocess.run(
+        [*git, "hash-object", "-t", "commit", "-w", "--stdin"], text=True, capture_output=True, check=True, timeout=60,
+        input=f"tree {tree}\nauthor e2e <e2e> 0 +0000\ncommitter e2e <e2e> 0 +0000\n\nade-baseline\n",
+    ).stdout.strip()
+    run([*git, "update-ref", "HEAD", commit])
+    (worktree / "native-e2e-ade.txt").write_text("first version", encoding="utf-8")
+    run([*ade, "claim", "--assignment-id", assignment, "--agent-id", "claude-code"])
+    run([*ade, "submit", "--assignment-id", assignment, "--summary", "ready for review",
+         "--changed-file", "native-e2e-ade.txt", "--worktree-path", str(worktree)])
+    return "submitted"
+
+
+def build_mock_helper_server(projects_dir: pathlib.Path, cli: list[str]) -> tuple[socketserver.TCPServer, int, list[str], threading.Thread, str]:
     hits: list[str] = []
     hits_lock = threading.Lock()
     signed_envelope_box: dict[str, Any] = {}
@@ -206,6 +243,32 @@ def build_mock_helper_server() -> tuple[socketserver.TCPServer, int, list[str], 
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("X-Frame-Options", "DENY")
                 self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.path.startswith(("/project-file?", "/ade-agent?")):
+                # The page cannot touch the disk, so it edits and reads one project file through here.
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                project = pathlib.Path(query["dir"][0]).resolve()
+                if projects_dir.resolve() not in project.parents or not project.is_dir():
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                status = 200
+                if "step" in query:
+                    try:
+                        body = play_agent(cli, project, query["step"][0]).encode("utf-8")
+                    except (OSError, RuntimeError, ValueError, LookupError, subprocess.SubprocessError) as exc:
+                        status, body = 500, repr(exc).encode("utf-8")
+                else:
+                    probe = project / "native-e2e-restore.txt"
+                    if "content" in query:
+                        probe.write_text(query["content"][0], encoding="utf-8")
+                    body = probe.read_bytes()
+                self.send_response(status)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -305,6 +368,52 @@ def safe_cleanup_path(path: pathlib.Path, allowed_markers: tuple[str, ...]) -> N
     shutil.rmtree(resolved, ignore_errors=True)
 
 
+def verified_global_views(report: dict) -> bool:
+    return report.get("global_views") == [
+        "projects", "apps", "containers", "mcp", "agents", "solutions",
+        "channels", "workflows", "servers", "tasks", "settings",
+    ]
+
+
+CLICKED_COMMANDS = {
+    "issue.create", "vcs.checkpoint.create", "vcs.checkpoint.restore",
+    "release.preflight", "release.prepare", "release.export", "project.reindex",
+    "ade.task.assign", "ade.task.diff", "ade.task.review",
+}
+PAGE_READS = {
+    "adapter.scan", "ade.task.list", "agent.run.list", "audit.log.list", "board.list", "brief.get",
+    "change.delta.list", "decision.list", "deploy.history.list", "issue.list", "project.doc.list",
+    "project.git_remote.get", "project.resource_bindings.get", "secret.list_keys", "vcs.checkpoint.status",
+    "worktree.list",
+}
+
+
+def missing_operations(report: dict, commands: set[str]) -> list[str]:
+    """Commands the Owner does not record as succeeded; page text alone can claim more than was done."""
+    done = report.get("completed_operations")
+    return sorted(c for c in commands if not isinstance(done, list) or f"{c}:succeeded" not in done)
+
+
+def stop_owner(profile_data_dir: pathlib.Path) -> None:
+    """The Owner outlives the window by design; left running, it writes the deleted profile back."""
+    try:
+        pid = json.loads((profile_data_dir / "daemon.json").read_text(encoding="utf-8"))["pid"]
+        os.kill(pid, signal.SIGTERM)
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    if os.name == "nt":
+        time.sleep(1)
+        return
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.1)
+    print(f"[WARN] Owner PID {pid} is still running", file=sys.stderr, flush=True)
+
+
 def run_desktop(cmd: list[str], env: dict[str, str], timeout: int) -> tuple[int | None, bool]:
     # Windows pipe readers can outlive the desktop if a WebView descendant inherits
     # a write handle. A regular file lets us wait for the desktop, not for pipe EOF.
@@ -354,6 +463,17 @@ def read_env_control_trace(profile_data_dir: pathlib.Path) -> list[dict]:
     except OSError:
         pass
     return list(phases)
+
+
+def verified_project_views(report: dict) -> bool:
+    expected = {"overview", "environment", "resources", "board", "preview", "issues", "safety", "collab", "delivery"}
+    tabs = report.get("tabs")
+    return (
+        isinstance(tabs, list)
+        and len(tabs) == report.get("tabs_verified") == len(expected)
+        and all(isinstance(tab, dict) and tab.get("ok") is True and isinstance(tab.get("id"), str) for tab in tabs)
+        and {tab["id"] for tab in tabs} == expected
+    )
 
 
 def main() -> int:
@@ -456,7 +576,9 @@ def main() -> int:
     try:
         with tempfile.TemporaryDirectory(prefix="wpmmcc-native-win-e2e-") as tmpdir:
             tmp_path = pathlib.Path(tmpdir)
-            server, port, helper_hits, _thread, registry_pubkey = build_mock_helper_server()
+            server, port, helper_hits, _thread, registry_pubkey = build_mock_helper_server(
+                profile_projects_dir, [str(sibling_cli), "--json", "--profile", profile_name],
+            )
             helper_url = f"http://127.0.0.1:{port}"
             updater_url = f"{helper_url}/update.json"
 
@@ -578,8 +700,13 @@ def main() -> int:
                 ),
                 (
                     "tabs_verified == 9 (exact 9 project views)",
-                    isinstance(report.get("tabs_verified"), int) and report["tabs_verified"] == 9,
+                    verified_project_views(report),
                     f"tabs_verified={report.get('tabs_verified')}",
+                ),
+                (
+                    "global_views == 11 (each becomes the active page with content)",
+                    verified_global_views(report),
+                    f"global_views={report.get('global_views')}",
                 ),
                 (
                     "i18n_toggled == True",
@@ -607,6 +734,16 @@ def main() -> int:
                     f"l3_cancel_worked={report.get('l3_cancel_worked')}",
                 ),
                 (
+                    "l3_cancel_kept_file == True (cancelled restore leaves the edited file)",
+                    report.get("l3_cancel_kept_file") is True,
+                    f"l3_cancel_kept_file={report.get('l3_cancel_kept_file')}",
+                ),
+                (
+                    "checkpoint_file_restored == True (file content is back to the snapshot)",
+                    report.get("checkpoint_file_restored") is True,
+                    f"checkpoint_file_restored={report.get('checkpoint_file_restored')}",
+                ),
+                (
                     "checkpoint_restored == True",
                     report.get("checkpoint_restored") is True,
                     f"checkpoint_restored={report.get('checkpoint_restored')}",
@@ -625,6 +762,26 @@ def main() -> int:
                     "project_reindexed == True",
                     report.get("project_reindexed") is True,
                     f"project_reindexed={report.get('project_reindexed')}",
+                ),
+                (
+                    "ade_stale_review_rejected == True (work changed after review is not merged)",
+                    report.get("ade_stale_review_rejected") is True,
+                    f"ade_stale_review_rejected={report.get('ade_stale_review_rejected')}",
+                ),
+                (
+                    "ade_review_merged == True (refreshed review merges the shown version)",
+                    report.get("ade_review_merged") is True,
+                    f"ade_review_merged={report.get('ade_review_merged')}",
+                ),
+                (
+                    "Owner recorded every clicked command as succeeded",
+                    not missing_operations(report, CLICKED_COMMANDS),
+                    f"missing={missing_operations(report, CLICKED_COMMANDS)}",
+                ),
+                (
+                    "Owner recorded every project page read as succeeded",
+                    not missing_operations(report, PAGE_READS),
+                    f"missing={missing_operations(report, PAGE_READS)}",
                 ),
                 (
                     "project_deleted_safe == True (directory preserved on disk)",
@@ -698,6 +855,7 @@ def main() -> int:
         if server is not None:
             server.shutdown()
             server.server_close()
+        stop_owner(profile_data_dir)
         if created_project_dir is not None:
             safe_cleanup_path(created_project_dir, cleanup_markers)
         safe_cleanup_path(profile_data_dir, cleanup_markers)
