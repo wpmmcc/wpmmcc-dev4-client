@@ -4253,6 +4253,8 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                     decision,
                     reviewer_note: note,
                     line_comments,
+                    expected_diff_sha256: None,
+                    expected_base_sha: None,
                 }
             }
             AdeSub::Claim {

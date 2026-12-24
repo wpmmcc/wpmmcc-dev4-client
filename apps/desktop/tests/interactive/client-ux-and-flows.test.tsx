@@ -12,6 +12,7 @@ import ConfirmL3Modal from "../../src/components/ConfirmL3Modal";
 import { RiskConfirmModal } from "../../src/components/RiskConfirmModal";
 import VaultUnlockModal from "../../src/components/VaultUnlockModal";
 import BoardTab from "../../src/components/BoardTab";
+import AdeProjectBar from "../../src/components/AdeProjectBar";
 import { createDefaultPersonalWorkspace } from "../../src/controllers/fadeWorkspaceController";
 import * as bridge from "../../src/services/bridge";
 import { buildPaletteItems } from "../../src/shell/navigation";
@@ -467,5 +468,64 @@ describe("AccountView, SettingsView, SkillsView & Modal Keyboard UX", () => {
     await user.click(addBtn);
     await waitFor(() => expect(upsertCalls).toBe(2));
     await waitFor(() => expect(titleInput.value).toBe(""));
+  });
+});
+
+describe("AdeProjectBar review lock", () => {
+  const task = {
+    assignment_id: "asg_1", item_kind: "board_task", item_id: "TASK-1", title: "review me",
+    assigned_agent_id: "codex", status: "review", interactions: [], worktree_path: "/tmp/wt",
+    changed_files: ["src/a.ts"], diff_patch: "+first version", diff_sha256: "sha-listed", base_sha: "base-listed",
+  };
+  const openReview = async (answers: { diff: unknown[]; review?: unknown[] }) => {
+    const sent: Array<{ command: string; params?: Record<string, unknown> }> = [];
+    vi.spyOn(bridge, "dispatch").mockImplementation((async (_dir: string, req: { command: string; params?: Record<string, unknown> }) => {
+      if (req.command === "ade_task_list") return { ok: true, data: { assignments: [task] } };
+      if (!req.command.startsWith("ade_")) return { ok: true, data: {} };
+      sent.push(req);
+      return req.command === "ade_task_diff" ? answers.diff.shift() : answers.review?.shift();
+    }) as never);
+    const user = userEvent.setup();
+    render(wrap(<AdeProjectBar projectDir="/tmp/p" activeProject={null} refreshToken={0} />));
+    await user.click(await screen.findByRole("button", { name: MESSAGES.zh.v2AdeViewDiffBtn.replace("{files}", "1") }));
+    await waitFor(() => expect(sent.map((r) => r.command)).toEqual(["ade_task_diff"]));
+    return { user, sent };
+  };
+  const diff = (version: string) => ({
+    ok: true,
+    data: { diff_sha256: `sha-${version}`, base_sha: `base-${version}`, diff_patch: `+${version} version`, changed_files: ["src/a.ts"] },
+  });
+
+  it("approves exactly the diff on screen, and only the refreshed one after a stale rejection", async () => {
+    const { user, sent } = await openReview({
+      diff: [diff("second"), diff("third")],
+      review: [
+        { ok: false, error: { code: "ADE_REVIEW_DIFF_STALE", message: "changed" } },
+        { ok: true, data: { merged_files: ["src/a.ts"], failed_ops: [] } },
+      ],
+    });
+    const approve = () => screen.getByRole("button", { name: MESSAGES.zh.v2AdeApproveMergeBtn });
+    await screen.findByText("+second version");
+    await user.click(approve());
+    expect(sent[1]).toMatchObject({ command: "ade_task_review", params: {
+      assignment_id: "asg_1", decision: "approve_merge", expected_diff_sha256: "sha-second", expected_base_sha: "base-second" } });
+    expect((await screen.findByTestId("ade-review-conflict-alert")).textContent).toContain(MESSAGES.zh.adeRevDiffStaleTitle);
+
+    await user.click(screen.getByTestId("ade-conflict-refresh-diff-btn"));
+    await screen.findByText("+third version");
+    expect(screen.queryByTestId("ade-review-conflict-alert")).toBeNull();
+    await user.click(approve());
+    expect(sent.at(-1)).toMatchObject({ params: { expected_diff_sha256: "sha-third", expected_base_sha: "base-third" } });
+  });
+
+  it("says so when the diff cannot be refreshed and keeps the version already on screen", async () => {
+    const { user, sent } = await openReview({
+      diff: [{ ok: false, error: { code: "ADE_ASSIGNMENT_NOT_FOUND", message: "gone" } }],
+      review: [{ ok: false, error: { code: "ADE_REVIEW_DIFF_STALE", message: "changed" } }],
+    });
+    expect((await screen.findByTestId("ade-review-conflict-alert")).textContent).toContain(MESSAGES.zh.adeRevGenericFailedTitle);
+    expect(screen.getByText("+first version")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: MESSAGES.zh.v2AdeApproveMergeBtn }));
+    expect(sent[1].params).toMatchObject({ expected_diff_sha256: "sha-listed", expected_base_sha: "base-listed" });
   });
 });

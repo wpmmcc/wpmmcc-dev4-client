@@ -1185,6 +1185,7 @@ impl CommandBus {
                     | CommandRequest::BackupList
                     | CommandRequest::TemplateTaskExecute { .. }
                     | CommandRequest::AdeTaskExecute { .. }
+                    | CommandRequest::AdeTaskDiff { .. }
                     | CommandRequest::AdeTaskReview { .. }
                     | CommandRequest::MockServicesControl { .. }
                     | CommandRequest::IntegrationVerify { .. }
@@ -1327,6 +1328,14 @@ impl CommandBus {
         project_dir: Option<&Path>,
         req: &CommandRequest,
     ) -> Result<(), CommandError> {
+        if matches!(req, CommandRequest::AdeTaskDiff { .. }) && !matches!(caller, CallerContext::HumanUi) {
+            return Err(CommandError {
+                code: ErrorCode::AuthHumanApprovalRequired,
+                message: "仅桌面审阅界面可刷新任务差异锁".into(),
+                hint: "请在项目任务面板重新审阅差异。".into(),
+                retryable: false,
+            });
+        }
         if matches!(caller, CallerContext::AgentMcp { .. })
             && (!req.is_mcp_exposed() || requires_l3_human_approval(req))
         {
@@ -5775,6 +5784,7 @@ impl CommandBus {
                     | CommandRequest::BackupList
                     | CommandRequest::TemplateTaskExecute { .. }
                     | CommandRequest::AdeTaskExecute { .. }
+                    | CommandRequest::AdeTaskDiff { .. }
                     | CommandRequest::AdeTaskReview { .. }
                     | CommandRequest::MockServicesControl { .. }
                     | CommandRequest::IntegrationVerify { .. }

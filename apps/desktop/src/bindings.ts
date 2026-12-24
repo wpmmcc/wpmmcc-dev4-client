@@ -1271,12 +1271,16 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	assignment_id: string,
 	simulate_quota_failover?: boolean | null,
 	bound_skill_ids?: string[] | null,
+} } | { command: "ade_task_diff"; params: {
+	assignment_id: string,
 } } | { command: "ade_task_review"; params: {
 	assignment_id: string,
 	/**  `approve_merge` | `request_changes` */
 	decision: string,
 	reviewer_note?: string | null,
 	line_comments?: AdeDiffLineComment_Deserialize[],
+	expected_diff_sha256?: string | null,
+	expected_base_sha?: string | null,
 } } | { command: "mock_services_control"; params: {
 	/**  `start` | `stop` | `status` */
 	action: string,
@@ -2309,12 +2313,16 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	assignment_id: string,
 	simulate_quota_failover: boolean | null,
 	bound_skill_ids: string[] | null,
+} } | { command: "ade_task_diff"; params: {
+	assignment_id: string,
 } } | { command: "ade_task_review"; params: {
 	assignment_id: string,
 	/**  `approve_merge` | `request_changes` */
 	decision: string,
 	reviewer_note: string | null,
 	line_comments: AdeDiffLineComment_Serialize[],
+	expected_diff_sha256?: string,
+	expected_base_sha?: string,
 } } | { command: "mock_services_control"; params: {
 	/**  `start` | `stop` | `status` */
 	action: string,

@@ -251,7 +251,7 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
         const res = await dispatch(projectDir, {
           command: "ade_task_diff",
           params: { assignment_id: assignmentId },
-        } as unknown as Parameters<typeof dispatch>[1]);
+        });
         if (res.ok && res.data && typeof res.data === "object") {
           const d = res.data as {
             diff_sha256?: string;
@@ -285,12 +285,14 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
               )
             );
           }
+        } else {
+          setReviewConflict(parseAdeReviewConflict(res.error, lang));
         }
-      } catch {
-        // Fallback silently to existing assignment diff snapshot
+      } catch (err) {
+        setReviewConflict(parseAdeReviewConflict(String(err), lang));
       }
     },
-    [projectDir]
+    [lang, projectDir]
   );
 
   const handleAssign = async () => {
@@ -396,20 +398,17 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
     setReviewConflict(null);
     try {
       const lock = diffLocks[assignmentId];
-      const reviewParams: Record<string, unknown> = {
-        assignment_id: assignmentId,
-        decision,
-        reviewer_note: reviewerNote.trim() || null,
-        line_comments: pendingComments,
-      };
-      if (decision === "approve_merge" && lock) {
-        reviewParams.expected_diff_sha256 = lock.diff_sha256;
-        reviewParams.expected_base_sha = lock.base_sha;
-      }
       const res = await dispatch(projectDir, {
         command: "ade_task_review",
-        params: reviewParams,
-      } as unknown as Parameters<typeof dispatch>[1]);
+        params: {
+          assignment_id: assignmentId,
+          decision,
+          reviewer_note: reviewerNote.trim() || null,
+          line_comments: pendingComments,
+          expected_diff_sha256: decision === "approve_merge" && lock ? lock.diff_sha256 : null,
+          expected_base_sha: decision === "approve_merge" && lock ? lock.base_sha : null,
+        },
+      });
       if (res.ok) {
         const d = (res.data ?? {}) as {
           failed_ops?: string[];

@@ -229,10 +229,24 @@ async fn f03_diff_digest_lock_rejects_post_review_mutation_and_passes_when_match
         .await;
     assert!(submit_res.ok, "submit failed: {:?}", submit_res.error);
 
-    let diff_v1 = bus
-        .handle_ade_task_diff(&aid)
-        .await
-        .expect("handle_ade_task_diff v1");
+    let diff_request = || {
+        serde_json::from_value::<CommandRequest>(json!({
+            "command": "ade_task_diff",
+            "params": {"assignment_id": aid},
+        })).expect("desktop diff request must decode")
+    };
+    for caller in [
+        CallerContext::AgentMcp { session_project_id: None, session_id: "test".into() },
+        CallerContext::LocalCli { interactive_tty: true, ui_nonce: None },
+    ] {
+        let denied = bus.dispatch(&caller, Some(&pdir), diff_request()).await;
+        assert_eq!(denied.error.unwrap().code, ErrorCode::AuthHumanApprovalRequired);
+    }
+    let wrong_project = bus.dispatch(&CallerContext::HumanUi, Some(&tmp.root), diff_request()).await;
+    assert!(!wrong_project.ok);
+    let diff_res = bus.dispatch(&CallerContext::HumanUi, Some(&pdir), diff_request()).await;
+    assert!(diff_res.ok, "desktop diff request failed: {:?}", diff_res.error);
+    let diff_v1 = diff_res.data.unwrap();
     let diff_sha_v1 = diff_v1["diff_sha256"].as_str().unwrap().to_string();
     let base_sha_v1 = diff_v1["base_sha"].as_str().unwrap().to_string();
     assert_eq!(diff_sha_v1.len(), 64);
@@ -253,6 +267,8 @@ async fn f03_diff_digest_lock_rejects_post_review_mutation_and_passes_when_match
                 decision: "approve_merge".into(),
                 reviewer_note: Some("Approving Patch A".into()),
                 line_comments: vec![],
+                expected_diff_sha256: None,
+                expected_base_sha: None,
             },
         )
         .await;
@@ -284,27 +300,38 @@ async fn f03_diff_digest_lock_rejects_post_review_mutation_and_passes_when_match
     assert!(stale_explicit.message.contains("ADE_REVIEW_DIFF_STALE"));
 
     // 3) Re-review updated Patch B via handle_ade_task_diff -> digest changes & lock refreshes
-    let diff_v2 = bus
-        .handle_ade_task_diff(&aid)
-        .await
-        .expect("handle_ade_task_diff v2");
+    let refreshed = bus.dispatch(&CallerContext::HumanUi, Some(&pdir), diff_request()).await;
+    assert!(refreshed.ok, "refresh failed: {:?}", refreshed.error);
+    let diff_v2 = refreshed.data.unwrap();
     let diff_sha_v2 = diff_v2["diff_sha256"].as_str().unwrap().to_string();
     let base_sha_v2 = diff_v2["base_sha"].as_str().unwrap().to_string();
     assert_ne!(diff_sha_v1, diff_sha_v2);
     assert_eq!(base_sha_v1, base_sha_v2);
 
-    // 4) Approve with matching diff + baseline -> MUST succeed with honest local receipt
-    let ok_receipt = bus
-        .handle_ade_task_review_with_lock(
-            &aid,
-            "approve_merge",
-            Some("Reviewed Patch B cleanly"),
-            &[],
-            Some(&diff_sha_v2),
-            Some(&base_sha_v2),
-        )
-        .await
-        .expect("approve_merge with matching digest & baseline must succeed");
+    // Another window may have refreshed the persisted lock since this reviewer opened A.
+    let review = |diff: &str, base: &str| {
+        serde_json::from_value::<CommandRequest>(json!({
+            "command": "ade_task_review",
+            "params": {
+                "assignment_id": aid, "decision": "approve_merge",
+                "expected_diff_sha256": diff, "expected_base_sha": base,
+            }
+        })).unwrap()
+    };
+    for (diff, base, message) in [
+        (&diff_sha_v1, &base_sha_v1, "ADE_REVIEW_DIFF_STALE"),
+        (&diff_sha_v2, &"0".repeat(64), "ADE_MAIN_DIRTY_CONFLICT"),
+    ] {
+        let stale = bus.dispatch(&CallerContext::HumanUi, Some(&pdir), review(diff, base)).await;
+        assert!(!stale.ok);
+        let err = stale.error.unwrap();
+        assert_eq!(err.code, ErrorCode::VersionConflict);
+        assert!(err.message.contains(message));
+        assert_eq!(fs::read_to_string(pdir.join("src/index.ts")).unwrap(), v0_content);
+    }
+    let approved = bus.dispatch(&CallerContext::HumanUi, Some(&pdir), review(&diff_sha_v2, &base_sha_v2)).await;
+    assert!(approved.ok, "matching approval failed: {:?}", approved.error);
+    let ok_receipt = approved.data.unwrap();
 
     assert_eq!(ok_receipt["applied_locally"], json!(true));
     assert_eq!(ok_receipt["remote_merged"], json!(false));

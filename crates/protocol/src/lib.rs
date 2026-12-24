@@ -4504,6 +4504,9 @@ pub enum CommandRequest {
         #[serde(default)]
         bound_skill_ids: Option<Vec<String>>,
     },
+    AdeTaskDiff {
+        assignment_id: String,
+    },
     AdeTaskReview {
         assignment_id: String,
         /// `approve_merge` | `request_changes`
@@ -4512,6 +4515,10 @@ pub enum CommandRequest {
         reviewer_note: Option<String>,
         #[serde(default)]
         line_comments: Vec<AdeDiffLineComment>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_diff_sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_base_sha: Option<String>,
     },
     MockServicesControl {
         /// `start` | `stop` | `status`
@@ -5274,6 +5281,7 @@ const DESC_BACKUP_CREATE: CommandDescriptor = desc("backup.create", PermissionLe
 const DESC_BACKUP_LIST: CommandDescriptor = desc("backup.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.backup_list.v2", "wpmmcc.res.backup_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_TEMPLATE_TASK_EXECUTE: CommandDescriptor = desc("template.task.execute", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.template_task_execute.v2", "wpmmcc.res.template_task_execute.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_ADE_TASK_EXECUTE: CommandDescriptor = desc("ade.task.execute", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.ade_task_execute.v2", "wpmmcc.res.ade_task_execute.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_ADE_TASK_DIFF: CommandDescriptor = desc("ade.task.diff", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.ade_task_diff.v2", "wpmmcc.res.ade_task_diff.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_ONLY);
 const DESC_ADE_TASK_REVIEW: CommandDescriptor = desc("ade.task.review", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.ade_task_review.v2", "wpmmcc.res.ade_task_review.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_MOCK_SERVICES_CONTROL: CommandDescriptor = desc("mock.services.control", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.mock_services_control.v2", "wpmmcc.res.mock_services_status.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_INTEGRATIONS_VERIFY: CommandDescriptor = desc("settings.integrations.verify", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.integrations_verify.v2", "wpmmcc.res.integrations_verify.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
@@ -5539,6 +5547,7 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_BACKUP_LIST,
     DESC_TEMPLATE_TASK_EXECUTE,
     DESC_ADE_TASK_EXECUTE,
+    DESC_ADE_TASK_DIFF,
     DESC_ADE_TASK_REVIEW,
     DESC_MOCK_SERVICES_CONTROL,
     DESC_INTEGRATIONS_VERIFY,
@@ -5807,6 +5816,7 @@ impl CommandRequest {
             Self::BackupList => &DESC_BACKUP_LIST,
             Self::TemplateTaskExecute { .. } => &DESC_TEMPLATE_TASK_EXECUTE,
             Self::AdeTaskExecute { .. } => &DESC_ADE_TASK_EXECUTE,
+            Self::AdeTaskDiff { .. } => &DESC_ADE_TASK_DIFF,
             Self::AdeTaskReview { .. } => &DESC_ADE_TASK_REVIEW,
             Self::MockServicesControl { .. } => &DESC_MOCK_SERVICES_CONTROL,
             Self::IntegrationVerify { .. } => &DESC_INTEGRATIONS_VERIFY,
@@ -6142,6 +6152,7 @@ impl CommandRequest {
             | Self::BackupCreate { .. }
             | Self::TemplateTaskExecute { .. }
             | Self::AdeTaskExecute { .. }
+            | Self::AdeTaskDiff { .. }
             | Self::AdeTaskReview { .. }
             | Self::MockServicesControl { .. }
             | Self::BackupRestore { .. }
@@ -6656,8 +6667,27 @@ mod tests {
     }
 
     #[test]
+    fn ade_review_keeps_the_desktop_snapshot_and_accepts_legacy_requests() {
+        for with_snapshot in [false, true] {
+            let mut request = serde_json::json!({
+                "command": "ade_task_review",
+                "params": {"assignment_id":"a1", "decision":"approve_merge"},
+            });
+            if with_snapshot {
+                request["params"]["expected_diff_sha256"] = "a".repeat(64).into();
+                request["params"]["expected_base_sha"] = "b".repeat(64).into();
+            }
+            let decoded: CommandRequest = serde_json::from_value(request.clone()).unwrap();
+            let encoded = serde_json::to_value(decoded).unwrap();
+            for field in ["expected_diff_sha256", "expected_base_sha"] {
+                assert_eq!(encoded["params"].get(field), request["params"].get(field));
+            }
+        }
+    }
+
+    #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 262);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 263);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -7438,11 +7468,16 @@ mod tests {
                 simulate_quota_failover: None,
                 bound_skill_ids: None,
             },
+            CommandRequest::AdeTaskDiff {
+                assignment_id: "ade_1".into(),
+            },
             CommandRequest::AdeTaskReview {
                 assignment_id: "ade_1".into(),
                 decision: "approve_merge".into(),
                 reviewer_note: None,
                 line_comments: vec![],
+                expected_diff_sha256: None,
+                expected_base_sha: None,
             },
             CommandRequest::MockServicesControl {
                 action: "status".into(),

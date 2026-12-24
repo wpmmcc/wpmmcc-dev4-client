@@ -4289,6 +4289,14 @@ impl CommandBus {
         &self,
         assignment_id: &str,
     ) -> Result<Value, CommandError> {
+        self.ade_task_diff_for_project(assignment_id, None).await
+    }
+
+    pub(crate) async fn ade_task_diff_for_project(
+        &self,
+        assignment_id: &str,
+        project_dir: Option<&Path>,
+    ) -> Result<Value, CommandError> {
         let store_dir = self.v2_store_dir_pub()?;
         let ade_tasks_file = store_dir.join("ade-assignments.json");
         let assignments: Vec<AdeTaskAssignment> = if ade_tasks_file.is_file() {
@@ -4302,6 +4310,12 @@ impl CommandBus {
             .find(|a| a.assignment_id == assignment_id.trim())
             .ok_or_else(|| bad_req(format!("未找到 ADE 任务指派单: {assignment_id}")))?;
         let pdir = PathBuf::from(&rec.project_dir);
+        if let Some(dir) = project_dir {
+            let requested = dir.canonicalize().map_err(|_| bad_req("审阅项目目录无效"))?;
+            if rec.scope_kind != "project" || pdir.canonicalize().as_ref().ok() != Some(&requested) {
+                return Err(bad_req("任务不属于当前审阅项目"));
+            }
+        }
         let wt_dir = rec
             .worktree_path
             .as_deref()
@@ -6842,6 +6856,8 @@ mod tests {
                 CommandRequest::AdeTaskReview {
                     assignment_id: aid.clone(),
                     decision: "request_changes".into(),
+                    expected_diff_sha256: None,
+                    expected_base_sha: None,
                     reviewer_note: Some("Handle NaN/Infinity explicitly on line 4".into()),
                     line_comments: vec![AdeDiffLineComment {
                         file_path: "src/index.ts".into(),
@@ -6888,6 +6904,8 @@ mod tests {
                 CommandRequest::AdeTaskReview {
                     assignment_id: aid.clone(),
                     decision: "approve_merge".into(),
+                    expected_diff_sha256: None,
+                    expected_base_sha: None,
                     reviewer_note: Some("LGTM, ship it!".into()),
                     line_comments: vec![],
                 },
@@ -7070,6 +7088,8 @@ mod tests {
                 CommandRequest::AdeTaskReview {
                     assignment_id: aid,
                     decision: "approve_merge".into(),
+                    expected_diff_sha256: None,
+                    expected_base_sha: None,
                     reviewer_note: Some("Verified real agy diff and node --test".into()),
                     line_comments: vec![],
                 },
@@ -7288,6 +7308,8 @@ mod tests {
                         CommandRequest::AdeTaskReview {
                             assignment_id: aid.clone(),
                             decision: "request_changes".into(),
+                            expected_diff_sha256: None,
+                            expected_base_sha: None,
                             reviewer_note: Some("Add a brief comment `// sum returns a + b` above return a + b.".into()),
                             line_comments: vec![],
                         },
@@ -7315,6 +7337,8 @@ mod tests {
                     CommandRequest::AdeTaskReview {
                         assignment_id: aid,
                         decision: "approve_merge".into(),
+                        expected_diff_sha256: None,
+                        expected_base_sha: None,
                         reviewer_note: Some(format!("Verified real {agent_id} diff and node --test")),
                         line_comments: vec![],
                     },

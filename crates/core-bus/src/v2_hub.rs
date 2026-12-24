@@ -2600,6 +2600,7 @@ impl CommandBus {
                 | CommandRequest::BackupList
                 | CommandRequest::TemplateTaskExecute { .. }
                 | CommandRequest::AdeTaskExecute { .. }
+                | CommandRequest::AdeTaskDiff { .. }
                 | CommandRequest::AdeTaskReview { .. }
                 | CommandRequest::TaskAgentLaunch { .. }
                 | CommandRequest::AdeTaskClaim { .. }
@@ -4994,17 +4995,26 @@ impl CommandBus {
                 )
                 .await
             }
+            CommandRequest::AdeTaskDiff { assignment_id } => {
+                self.enforce_v2_active_workspace_auth(caller, FadeAction::ProjectDevWrite, None)?;
+                let dir = project_dir.ok_or_else(|| bad_req("审阅差异需要指定项目目录"))?;
+                self.ade_task_diff_for_project(assignment_id, Some(dir)).await
+            }
             CommandRequest::AdeTaskReview {
                 assignment_id,
                 decision,
                 reviewer_note,
                 line_comments,
+                expected_diff_sha256,
+                expected_base_sha,
             } => {
-                self.handle_ade_task_review(
+                self.handle_ade_task_review_with_lock(
                     assignment_id,
                     decision,
                     reviewer_note.as_deref(),
                     line_comments,
+                    expected_diff_sha256.as_deref(),
+                    expected_base_sha.as_deref(),
                 )
                 .await
             }
