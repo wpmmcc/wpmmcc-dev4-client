@@ -104,7 +104,19 @@ pub struct ManagedContainerRecord {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+/// Environment variable requirement specification for official catalog entries (Stage 4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CatalogEnvVarSpec {
+    pub name: String,
+    #[serde(default = "default_true_bool")]
+    pub required: bool,
+    #[serde(default = "default_true_bool")]
+    pub secret: bool,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct OssCatalogItem {
     pub id: u64,
     #[serde(default)]
@@ -143,6 +155,22 @@ pub struct OssCatalogItem {
     pub health_path: String,
     #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub title_en: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub description_md: String,
+    #[serde(default)]
+    pub docs_url: String,
+    #[serde(default)]
+    pub install_hint: String,
+    #[serde(default)]
+    pub min_ram_gb: u32,
+    #[serde(default)]
+    pub env_specs: Vec<CatalogEnvVarSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
@@ -239,7 +267,7 @@ where
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct SkillCatalogItem {
     pub id: String,
     pub slug: String,
@@ -282,6 +310,29 @@ pub struct SkillCatalogItem {
     pub default_args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_manifest_json: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub title_en: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub description_md: String,
+    #[serde(default)]
+    pub docs_url: String,
+    #[serde(default)]
+    pub publisher_type: String,
+    #[serde(default)]
+    pub runtime: String,
+    #[serde(default)]
+    pub auth_kind: String,
+    #[serde(default)]
+    pub access: String,
+    #[serde(default)]
+    pub env_specs: Vec<CatalogEnvVarSpec>,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
+    #[specta(type = Vec<String>)]
+    pub tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
@@ -791,7 +842,7 @@ pub struct DeployContinuationSettingsDto {
 // ============================================================================
 
 /// Single Industry Solution entry curated on Cloud API & signed in official catalog snapshot (Decision #4, #5).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct IndustrySolutionItem {
     pub solution_id: String,
     pub slug: String,
@@ -810,6 +861,14 @@ pub struct IndustrySolutionItem {
     pub updated_by: String,
     #[serde(default)]
     pub updated_at: String,
+    #[serde(default)]
+    pub title_en: String,
+    #[serde(default)]
+    pub description_md: String,
+    #[serde(default)]
+    pub min_ram_gb: u32,
+    #[serde(default)]
+    pub env_specs: Vec<CatalogEnvVarSpec>,
 }
 
 /// Paginated or full list response for `catalog.industry_solutions.list` / `GET /v1/catalog/industry-solutions`.
@@ -971,6 +1030,54 @@ pub struct McpPlatformCatalogItem {
     pub container_env_keys: Vec<String>,
     #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub title_en: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub description_md: String,
+    #[serde(default)]
+    pub docs_url: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
+    #[specta(type = Vec<String>)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub env_specs: Vec<CatalogEnvVarSpec>,
+    #[serde(default = "default_true_bool")]
+    pub container_image_verified: bool,
+}
+
+impl Default for McpPlatformCatalogItem {
+    fn default() -> Self {
+        Self {
+            platform_id: String::new(),
+            region: String::new(),
+            display_name: String::new(),
+            transport_priority: String::new(),
+            remote_mcp_url: None,
+            oauth_pkce_supported: false,
+            container_image: None,
+            auth_kind: String::new(),
+            capabilities: Vec::new(),
+            category: String::new(),
+            oauth_authorize_url: None,
+            oauth_token_url: None,
+            oauth_scopes: Vec::new(),
+            oauth_client_id: None,
+            container_env_keys: Vec::new(),
+            status: String::new(),
+            title: String::new(),
+            title_en: String::new(),
+            summary: String::new(),
+            description_md: String::new(),
+            docs_url: String::new(),
+            tags: Vec::new(),
+            env_specs: Vec::new(),
+            container_image_verified: true,
+        }
+    }
 }
 
 /// Response for `mcp.platforms.list` / `GET /v1/catalog/mcp-connectors`.
@@ -996,7 +1103,7 @@ pub struct OAuthPkceStartResp {
 }
 
 /// Connect or register a `DataConnection` app (`data_connection.connect`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct DataConnectionConnectReq {
     pub workspace_id: String,
     pub platform_id: String,
@@ -1024,6 +1131,10 @@ pub struct DataConnectionConnectReq {
     /// `"read_only"` | `"read_write"`
     #[serde(default)]
     pub granted_scopes: Option<String>,
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
+    #[serde(default)]
+    pub oauth_authorize_url: Option<String>,
 }
 
 /// Grant a connected `DataConnection` app to an Agent, Project, or Workflow (`data_connection.grant`).
@@ -1919,7 +2030,7 @@ pub struct CatalogTaxonomyBundle {
 }
 
 /// Curated workflow template item served by official catalog and instantiated into workspaces.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct WorkflowTemplateItem {
     pub template_id: String,
     pub slug: String,
@@ -1941,6 +2052,13 @@ pub struct WorkflowTemplateItem {
     pub status: String,
     #[serde(default)]
     pub updated_at: String,
+    #[serde(default)]
+    pub title_en: String,
+    #[serde(default)]
+    pub description_md: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
+    #[specta(type = Vec<String>)]
+    pub required_bindings: Vec<String>,
 }
 
 /// List response for `workflow.templates.list` / `GET /v1/catalog/workflow-templates`.
@@ -2216,6 +2334,7 @@ mod tests {
             version: "1.0.0".into(),
             updated_by: "admin".into(),
             updated_at: "2026-12-19T00:00:00Z".into(),
+            ..Default::default()
         };
         let sol_round: IndustrySolutionItem =
             serde_json::from_str(&serde_json::to_string(&sol).unwrap()).unwrap();
@@ -2384,6 +2503,7 @@ mod tests {
                 sha256: "abc".into(),
                 status: "active".into(),
                 updated_at: "2026-12-25T00:00:00Z".into(),
+                ..Default::default()
             }],
             sync_source: "cache".into(),
         };
@@ -2514,5 +2634,271 @@ mod tests {
         .unwrap();
         assert_eq!(with_csv.tags, vec!["mcp", "git", "devops"]);
         assert_eq!(with_csv.required_env_keys, vec!["API_KEY"]);
+    }
+
+    #[test]
+    fn stage4_catalog_guidance_and_oauth_dtos_preserve_v3_compat_and_full_roundtrip() {
+        // 1. Backward-compatible deserialization of old v3 JSON without Stage 4 fields
+        let old_oss: OssCatalogItem = serde_json::from_str(
+            r#"{
+                "id": 101,
+                "cat": "AI",
+                "sub": "RAG",
+                "name": "dify",
+                "url": "https://github.com/langgenius/dify"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(old_oss.title, "");
+        assert_eq!(old_oss.title_en, "");
+        assert_eq!(old_oss.summary, "");
+        assert_eq!(old_oss.description_md, "");
+        assert_eq!(old_oss.docs_url, "");
+        assert_eq!(old_oss.install_hint, "");
+        assert_eq!(old_oss.min_ram_gb, 0);
+        assert!(old_oss.env_specs.is_empty());
+
+        let old_skill: SkillCatalogItem = serde_json::from_str(
+            r#"{
+                "id": "sk_v3",
+                "slug": "v3-skill",
+                "name": "V3 Skill",
+                "kind": "skill_md",
+                "source_tier": "official_vendor",
+                "category_id": "ai-agents",
+                "category_name": "AI",
+                "publisher": "WPMMCC",
+                "url": "https://example.invalid/SKILL.md",
+                "description": "v3",
+                "install_cmd": "SKILL.md"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(old_skill.title, "");
+        assert_eq!(old_skill.publisher_type, "");
+        assert_eq!(old_skill.runtime, "");
+        assert_eq!(old_skill.auth_kind, "");
+        assert_eq!(old_skill.access, "");
+        assert!(old_skill.env_specs.is_empty());
+        assert!(old_skill.tools.is_empty());
+
+        let old_mcp: McpPlatformCatalogItem = serde_json::from_str(
+            r#"{
+                "platform_id": "github",
+                "region": "global",
+                "display_name": "GitHub",
+                "transport_priority": "official_remote_http",
+                "oauth_pkce_supported": true,
+                "auth_kind": "oauth2_pkce"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(old_mcp.title, "");
+        assert_eq!(old_mcp.docs_url, "");
+        assert!(old_mcp.tags.is_empty());
+        assert!(old_mcp.env_specs.is_empty());
+        assert!(old_mcp.container_image_verified);
+
+        let old_sol: IndustrySolutionItem = serde_json::from_str(
+            r#"{
+                "solution_id": "sol_1",
+                "slug": "retail",
+                "industry_key": "retail",
+                "name": "Retail Suite",
+                "summary": "v3 summary",
+                "status": "active",
+                "version": "1.0.0"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(old_sol.title_en, "");
+        assert_eq!(old_sol.description_md, "");
+        assert_eq!(old_sol.min_ram_gb, 0);
+        assert!(old_sol.env_specs.is_empty());
+
+        let old_wf: WorkflowTemplateItem = serde_json::from_str(
+            r#"{
+                "template_id": "wft_v3",
+                "slug": "standup",
+                "name": "Standup",
+                "primary_category": "collab-office",
+                "workflow_json": "{}"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(old_wf.title_en, "");
+        assert_eq!(old_wf.description_md, "");
+        assert!(old_wf.required_bindings.is_empty());
+
+        let old_dc: DataConnectionConnectReq = serde_json::from_str(
+            r#"{
+                "workspace_id": "personal",
+                "platform_id": "feishu",
+                "app_name": "Feishu",
+                "transport_kind": "official_remote_http",
+                "auth_mode": "oauth2_pkce"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(old_dc.oauth_client_id, None);
+        assert_eq!(old_dc.oauth_authorize_url, None);
+
+        // 2. CatalogEnvVarSpec default booleans (required=true, secret=true)
+        let minimal_env: CatalogEnvVarSpec =
+            serde_json::from_str(r#"{"name":"OPENAI_API_KEY"}"#).unwrap();
+        assert_eq!(minimal_env.name, "OPENAI_API_KEY");
+        assert!(minimal_env.required);
+        assert!(minimal_env.secret);
+        assert_eq!(minimal_env.description, "");
+
+        // 3. Full deserialization with both CSV strings and JSON arrays
+        let full_oss: OssCatalogItem = serde_json::from_value(serde_json::json!({
+            "id": 202,
+            "cat": "AI",
+            "sub": "Agent",
+            "name": "dify",
+            "url": "https://github.com/langgenius/dify",
+            "title": "Dify 智能体平台",
+            "title_en": "Dify Agent Platform",
+            "summary": "Visual LLM workflow studio",
+            "description_md": "# Dify\nSelf-hosted LLM app platform.",
+            "docs_url": "https://docs.dify.ai",
+            "install_hint": "docker compose up -d",
+            "min_ram_gb": 4,
+            "env_specs": [
+                {"name": "SECRET_KEY", "required": true, "secret": true, "description": "App signing key"},
+                {"name": "APP_URL", "required": false, "secret": false, "description": "Public base URL"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(full_oss.min_ram_gb, 4);
+        assert_eq!(full_oss.env_specs.len(), 2);
+        assert!(!full_oss.env_specs[1].required);
+        assert!(!full_oss.env_specs[1].secret);
+
+        let full_skill_csv: SkillCatalogItem = serde_json::from_value(serde_json::json!({
+            "id": "sk_full",
+            "slug": "github-mcp",
+            "name": "GitHub MCP",
+            "kind": "mcp_stdio",
+            "source_tier": "official_vendor",
+            "category_id": "automation-ops",
+            "category_name": "DevOps",
+            "publisher": "GitHub",
+            "url": "https://github.com/github/github-mcp-server",
+            "description": "GitHub tools",
+            "install_cmd": "npx -y @modelcontextprotocol/server-github",
+            "title": "GitHub 官方 MCP",
+            "title_en": "Official GitHub MCP",
+            "summary": "Read/write repos and PRs",
+            "description_md": "## Tools\nManage issues and pull requests.",
+            "docs_url": "https://docs.github.com",
+            "publisher_type": "vendor_official",
+            "runtime": "npx",
+            "auth_kind": "bearer_token",
+            "access": "read_write",
+            "env_specs": [{"name": "GITHUB_PERSONAL_ACCESS_TOKEN"}],
+            "tools": "create_issue, list_pull_requests, search_code"
+        }))
+        .unwrap();
+        assert_eq!(
+            full_skill_csv.tools,
+            vec!["create_issue", "list_pull_requests", "search_code"]
+        );
+        assert_eq!(full_skill_csv.publisher_type, "vendor_official");
+        assert_eq!(full_skill_csv.env_specs[0].name, "GITHUB_PERSONAL_ACCESS_TOKEN");
+        assert!(full_skill_csv.env_specs[0].required);
+
+        let full_mcp_arr: McpPlatformCatalogItem = serde_json::from_value(serde_json::json!({
+            "platform_id": "feishu",
+            "region": "cn",
+            "display_name": "飞书",
+            "transport_priority": "official_remote_http",
+            "oauth_pkce_supported": true,
+            "auth_kind": "oauth2_pkce",
+            "title": "飞书开放平台连接器",
+            "title_en": "Feishu Connector",
+            "summary": "Docs, IM & Calendar",
+            "description_md": "Connect Feishu via OAuth2 PKCE.",
+            "docs_url": "https://open.feishu.cn",
+            "tags": ["feishu", "im", "docs"],
+            "env_specs": [{"name": "FEISHU_APP_ID", "secret": false}],
+            "container_image_verified": false
+        }))
+        .unwrap();
+        assert_eq!(full_mcp_arr.tags, vec!["feishu", "im", "docs"]);
+        assert!(!full_mcp_arr.container_image_verified);
+        assert!(!full_mcp_arr.env_specs[0].secret);
+
+        let full_mcp_csv: McpPlatformCatalogItem = serde_json::from_value(serde_json::json!({
+            "platform_id": "slack",
+            "region": "global",
+            "display_name": "Slack",
+            "transport_priority": "official_remote_http",
+            "oauth_pkce_supported": true,
+            "auth_kind": "oauth2_pkce",
+            "tags": "slack, im, notifications"
+        }))
+        .unwrap();
+        assert_eq!(full_mcp_csv.tags, vec!["slack", "im", "notifications"]);
+        assert!(full_mcp_csv.container_image_verified);
+
+        let full_sol: IndustrySolutionItem = serde_json::from_value(serde_json::json!({
+            "solution_id": "sol_full",
+            "slug": "ai-support",
+            "industry_key": "support",
+            "name": "AI 客服套件",
+            "summary": "Helpdesk + RAG",
+            "status": "active",
+            "version": "1.1.0",
+            "title_en": "AI Support Suite",
+            "description_md": "# AI Support",
+            "min_ram_gb": 8,
+            "env_specs": [{"name": "LLM_API_KEY"}]
+        }))
+        .unwrap();
+        assert_eq!(full_sol.title_en, "AI Support Suite");
+        assert_eq!(full_sol.min_ram_gb, 8);
+        assert_eq!(full_sol.env_specs.len(), 1);
+
+        let full_wf_csv: WorkflowTemplateItem = serde_json::from_value(serde_json::json!({
+            "template_id": "wft_full",
+            "slug": "pr-triage",
+            "name": "PR 自动分诊",
+            "primary_category": "automation-ops",
+            "workflow_json": "{\"nodes\":[]}",
+            "title_en": "PR Auto-Triage",
+            "description_md": "Triages incoming PRs.",
+            "required_bindings": "github, feishu"
+        }))
+        .unwrap();
+        assert_eq!(full_wf_csv.required_bindings, vec!["github", "feishu"]);
+
+        let full_wf_arr: WorkflowTemplateItem = serde_json::from_value(serde_json::json!({
+            "template_id": "wft_arr",
+            "slug": "daily-digest",
+            "name": "Daily Digest",
+            "primary_category": "collab-office",
+            "workflow_json": "{\"nodes\":[]}",
+            "required_bindings": ["slack", "notion"]
+        }))
+        .unwrap();
+        assert_eq!(full_wf_arr.required_bindings, vec!["slack", "notion"]);
+
+        let full_dc: DataConnectionConnectReq = serde_json::from_value(serde_json::json!({
+            "workspace_id": "personal",
+            "platform_id": "github",
+            "app_name": "GitHub",
+            "transport_kind": "official_remote_http",
+            "auth_mode": "oauth2_pkce",
+            "oauth_client_id": "Ov23liTestClient",
+            "oauth_authorize_url": "https://github.com/login/oauth/authorize"
+        }))
+        .unwrap();
+        assert_eq!(full_dc.oauth_client_id.as_deref(), Some("Ov23liTestClient"));
+        assert_eq!(
+            full_dc.oauth_authorize_url.as_deref(),
+            Some("https://github.com/login/oauth/authorize")
+        );
     }
 }

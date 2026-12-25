@@ -14,6 +14,8 @@ export const commands = {
 	cancelOperation: (operationId: string, options?: InvokeOptions) => __TAURI_INVOKE<OperationRecord_Serialize>("cancel_operation", { operationId }, options),
 	runHardwareDoctor: (options?: InvokeOptions) => __TAURI_INVOKE<HardwareDoctorResponse_Serialize>("run_hardware_doctor", undefined, options),
 	dispatchCommand: (projectDir: string | null, request: CommandRequest_Deserialize, idempotencyKey: string | null, options?: InvokeOptions) => __TAURI_INVOKE<DynamicCommandResponse_Serialize>("dispatch_command", { projectDir, request, idempotencyKey }, options),
+	dataConnectionGrantsList: (workspaceId: string | null, appId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<DynamicCommandResponse_Serialize>("data_connection_grants_list", { workspaceId, appId }, options),
+	dataConnectionGrantRevoke: (workspaceId: string | null, grantId: string, options?: InvokeOptions) => __TAURI_INVOKE<DynamicCommandResponse_Serialize>("data_connection_grant_revoke", { workspaceId, grantId }, options),
 	listRunTargets: (projectDir: string, options?: InvokeOptions) => __TAURI_INVOKE<RunTargetDef_Serialize[]>("list_run_targets", { projectDir }, options),
 	listWorkspaceServices: (projectDir: string, options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceServiceBrief_Serialize[]>("list_workspace_services", { projectDir }, options),
 	pickDirectory: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_directory", undefined, options),
@@ -457,6 +459,25 @@ export type CapabilityResources_Serialize = {
 	cpus: string,
 	min_host_ram_mb: number,
 	min_vram_mb: number | null,
+};
+
+/**  Environment variable requirement specification for official catalog entries (Stage 4). */
+export type CatalogEnvVarSpec = CatalogEnvVarSpec_Serialize | CatalogEnvVarSpec_Deserialize;
+
+/**  Environment variable requirement specification for official catalog entries (Stage 4). */
+export type CatalogEnvVarSpec_Deserialize = {
+	name: string,
+	required?: boolean,
+	secret?: boolean,
+	description?: string,
+};
+
+/**  Environment variable requirement specification for official catalog entries (Stage 4). */
+export type CatalogEnvVarSpec_Serialize = {
+	name: string,
+	required: boolean,
+	secret: boolean,
+	description: string,
 };
 
 /**  Complete catalog taxonomy bundle signed inside official catalog v3 snapshots. */
@@ -1508,6 +1529,12 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	req: DataConnectionConnectReq_Deserialize,
 } } | { command: "data_connection_grant"; params: {
 	req: DataConnectionGrantReq_Deserialize,
+} } | { command: "data_connection_grants_list"; params: {
+	workspace_id?: string | null,
+	app_id?: string | null,
+} } | { command: "data_connection_grant_revoke"; params: {
+	workspace_id?: string | null,
+	grant_id: string,
 } } | { command: "simulation_mode_get" } | { command: "simulation_mode_set"; params: {
 	enabled: boolean,
 	mock_service_url?: string | null,
@@ -2583,6 +2610,12 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	req: DataConnectionConnectReq_Serialize,
 } } | { command: "data_connection_grant"; params: {
 	req: DataConnectionGrantReq_Serialize,
+} } | { command: "data_connection_grants_list"; params: {
+	workspace_id: string | null,
+	app_id: string | null,
+} } | { command: "data_connection_grant_revoke"; params: {
+	workspace_id: string | null,
+	grant_id: string,
 } } | { command: "simulation_mode_get" } | { command: "simulation_mode_set"; params: {
 	enabled: boolean,
 	mock_service_url: string | null,
@@ -2839,6 +2872,8 @@ export type DataConnectionConnectReq_Deserialize = {
 	org_connection_id?: string | null,
 	/**  `"read_only"` | `"read_write"` */
 	granted_scopes?: string | null,
+	oauth_client_id?: string | null,
+	oauth_authorize_url?: string | null,
 };
 
 /**  Connect or register a `DataConnection` app (`data_connection.connect`). */
@@ -2860,6 +2895,39 @@ export type DataConnectionConnectReq_Serialize = {
 	org_connection_id: string | null,
 	/**  `"read_only"` | `"read_write"` */
 	granted_scopes: string | null,
+	oauth_client_id: string | null,
+	oauth_authorize_url: string | null,
+};
+
+/**  Persisted grant binding a `DataConnection` app to an Agent, Project, or Workflow. */
+export type DataConnectionGrantRecord = DataConnectionGrantRecord_Serialize | DataConnectionGrantRecord_Deserialize;
+
+/**  Persisted grant binding a `DataConnection` app to an Agent, Project, or Workflow. */
+export type DataConnectionGrantRecord_Deserialize = {
+	grant_id: string,
+	workspace_id: string,
+	app_id: string,
+	/**  `"agent"` | `"project"` | `"workflow"` */
+	subject_type: string,
+	subject_id: string,
+	/**  `"read_only"` | `"read_write"` */
+	access_mode: string,
+	allowed_tools?: string[],
+	updated_at: string,
+};
+
+/**  Persisted grant binding a `DataConnection` app to an Agent, Project, or Workflow. */
+export type DataConnectionGrantRecord_Serialize = {
+	grant_id: string,
+	workspace_id: string,
+	app_id: string,
+	/**  `"agent"` | `"project"` | `"workflow"` */
+	subject_type: string,
+	subject_id: string,
+	/**  `"read_only"` | `"read_write"` */
+	access_mode: string,
+	allowed_tools: string[],
+	updated_at: string,
 };
 
 /**  Grant a connected `DataConnection` app to an Agent, Project, or Workflow (`data_connection.grant`). */
@@ -5572,6 +5640,9 @@ export type WorkflowTemplateItem_Deserialize = {
 	sha256?: string,
 	status?: string,
 	updated_at?: string,
+	title_en?: string,
+	description_md?: string,
+	required_bindings?: string[],
 };
 
 /**  Curated workflow template item served by official catalog and instantiated into workspaces. */
@@ -5588,6 +5659,9 @@ export type WorkflowTemplateItem_Serialize = {
 	sha256: string,
 	status: string,
 	updated_at: string,
+	title_en: string,
+	description_md: string,
+	required_bindings: string[],
 };
 
 /**  List response for `workflow.templates.list` / `GET /v1/catalog/workflow-templates`. */

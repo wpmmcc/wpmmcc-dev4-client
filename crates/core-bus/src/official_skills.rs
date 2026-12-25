@@ -459,6 +459,54 @@ mod r15_lifecycle {
         }
     }
 
+    pub(super) fn inject_postgres_url_arg_if_needed(
+        item_id: &str,
+        slug: &str,
+        cmd_args: &mut Vec<String>,
+        env_vars: &BTreeMap<String, String>,
+    ) -> Result<(), CommandError> {
+        let is_postgres_mcp = item_id.eq_ignore_ascii_case("mcp_official_postgres")
+            || slug.to_ascii_lowercase().contains("postgres")
+            || cmd_args
+                .iter()
+                .any(|a| a.to_ascii_lowercase().contains("server-postgres"));
+        if !is_postgres_mcp {
+            return Ok(());
+        }
+        let Some(pg_url) = env_vars
+            .get("POSTGRES_URL")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(());
+        };
+        if has_forbidden_shell_metacharacters(pg_url) {
+            return Err(ext_err(
+                ErrorCode::GuardrailSecretDetected,
+                "POSTGRES_URL 包含非法 Shell 元字符，已拦截挂载",
+                "请提供合法的 postgres:// 或 postgresql:// 连接串。",
+            ));
+        }
+        let mut replaced_placeholder = false;
+        for arg in cmd_args.iter_mut() {
+            if arg == "postgresql://localhost/mydb" || arg == "postgres://localhost/mydb" {
+                *arg = pg_url.to_string();
+                replaced_placeholder = true;
+            }
+        }
+        if !replaced_placeholder {
+            let has_uri_arg = cmd_args.iter().any(|a| {
+                let l = a.trim().to_ascii_lowercase();
+                l.starts_with("postgres://") || l.starts_with("postgresql://")
+            });
+            if !has_uri_arg {
+                cmd_args.push(pg_url.to_string());
+            }
+        }
+        Ok(())
+    }
+
     fn workspace_partition_file_path(bus: &CommandBus, workspace_id: &str) -> PathBuf {
         let safe: String = workspace_id
             .chars()
@@ -1005,6 +1053,7 @@ mod r15_lifecycle {
                     required_env_keys: Vec::new(),
                     default_args: Vec::new(),
                     plugin_manifest_json: None,
+                    ..Default::default()
                 }
             });
         if item.url.trim().is_empty() && inline_content_override.is_some_and(|s| !s.trim().is_empty()) {
@@ -1273,6 +1322,12 @@ mod r15_lifecycle {
                                 cmd_args.extend(item.default_args.iter().cloned());
                             }
                             cmd_args.extend(extra_args.iter().cloned());
+                            inject_postgres_url_arg_if_needed(
+                                &item.id,
+                                &safe_slug,
+                                &mut cmd_args,
+                                env_vars,
+                            )?;
                             let spec = McpExtensionSpec {
                                 transport: "stdio".to_string(),
                                 command: Some(cmd_bin.clone()),
@@ -2498,6 +2553,12 @@ mod r15_lifecycle {
             }
             let (cmd_bin, mut parsed_args) = parse_mcp_stdio_command(cmd_or_url, &safe_slug)?;
             parsed_args.extend(req.args.iter().cloned());
+            inject_postgres_url_arg_if_needed(
+                &safe_slug,
+                &safe_slug,
+                &mut parsed_args,
+                &req.env_vars,
+            )?;
             let spec = McpExtensionSpec {
                 transport: "stdio".to_string(),
                 command: Some(cmd_bin),
@@ -2823,6 +2884,7 @@ mod tests {
             required_env_keys: Vec::new(),
             default_args: Vec::new(),
             plugin_manifest_json: None,
+            ..Default::default()
         };
         let html_res = resolve_verified_extension_payload(&html_item, "skill_md", None, &tmp).await;
         assert!(html_res.is_err(), "HTML error page MUST fail closed");
@@ -3011,6 +3073,7 @@ mod tests {
             required_env_keys: vec![],
             default_args: vec![],
             plugin_manifest_json: None,
+            ..Default::default()
         };
         let tmp = std::env::temp_dir().join(format!("wpmmcc-w2-ext-{}", Uuid::new_v4().simple()));
         let home = tmp.join("home");
@@ -3173,5 +3236,63 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn postgres_mcp_injects_postgres_url_into_stdio_args_cleanly() {
+        let mut args = vec!["-y".to_string(), "@modelcontextprotocol/server-postgres".to_string()];
+        let env = BTreeMap::from([(
+            "POSTGRES_URL".to_string(),
+            "postgresql://alice:secret@db.internal:5432/prod".to_string(),
+        )]);
+        r15_lifecycle::inject_postgres_url_arg_if_needed(
+            "mcp_official_postgres",
+            "postgres-mcp",
+            &mut args,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "-y",
+                "@modelcontextprotocol/server-postgres",
+                "postgresql://alice:secret@db.internal:5432/prod"
+            ]
+        );
+
+        // Replaces hardcoded placeholder `postgresql://localhost/mydb` when POSTGRES_URL supplied
+        let mut ph_args = vec![
+            "-y".to_string(),
+            "@modelcontextprotocol/server-postgres".to_string(),
+            "postgresql://localhost/mydb".to_string(),
+        ];
+        r15_lifecycle::inject_postgres_url_arg_if_needed(
+            "mcp_official_postgres",
+            "postgres-mcp",
+            &mut ph_args,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            ph_args[2],
+            "postgresql://alice:secret@db.internal:5432/prod"
+        );
+
+        // Rejects shell metacharacters fail-closed
+        let bad_env = BTreeMap::from([(
+            "POSTGRES_URL".to_string(),
+            "postgresql://localhost/db; rm -rf /".to_string(),
+        )]);
+        let mut bad_args = vec!["-y".to_string(), "@modelcontextprotocol/server-postgres".to_string()];
+        assert!(
+            r15_lifecycle::inject_postgres_url_arg_if_needed(
+                "mcp_official_postgres",
+                "postgres-mcp",
+                &mut bad_args,
+                &bad_env,
+            )
+            .is_err()
+        );
     }
 }

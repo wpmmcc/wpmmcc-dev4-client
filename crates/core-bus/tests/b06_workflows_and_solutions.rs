@@ -346,6 +346,7 @@ async fn b06_pure_no_agent_workflow_revisions_cancel_idempotency_resume_paginati
                     target_host_id: None,
                     container_image: None,
                     org_connection_id: None,
+                    ..Default::default()
                 },
             },
         )
@@ -1078,6 +1079,7 @@ async fn b06_industry_solution_no_agent_revision_preservation_and_honest_status(
             version: "1.0.0".into(),
             updated_by: "admin".into(),
             updated_at: "2026-12-20T00:00:00Z".into(),
+            ..Default::default()
         },
         IndustrySolutionItem {
             solution_id: "sol_b06_complete_wf".into(),
@@ -1094,6 +1096,7 @@ async fn b06_industry_solution_no_agent_revision_preservation_and_honest_status(
             version: "1.0.0".into(),
             updated_by: "admin".into(),
             updated_at: "2026-12-20T00:00:00Z".into(),
+            ..Default::default()
         },
     ];
 

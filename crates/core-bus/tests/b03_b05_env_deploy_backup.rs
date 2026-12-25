@@ -1048,12 +1048,13 @@ async fn spawn_mock_org_viewer_server(org_instance_id: &str, org_id: &str) -> St
 }
 
 async fn spawn_mock_webdav_server() -> String {
-    let blobs: Arc<StdMutex<HashMap<String, Vec<u8>>>> = Arc::new(StdMutex::new(HashMap::new()));
+    type WebdavBlobStore = Arc<StdMutex<HashMap<String, Vec<u8>>>>;
+    let blobs: WebdavBlobStore = Arc::new(StdMutex::new(HashMap::new()));
     let router = Router::new()
         .route(
             "/dav/{*key}",
             put(
-                |State(st): State<Arc<StdMutex<HashMap<String, Vec<u8>>>>>,
+                |State(st): State<WebdavBlobStore>,
                  AxumPath(key): AxumPath<String>,
                  bytes: Bytes| async move {
                     st.lock().unwrap().insert(key, bytes.to_vec());
@@ -1061,7 +1062,7 @@ async fn spawn_mock_webdav_server() -> String {
                 },
             )
             .get(
-                |State(st): State<Arc<StdMutex<HashMap<String, Vec<u8>>>>>,
+                |State(st): State<WebdavBlobStore>,
                  AxumPath(key): AxumPath<String>| async move {
                     match st.lock().unwrap().get(&key).cloned() {
                         Some(b) => (StatusCode::OK, b).into_response(),

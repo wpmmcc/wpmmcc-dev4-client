@@ -14,10 +14,10 @@ use uuid::Uuid;
 use wpmmcc_env_providers::redact_secrets;
 use wpmmcc_pm_engine::fs_atomic::{AtomicWriteOptions, SymlinkPolicy, atomic_write_bytes_with_options};
 use wpmmcc_protocol::{
-    AppDataConnectionSpec, CommandError, CommandRequest, DataConnectionConnectReq,
-    DataConnectionGrantRecord, DataConnectionGrantReq, DataConnectionInvokeResult,
-    DataConnectionTestResult, ErrorCode, FadeAction, FadeAppType, FadeApplication,
-    FadeAssetEnvelope, FadeAssetType, FadeWorkspaceType, McpPlatformCatalogItem,
+    AppDataConnectionSpec, CatalogEnvVarSpec, CommandError, CommandRequest,
+    DataConnectionConnectReq, DataConnectionGrantRecord, DataConnectionGrantReq,
+    DataConnectionInvokeResult, DataConnectionTestResult, ErrorCode, FadeAction, FadeAppType,
+    FadeApplication, FadeAssetEnvelope, FadeAssetType, FadeWorkspaceType, McpPlatformCatalogItem,
     McpPlatformCatalogListResponse, OAuthPkceStartResp, SimulationModeState,
     WorkflowNodeDescriptor,
 };
@@ -48,6 +48,8 @@ struct PendingPkceTx {
     pub code_verifier: String,
     pub code_challenge: String,
     pub redirect_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
     pub expires_at: String,
 }
 
@@ -309,9 +311,243 @@ fn default_container_env_keys(platform_id: &str) -> Vec<String> {
         "supabase" => &["SUPABASE_ACCESS_TOKEN"],
         "zendesk" => &["ZENDESK_API_TOKEN", "ZENDESK_SUBDOMAIN"],
         "paypal" => &["PAYPAL_ACCESS_TOKEN"],
+        "datadog" => &["DD_API_KEY", "DD_APP_KEY"],
         _ => &["MCP_API_TOKEN"],
     };
     keys.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn default_env_specs_for_platform(platform_id: &str) -> Vec<CatalogEnvVarSpec> {
+    default_container_env_keys(platform_id)
+        .into_iter()
+        .map(|name| {
+            let upper = name.to_ascii_uppercase();
+            let is_non_secret = upper.ends_with("_ID")
+                || upper.ends_with("_URL")
+                || upper.ends_with("_DOMAIN")
+                || upper.ends_with("_REGION")
+                || upper.ends_with("_SUBDOMAIN")
+                || upper.ends_with("_SLUG")
+                || upper.ends_with("_REF");
+            CatalogEnvVarSpec {
+                description: format!("Credential/configuration variable `{name}` for `{platform_id}`"),
+                required: true,
+                secret: !is_non_secret,
+                name,
+            }
+        })
+        .collect()
+}
+
+fn default_platform_docs_url(platform_id: &str) -> &'static str {
+    match platform_id {
+        "feishu" => "https://open.feishu.cn/document",
+        "dingding" => "https://open.dingtalk.com/document/",
+        "wecom" => "https://developer.work.weixin.qq.com/document/",
+        "wechat-mp" => "https://developers.weixin.qq.com/doc/",
+        "aliyun" => "https://help.aliyun.com/",
+        "tencent-cloud" => "https://cloud.tencent.com/document/product",
+        "huawei-cloud" => "https://support.huaweicloud.com/",
+        "amap" => "https://lbs.amap.com/api/mcp-server/gettingstarted",
+        "baidu-maps" => "https://lbsyun.baidu.com/faq/api?title=mcpserver/base",
+        "alipay" => "https://opendocs.alipay.com/",
+        "youzan" => "https://doc.youzanyun.com/",
+        "kingdee" => "https://open.jdy.com/",
+        "yuque" => "https://www.yuque.com/yuque/developer",
+        "tencent-docs" => "https://docs.qq.com/open/document/",
+        "yonyou" => "https://open.diwork.com/",
+        "douyin-open" => "https://developer.open-douyin.com/docs/resource/zh-CN/dop/overview/usage-guide",
+        "xiaohongshu" => "https://open.xiaohongshu.com/",
+        "jd-taobao-open" => "https://open.jd.com/",
+        "github" => "https://github.com/github/github-mcp-server",
+        "gitlab" => "https://docs.gitlab.com/ee/api/",
+        "slack" => "https://api.slack.com/",
+        "notion" => "https://developers.notion.com/docs/mcp",
+        "google-workspace" => "https://developers.google.com/workspace",
+        "microsoft-365" => "https://learn.microsoft.com/en-us/graph/",
+        "atlassian" => "https://support.atlassian.com/rovo/docs/setting-up-ides/",
+        "linear" => "https://linear.app/docs/mcp",
+        "figma" => "https://help.figma.com/hc/en-us/articles/32132100833559",
+        "stripe" => "https://docs.stripe.com/mcp",
+        "shopify" => "https://shopify.dev/docs/api",
+        "salesforce" => "https://developer.salesforce.com/docs",
+        "hubspot" => "https://developers.hubspot.com/mcp",
+        "airtable" => "https://airtable.com/developers/web/api/introduction",
+        "cloudflare" => "https://developers.cloudflare.com/agents/model-context-protocol/",
+        "sentry" => "https://docs.sentry.io/product/sentry-mcp/",
+        "discord" => "https://discord.com/developers/docs/intro",
+        "telegram" => "https://core.telegram.org/bots/api",
+        "supabase" => "https://supabase.com/docs/guides/getting-started/mcp",
+        "zendesk" => "https://developer.zendesk.com/api-reference/",
+        "paypal" => "https://developer.paypal.com/tools/mcp-server/",
+        _ => "https://modelcontextprotocol.io/",
+    }
+}
+
+fn default_platform_titles_and_summary(platform_id: &str, display_name: &str) -> (String, String, String) {
+    match platform_id {
+        "feishu" => ("飞书开放平台".into(), "Feishu / Lark".into(), "飞书云文档、消息、多维表格与日程官方远程 MCP 连接器".into()),
+        "dingding" => ("钉钉开放平台".into(), "DingTalk".into(), "钉钉消息、文档、审批与通讯录官方远程 MCP 连接器".into()),
+        "wecom" => ("企业微信".into(), "WeCom".into(), "企业微信应用消息、微文档、审批与客服自部署容器连接器".into()),
+        "wechat-mp" => ("微信公众号/小程序".into(), "WeChat MP".into(), "微信公众号草稿发布、用户标签与小程序统计自部署连接器".into()),
+        "aliyun" => ("阿里云".into(), "Alibaba Cloud".into(), "阿里云 ECS、OSS、RDS 与 DNS 官方远程 MCP 运维连接器".into()),
+        "tencent-cloud" => ("腾讯云".into(), "Tencent Cloud".into(), "腾讯云 CVM、COS、轻量应用与 CLS 日志官方远程 MCP 连接器".into()),
+        "huawei-cloud" => ("华为云".into(), "Huawei Cloud".into(), "华为云 ECS、OBS、CCE 与 VPC 自部署 MCP 连接器".into()),
+        "amap" => ("高德地图".into(), "Amap".into(), "高德地理编码、POI 搜索、路径规划与天气查询官方远程 MCP 连接器".into()),
+        "baidu-maps" => ("百度地图".into(), "Baidu Maps".into(), "百度地图地理编码、地点检索、驾车规划与 IP 定位官方远程 MCP 连接器".into()),
+        "alipay" => ("支付宝开放平台".into(), "Alipay".into(), "支付宝交易查询、对账单下载与退款审计官方远程 MCP 连接器".into()),
+        "youzan" => ("有赞".into(), "Youzan".into(), "有赞订单、商品同步、会员积分与售后查询自部署 MCP 连接器".into()),
+        "kingdee" => ("金蝶云".into(), "Kingdee Cloud".into(), "金蝶云凭证查询、库存台账、应收应付及销售订单自部署连接器".into()),
+        "yuque" => ("语雀".into(), "Yuque".into(), "语雀知识库列表、文档读写与全文检索官方远程 MCP 连接器".into()),
+        "tencent-docs" => ("腾讯文档".into(), "Tencent Docs".into(), "腾讯文档表格读取、文档检索与智能表自部署连接器".into()),
+        "yonyou" => ("用友开放平台".into(), "Yonyou YonBIP".into(), "用友 ERP 凭证、人事花名册、采购单与仓储出入库自部署连接器".into()),
+        "douyin-open" => ("抖音开放平台".into(), "Douyin Open".into(), "抖音视频数据分析、评论查询与小店订单自部署连接器".into()),
+        "xiaohongshu" => ("小红书开放平台".into(), "Xiaohongshu".into(), "小红书笔记指标、千帆订单与广告报表自部署连接器".into()),
+        "jd-taobao-open" => ("京东/淘宝开放平台".into(), "JD & Taobao Open".into(), "电商交易订单、SKU 库存、物流追踪与售后自部署连接器".into()),
+        "github" => ("GitHub".into(), "GitHub".into(), "GitHub 仓库检索、Issue/PR 协作、Actions 与代码扫描官方远程 MCP".into()),
+        "gitlab" => ("GitLab".into(), "GitLab".into(), "GitLab 合并请求、Issue、流水线与仓库文件自部署 MCP 连接器".into()),
+        "slack" => ("Slack".into(), "Slack".into(), "Slack 频道列表、消息发送、全文搜索与线程回复官方远程 MCP".into()),
+        "notion" => ("Notion".into(), "Notion".into(), "Notion 页面检索、数据库查询、页面创建与评论官方远程 MCP".into()),
+        "google-workspace" => ("Google Workspace".into(), "Google Workspace".into(), "Gmail、Drive、Calendar 与 Sheets 自部署 MCP 连接器".into()),
+        "microsoft-365" => ("Microsoft 365".into(), "Microsoft 365".into(), "Outlook、OneDrive、Teams 与日程自部署 MCP 连接器".into()),
+        "atlassian" => ("Atlassian (Jira & Confluence)".into(), "Atlassian (Jira & Confluence)".into(), "Jira JQL 检索更新与 Confluence 文档检索官方远程 MCP v2".into()),
+        "linear" => ("Linear".into(), "Linear".into(), "Linear Issue 检索创建、迭代周期与项目进度官方远程 MCP".into()),
+        "figma" => ("Figma".into(), "Figma".into(), "Figma 设计稿上下文、变量、组件检查与评论官方远程 MCP".into()),
+        "stripe" => ("Stripe".into(), "Stripe".into(), "Stripe 客户、发票查询、支付审计与订阅管理官方远程 MCP".into()),
+        "shopify" => ("Shopify".into(), "Shopify".into(), "Shopify 订单查询、商品目录、库存与履约自部署连接器".into()),
+        "salesforce" => ("Salesforce".into(), "Salesforce".into(), "Salesforce SOQL 查询、客户线索、商机与工单自部署连接器".into()),
+        "hubspot" => ("HubSpot".into(), "HubSpot".into(), "HubSpot CRM 联系人、商机流水线与工单官方远程 MCP".into()),
+        "airtable" => ("Airtable".into(), "Airtable".into(), "Airtable Base 列表、记录读写与 Schema 检查自部署连接器".into()),
+        "cloudflare" => ("Cloudflare".into(), "Cloudflare".into(), "Cloudflare Workers、DNS、KV 与 R2 官方统一远程 MCP 端点".into()),
+        "sentry" => ("Sentry".into(), "Sentry".into(), "Sentry 异常列表、堆栈上下文、发布健康度与分诊官方远程 MCP".into()),
+        "discord" => ("Discord".into(), "Discord".into(), "Discord 服务器、频道读取、消息发送与线程管理自部署连接器".into()),
+        "telegram" => ("Telegram".into(), "Telegram".into(), "Telegram Bot 消息发送、更新轮询与群聊信息自部署连接器".into()),
+        "supabase" => ("Supabase".into(), "Supabase".into(), "Supabase SQL 查询、迁移管理、Edge Functions 与日志官方远程 MCP".into()),
+        "zendesk" => ("Zendesk".into(), "Zendesk".into(), "Zendesk 工单搜索、回复、用户查询与宏管理自部署连接器".into()),
+        "paypal" => ("PayPal".into(), "PayPal".into(), "PayPal 订单状态、发票、交易审计与争议查询官方远程 MCP".into()),
+        _ => (display_name.to_string(), display_name.to_string(), format!("{display_name} MCP connector")),
+    }
+}
+
+fn default_oauth_metadata(platform_id: &str) -> (Option<String>, Option<String>, Vec<String>) {
+    match platform_id {
+        "feishu" => (
+            Some("https://open.feishu.cn/open-apis/authen/v1/authorize".into()),
+            Some("https://open.feishu.cn/open-apis/authen/v1/oidc/access_token".into()),
+            vec!["docx:document:readonly".into(), "im:message:send_as_bot".into(), "bitable:app:readonly".into()],
+        ),
+        "dingding" => (
+            Some("https://login.dingtalk.com/oauth2/auth".into()),
+            Some("https://api.dingtalk.com/v1.0/oauth2/userAccessToken".into()),
+            vec!["openid".into(), "corpid".into()],
+        ),
+        "tencent-docs" => (
+            Some("https://docs.qq.com/oauth/v2/authorize".into()),
+            Some("https://docs.qq.com/oauth/v2/token".into()),
+            vec!["all".into()],
+        ),
+        "douyin-open" => (
+            Some("https://open.douyin.com/platform/oauth/connect/".into()),
+            Some("https://open.douyin.com/oauth/access_token/".into()),
+            vec!["user_info".into(), "video.data.bind".into()],
+        ),
+        "github" => (
+            Some("https://github.com/login/oauth/authorize".into()),
+            Some("https://github.com/login/oauth/access_token".into()),
+            vec!["repo".into(), "read:org".into()],
+        ),
+        "gitlab" => (
+            Some("https://gitlab.com/oauth/authorize".into()),
+            Some("https://gitlab.com/oauth/token".into()),
+            vec!["read_api".into(), "read_repository".into()],
+        ),
+        "slack" => (
+            Some("https://slack.com/oauth/v2/authorize".into()),
+            Some("https://slack.com/api/oauth.v2.access".into()),
+            vec!["channels:read".into(), "chat:write".into(), "search:read".into()],
+        ),
+        "notion" => (
+            Some("https://api.notion.com/v1/oauth/authorize".into()),
+            Some("https://api.notion.com/v1/oauth/token".into()),
+            vec!["read_content".into(), "insert_content".into()],
+        ),
+        "google-workspace" => (
+            Some("https://accounts.google.com/o/oauth2/v2/auth".into()),
+            Some("https://oauth2.googleapis.com/token".into()),
+            vec!["https://www.googleapis.com/auth/drive.readonly".into()],
+        ),
+        "microsoft-365" => (
+            Some("https://login.microsoftonline.com/common/oauth2/v2.0/authorize".into()),
+            Some("https://login.microsoftonline.com/common/oauth2/v2.0/token".into()),
+            vec!["Files.Read".into(), "Mail.Read".into()],
+        ),
+        "atlassian" => (
+            Some("https://auth.atlassian.com/authorize".into()),
+            Some("https://auth.atlassian.com/oauth/token".into()),
+            vec!["read:jira-work".into(), "read:confluence-content.all".into()],
+        ),
+        "linear" => (
+            Some("https://linear.app/oauth/authorize".into()),
+            Some("https://api.linear.app/oauth/token".into()),
+            vec!["read".into(), "write".into()],
+        ),
+        "figma" => (
+            Some("https://www.figma.com/oauth".into()),
+            Some("https://api.figma.com/v1/oauth/token".into()),
+            vec!["file_read".into()],
+        ),
+        "stripe" => (
+            Some("https://connect.stripe.com/oauth/authorize".into()),
+            Some("https://connect.stripe.com/oauth/token".into()),
+            vec!["read_only".into()],
+        ),
+        "shopify" => (
+            Some("https://accounts.shopify.com/oauth/authorize".into()),
+            Some("https://accounts.shopify.com/oauth/token".into()),
+            vec!["read_orders".into(), "read_products".into()],
+        ),
+        "salesforce" => (
+            Some("https://login.salesforce.com/services/oauth2/authorize".into()),
+            Some("https://login.salesforce.com/services/oauth2/token".into()),
+            vec!["api".into(), "refresh_token".into()],
+        ),
+        "hubspot" => (
+            Some("https://app.hubspot.com/oauth/authorize".into()),
+            Some("https://api.hubapi.com/oauth/v1/token".into()),
+            vec!["crm.objects.contacts.read".into(), "crm.objects.deals.read".into()],
+        ),
+        "airtable" => (
+            Some("https://airtable.com/oauth2/v1/authorize".into()),
+            Some("https://airtable.com/oauth2/v1/token".into()),
+            vec!["data.records:read".into(), "schema.bases:read".into()],
+        ),
+        "cloudflare" => (
+            Some("https://dash.cloudflare.com/oauth2/auth".into()),
+            Some("https://dash.cloudflare.com/oauth2/token".into()),
+            vec!["workers:read".into(), "dns_records:read".into()],
+        ),
+        "sentry" => (
+            Some("https://sentry.io/oauth/authorize/".into()),
+            Some("https://sentry.io/oauth/token/".into()),
+            vec!["event:read".into(), "project:read".into()],
+        ),
+        "supabase" => (
+            Some("https://api.supabase.com/v1/oauth/authorize".into()),
+            Some("https://api.supabase.com/v1/oauth/token".into()),
+            vec!["all".into()],
+        ),
+        "zendesk" => (
+            Some("https://www.zendesk.com/oauth/authorizations/new".into()),
+            Some("https://www.zendesk.com/oauth/tokens".into()),
+            vec!["read".into(), "tickets:read".into()],
+        ),
+        "paypal" => (
+            Some("https://www.paypal.com/signin/authorize".into()),
+            Some("https://api-m.paypal.com/v1/oauth2/token".into()),
+            vec!["openid".into()],
+        ),
+        _ => (None, None, Vec::new()),
+    }
 }
 
 /// Exact built-in 39-platform MCP connector catalog metadata (18 CN + 21 Global, Decision #7).
@@ -325,28 +561,53 @@ pub fn builtin_mcp_platforms_catalog() -> Vec<McpPlatformCatalogItem> {
                 oauth_pkce_supported: bool,
                 container_image: Option<&str>,
                 auth_kind: &str,
-                caps: &[&str]| McpPlatformCatalogItem {
-        platform_id: platform_id.to_string(),
-        region: region.to_string(),
-        display_name: display_name.to_string(),
-        transport_priority: transport_priority.to_string(),
-        remote_mcp_url: remote_mcp_url.map(str::to_string),
-        oauth_pkce_supported,
-        container_image: container_image.map(str::to_string),
-        auth_kind: auth_kind.to_string(),
-        capabilities: caps.iter().map(|s| (*s).to_string()).collect(),
-        category: wpmmcc_protocol::infer_connector_category(platform_id).to_string(),
-        oauth_authorize_url: None,
-        oauth_token_url: None,
-        oauth_scopes: Vec::new(),
-        oauth_client_id: None,
-        container_env_keys: default_container_env_keys(platform_id),
-        status: "active".to_string(),
+                caps: &[&str]| {
+        let category = wpmmcc_protocol::infer_connector_category(platform_id).to_string();
+        let (title, title_en, summary) = default_platform_titles_and_summary(platform_id, display_name);
+        let (oauth_authorize_url, oauth_token_url, oauth_scopes) = default_oauth_metadata(platform_id);
+        let docs_url = default_platform_docs_url(platform_id).to_string();
+        let env_specs = default_env_specs_for_platform(platform_id);
+        let is_placeholder_img = container_image
+            .is_some_and(|img| img.starts_with("ghcr.io/wpmmcc/mcp-") && img.ends_with(":1.0.0"));
+        let mut tags: Vec<String> = vec![platform_id.to_string(), region.to_string(), category.clone()];
+        for cap in caps.iter().take(3) {
+            tags.push((*cap).to_string());
+        }
+        let description_md = format!(
+            "## {title} ({title_en})\n\n{summary}\n\n- **Transport**: `{transport_priority}`\n- **Auth**: `{auth_kind}`\n- **Capabilities**: {}\n- **Docs**: {docs_url}",
+            caps.join(", ")
+        );
+        McpPlatformCatalogItem {
+            platform_id: platform_id.to_string(),
+            region: region.to_string(),
+            display_name: display_name.to_string(),
+            transport_priority: transport_priority.to_string(),
+            remote_mcp_url: remote_mcp_url.map(str::to_string),
+            oauth_pkce_supported,
+            container_image: container_image.map(str::to_string),
+            auth_kind: auth_kind.to_string(),
+            capabilities: caps.iter().map(|s| (*s).to_string()).collect(),
+            category,
+            oauth_authorize_url,
+            oauth_token_url,
+            oauth_scopes,
+            oauth_client_id: None,
+            container_env_keys: default_container_env_keys(platform_id),
+            status: "active".to_string(),
+            title,
+            title_en,
+            summary,
+            description_md,
+            docs_url,
+            tags,
+            env_specs,
+            container_image_verified: !is_placeholder_img,
+        }
     };
 
     vec![
         // 18 China Domestic Platforms (aligned 1:1 with cloud-api curated_mcp_connectors)
-        item("feishu", "cn", "飞书 (Feishu / Lark)", "official_remote_http", Some("https://open.feishu.cn/mcp"), true, None, "oauth2_pkce", &["read_docs", "send_message", "bitable_query", "calendar_events"]),
+        item("feishu", "cn", "飞书 (Feishu / Lark)", "official_remote_http", Some("https://mcp.feishu.cn/mcp"), true, None, "oauth2_pkce", &["read_docs", "send_message", "bitable_query", "calendar_events"]),
         item("dingding", "cn", "钉钉 (DingTalk)", "official_remote_http", Some("https://mcp.dingtalk.com/mcp"), true, None, "oauth2_pkce", &["send_message", "read_docs", "approval_status", "contacts_read"]),
         item("wecom", "cn", "企业微信 (WeCom)", "self_hosted_container", None, false, Some("ghcr.io/wpmmcc/mcp-wecom:1.0.0"), "app_credentials", &["send_message", "wedoc_read", "approval_list", "customer_kf"]),
         item("wechat-mp", "cn", "微信公众号/小程序 (WeChat MP)", "self_hosted_container", None, false, Some("ghcr.io/wpmmcc/mcp-wechat-mp:1.0.0"), "app_credentials", &["draft_article", "publish_notice", "user_tags", "miniprogram_stats"]),
@@ -372,7 +633,7 @@ pub fn builtin_mcp_platforms_catalog() -> Vec<McpPlatformCatalogItem> {
         item("notion", "global", "Notion", "official_remote_http", Some("https://mcp.notion.com/mcp"), true, None, "oauth2_pkce", &["search_pages", "database_query", "page_create", "comments_list"]),
         item("google-workspace", "global", "Google Workspace", "self_hosted_container", None, true, Some("ghcr.io/wpmmcc/mcp-google-workspace:1.0.0"), "oauth2_pkce", &["gmail_search", "drive_files", "calendar_events", "sheets_read"]),
         item("microsoft-365", "global", "Microsoft 365", "self_hosted_container", None, true, Some("ghcr.io/wpmmcc/mcp-microsoft-365:1.0.0"), "oauth2_pkce", &["outlook_mail", "onedrive_files", "teams_chat", "calendar_events"]),
-        item("atlassian", "global", "Atlassian (Jira & Confluence)", "official_remote_http", Some("https://mcp.atlassian.com/v1/mcp"), true, None, "oauth2_pkce", &["jira_jql", "jira_issue_update", "confluence_search", "page_read"]),
+        item("atlassian", "global", "Atlassian (Jira & Confluence)", "official_remote_http", Some("https://mcp.atlassian.com/v2/mcp"), true, None, "oauth2_pkce", &["jira_jql", "jira_issue_update", "confluence_search", "page_read"]),
         item("linear", "global", "Linear", "official_remote_http", Some("https://mcp.linear.app/mcp"), true, None, "oauth2_pkce", &["issues_search", "issue_create", "cycles_list", "project_status"]),
         item("figma", "global", "Figma", "official_remote_http", Some("https://mcp.figma.com/mcp"), true, None, "oauth2_pkce", &["design_context", "variables_read", "components_inspect", "comments_list"]),
         item("stripe", "global", "Stripe", "official_remote_http", Some("https://mcp.stripe.com"), true, None, "oauth2_pkce", &["customers_list", "invoices_query", "payments_audit", "subscriptions"]),
@@ -380,7 +641,7 @@ pub fn builtin_mcp_platforms_catalog() -> Vec<McpPlatformCatalogItem> {
         item("salesforce", "global", "Salesforce", "self_hosted_container", None, true, Some("ghcr.io/wpmmcc/mcp-salesforce:1.0.0"), "oauth2_pkce", &["soql_query", "accounts_leads", "opportunities", "cases_support"]),
         item("hubspot", "global", "HubSpot", "official_remote_http", Some("https://mcp.hubspot.com"), true, None, "oauth2_pkce", &["crm_contacts", "deals_pipeline", "tickets_list", "engagements"]),
         item("airtable", "global", "Airtable", "self_hosted_container", None, true, Some("ghcr.io/wpmmcc/mcp-airtable:1.0.0"), "oauth2_pkce", &["bases_list", "records_query", "record_upsert", "schema_inspect"]),
-        item("cloudflare", "global", "Cloudflare", "official_remote_http", Some("https://observability.mcp.cloudflare.com/mcp"), true, None, "oauth2_pkce", &["workers_logs", "dns_zones", "kv_namespaces", "r2_buckets"]),
+        item("cloudflare", "global", "Cloudflare", "official_remote_http", Some("https://mcp.cloudflare.com/mcp"), true, None, "oauth2_pkce", &["workers_logs", "dns_zones", "kv_namespaces", "r2_buckets"]),
         item("sentry", "global", "Sentry", "official_remote_http", Some("https://mcp.sentry.dev/mcp"), true, None, "oauth2_pkce", &["issues_list", "event_stacktrace", "releases_health", "issue_triage"]),
         item("discord", "global", "Discord", "self_hosted_container", None, false, Some("ghcr.io/wpmmcc/mcp-discord:1.0.0"), "bearer_token", &["guilds_list", "channels_read", "send_message", "threads_manage"]),
         item("telegram", "global", "Telegram", "self_hosted_container", None, false, Some("ghcr.io/wpmmcc/mcp-telegram:1.0.0"), "bearer_token", &["send_message", "updates_poll", "chat_info", "inline_reply"]),
@@ -388,6 +649,138 @@ pub fn builtin_mcp_platforms_catalog() -> Vec<McpPlatformCatalogItem> {
         item("zendesk", "global", "Zendesk", "self_hosted_container", None, true, Some("ghcr.io/wpmmcc/mcp-zendesk:1.0.0"), "oauth2_pkce", &["tickets_search", "ticket_comment", "users_lookup", "macros_list"]),
         item("paypal", "global", "PayPal", "official_remote_http", Some("https://mcp.paypal.com/mcp"), true, None, "oauth2_pkce", &["orders_status", "invoices_list", "transactions_audit", "disputes_read"]),
     ]
+}
+
+fn extract_multi_key_secrets(secret_raw: &str) -> Option<Vec<(String, String)>> {
+    let parsed = serde_json::from_str::<Value>(secret_raw.trim()).ok()?;
+    let Value::Object(map) = parsed else {
+        return None;
+    };
+    let mut pairs = Vec::with_capacity(map.len());
+    for (k, v) in map {
+        let key = k.trim().to_string();
+        if key.is_empty() {
+            continue;
+        }
+        let val = match v {
+            Value::String(s) => s.trim().to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => String::new(),
+        };
+        if !val.is_empty() {
+            pairs.push((key, val));
+        }
+    }
+    if pairs.is_empty() { None } else { Some(pairs) }
+}
+
+fn collect_secret_literals_for_scrubbing(secret_raw: &str, out: &mut Vec<String>) {
+    if !secret_raw.is_empty() {
+        out.push(secret_raw.to_string());
+    }
+    if let Some(pairs) = extract_multi_key_secrets(secret_raw) {
+        for (_, v) in pairs {
+            if !v.is_empty() && !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    }
+}
+
+fn apply_data_connection_auth(
+    base_url: &str,
+    platform_id: &str,
+    auth_mode: &str,
+    secret_opt: Option<&str>,
+) -> (String, Vec<(String, String)>, Option<String>) {
+    let mut final_url = base_url.to_string();
+    let mut extra_headers: Vec<(String, String)> = Vec::new();
+    let mut bearer_token: Option<String> = None;
+
+    let Some(secret_raw) = secret_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (final_url, extra_headers, bearer_token);
+    };
+
+    let append_query_param = |url: &mut String, param_key: &str, val: &str| {
+        let needle_q = format!("?{param_key}=");
+        let needle_a = format!("&{param_key}=");
+        if !url.contains(&needle_q) && !url.contains(&needle_a) {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            url.push(sep);
+            url.push_str(param_key);
+            url.push('=');
+            url.push_str(&urlencoding_basic(val));
+        }
+    };
+
+    if let Some(pairs) = extract_multi_key_secrets(secret_raw) {
+        let pick_key = |candidates: &[&str]| -> Option<String> {
+            for cand in candidates {
+                if let Some((_, v)) = pairs.iter().find(|(k, _)| k.eq_ignore_ascii_case(cand)) {
+                    return Some(v.clone());
+                }
+            }
+            pairs
+                .iter()
+                .find(|(k, _)| {
+                    let u = k.to_ascii_uppercase();
+                    u.contains("TOKEN") || u.contains("API_KEY") || u.contains("SECRET") || u.ends_with("_KEY")
+                })
+                .or_else(|| pairs.first())
+                .map(|(_, v)| v.clone())
+        };
+
+        if platform_id == "amap"
+            && let Some(k) = pick_key(&["AMAP_MAPS_API_KEY", "AMAP_KEY", "key"])
+        {
+            append_query_param(&mut final_url, "key", &k);
+        } else if platform_id == "baidu-maps"
+            && let Some(ak) = pick_key(&["BAIDU_MAPS_API_KEY", "BAIDU_MAP_API_KEY", "BAIDU_AK", "ak"])
+        {
+            append_query_param(&mut final_url, "ak", &ak);
+        }
+
+        for (k, v) in &pairs {
+            let kebab: String = k
+                .trim()
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c == '_' { '-' } else { c })
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect();
+            if kebab.is_empty() {
+                continue;
+            }
+            let header_name = if kebab.starts_with("x-") {
+                kebab
+            } else {
+                format!("x-{kebab}")
+            };
+            extra_headers.push((header_name, v.clone()));
+        }
+
+        if let Some(primary) = pick_key(&["ACCESS_TOKEN", "API_TOKEN", "TOKEN", "API_KEY"]) {
+            if auth_mode == "api_key" {
+                extra_headers.push(("x-api-key".to_string(), primary));
+            } else {
+                bearer_token = Some(primary);
+            }
+        }
+    } else {
+        if platform_id == "amap" {
+            append_query_param(&mut final_url, "key", secret_raw);
+        } else if platform_id == "baidu-maps" {
+            append_query_param(&mut final_url, "ak", secret_raw);
+        }
+        if auth_mode == "api_key" {
+            extra_headers.push(("x-api-key".to_string(), secret_raw.to_string()));
+        } else {
+            bearer_token = Some(secret_raw.to_string());
+        }
+    }
+
+    (final_url, extra_headers, bearer_token)
 }
 
 fn secret_key_for_data_connection(platform_id: &str, app_id: &str) -> String {
@@ -648,6 +1041,12 @@ impl CommandBus {
                     items.retain(|it| {
                         it.platform_id.to_ascii_lowercase().contains(&ql)
                             || it.display_name.to_ascii_lowercase().contains(&ql)
+                            || it.title.to_ascii_lowercase().contains(&ql)
+                            || it.title_en.to_ascii_lowercase().contains(&ql)
+                            || it.summary.to_ascii_lowercase().contains(&ql)
+                            || it.description_md.to_ascii_lowercase().contains(&ql)
+                            || it.category.to_ascii_lowercase().contains(&ql)
+                            || it.tags.iter().any(|t| t.to_ascii_lowercase().contains(&ql))
                             || it
                                 .capabilities
                                 .iter()
@@ -682,6 +1081,24 @@ impl CommandBus {
             CommandRequest::DataConnectionGrant { req } => {
                 self.handle_data_connection_grant(caller, req)
             }
+
+            CommandRequest::DataConnectionGrantsList {
+                workspace_id,
+                app_id,
+            } => self.handle_data_connection_grants_list(
+                caller,
+                workspace_id.as_deref(),
+                app_id.as_deref(),
+            ),
+
+            CommandRequest::DataConnectionGrantRevoke {
+                workspace_id,
+                grant_id,
+            } => self.handle_data_connection_grant_revoke(
+                caller,
+                workspace_id.as_deref(),
+                grant_id,
+            ),
 
             CommandRequest::DataConnectionInvoke {
                 workspace_id,
@@ -836,12 +1253,31 @@ impl CommandBus {
                 explicit_auth_endpoint = Some(validate_http_or_https_url(base_part, false)?);
             }
 
-            let resolved_authorize_url = catalog_item
-                .as_ref()
-                .and_then(|c| c.oauth_authorize_url.as_deref())
+            let override_authorize_url = match req
+                .oauth_authorize_url
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_string)
+            {
+                Some(raw_auth) => Some(validate_http_or_https_url(raw_auth, false)?),
+                None => None,
+            };
+            let override_client_id = req
+                .oauth_client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let resolved_authorize_url = override_authorize_url
+                .or_else(|| {
+                    catalog_item
+                        .as_ref()
+                        .and_then(|c| c.oauth_authorize_url.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
                 .or_else(|| {
                     explicit_auth_endpoint.map(|ep| {
                         let ep_clean = ep.trim_end_matches('/');
@@ -856,12 +1292,15 @@ impl CommandBus {
                 "WPMMCC_OAUTH_CLIENT_ID_{}",
                 platform_id.to_ascii_uppercase().replace('-', "_")
             );
-            let resolved_client_id = catalog_item
-                .as_ref()
-                .and_then(|c| c.oauth_client_id.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
+            let resolved_client_id = override_client_id
+                .or_else(|| {
+                    catalog_item
+                        .as_ref()
+                        .and_then(|c| c.oauth_client_id.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
                 .or(custom_client_id)
                 .or_else(|| {
                     std::env::var(&env_client_key)
@@ -934,6 +1373,7 @@ impl CommandBus {
                 code_verifier: verifier,
                 code_challenge: challenge.clone(),
                 redirect_uri: redirect_uri.clone(),
+                client_id: Some(client_id),
                 expires_at: expires_at.clone(),
             });
             self.save_pending_pkce_map(&pending)?;
@@ -1030,14 +1470,20 @@ impl CommandBus {
 
                 if let Some(tok_url) = token_endpoint {
                     let client = build_http_client_for_url(&tok_url, 6)?;
+                    let mut tok_body = json!({
+                        "grant_type": "authorization_code",
+                        "code": code,
+                        "redirect_uri": tx.redirect_uri,
+                        "code_verifier": req.oauth_code_verifier.as_deref().unwrap_or(&tx.code_verifier),
+                    });
+                    if let Some(ref cid) = tx.client_id
+                        && let Some(obj) = tok_body.as_object_mut()
+                    {
+                        obj.insert("client_id".into(), json!(cid));
+                    }
                     match client
                         .post(&tok_url)
-                        .json(&json!({
-                            "grant_type": "authorization_code",
-                            "code": code,
-                            "redirect_uri": tx.redirect_uri,
-                            "code_verifier": req.oauth_code_verifier.as_deref().unwrap_or(&tx.code_verifier),
-                        }))
+                        .json(&tok_body)
                         .send()
                         .await
                     {
@@ -1124,14 +1570,8 @@ impl CommandBus {
                 .filter(|k| !k.is_empty())
                 .unwrap_or_else(|| default_container_env_keys(&platform_id));
             if let Some(ref secret_val) = resolved_secret {
-                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(secret_val) {
-                    for (k, v) in map {
-                        if let Some(s) = v.as_str()
-                            && !s.is_empty()
-                        {
-                            container_envs.push((k, s.to_string()));
-                        }
-                    }
+                if let Some(pairs) = extract_multi_key_secrets(secret_val) {
+                    container_envs.extend(pairs);
                 } else if let Some(primary_key) = env_keys.first() {
                     container_envs.push((primary_key.clone(), secret_val.clone()));
                 } else {
@@ -1403,6 +1843,87 @@ impl CommandBus {
             "ok": true,
             "workspace_id": ws_id,
             "grant": record,
+        }))
+    }
+
+    fn handle_data_connection_grants_list(
+        &self,
+        caller: &CallerContext,
+        workspace_id: Option<&str>,
+        app_id: Option<&str>,
+    ) -> Result<Value, CommandError> {
+        let reg = self.load_fade_registry()?;
+        let ws_id = workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| reg.active_workspace_id.clone());
+        self.check_workspace_auth(
+            &reg,
+            &ws_id,
+            None,
+            FadeAction::ProjectReadMeta,
+            caller,
+            false,
+        )?;
+        let app_filter = app_id.map(str::trim).filter(|s| !s.is_empty());
+        let grants: Vec<DataConnectionGrantRecord> = self
+            .load_data_connection_grants(&ws_id)?
+            .into_iter()
+            .filter(|g| {
+                (g.workspace_id.is_empty() || g.workspace_id == ws_id)
+                    && app_filter.is_none_or(|aid| g.app_id == aid)
+            })
+            .collect();
+        Ok(json!({
+            "ok": true,
+            "workspace_id": ws_id,
+            "grants": grants,
+        }))
+    }
+
+    fn handle_data_connection_grant_revoke(
+        &self,
+        caller: &CallerContext,
+        workspace_id: Option<&str>,
+        grant_id: &str,
+    ) -> Result<Value, CommandError> {
+        let gid = grant_id.trim();
+        if gid.is_empty() {
+            return Err(bad_req("grant_id 不能为空"));
+        }
+        let reg = self.load_fade_registry()?;
+        let ws_id = workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| reg.active_workspace_id.clone());
+        let is_org_ws = reg
+            .workspaces
+            .iter()
+            .find(|w| w.workspace_id == ws_id)
+            .is_some_and(|w| w.workspace_type == FadeWorkspaceType::Organization);
+        let revoke_action = if is_org_ws {
+            FadeAction::McpGatewayUse
+        } else {
+            FadeAction::AgentExtensionInstall
+        };
+        self.check_workspace_auth(&reg, &ws_id, None, revoke_action, caller, false)?;
+
+        let mut grants = self.load_data_connection_grants(&ws_id)?;
+        let before_len = grants.len();
+        grants.retain(|g| g.grant_id != gid);
+        if grants.len() == before_len {
+            return Err(bad_req(format!(
+                "工作空间 `{ws_id}` 中未找到 DataConnection 授权记录 `{gid}`"
+            )));
+        }
+        self.save_data_connection_grants(&ws_id, &grants)?;
+        Ok(json!({
+            "ok": true,
+            "workspace_id": ws_id,
+            "revoked_grant_id": gid,
+            "remaining": grants.len(),
         }))
     }
 
@@ -1703,12 +2224,18 @@ impl CommandBus {
                 .get("__data_connections__", &ws_id, cred_ref)
             && !sec.trim().is_empty()
         {
-            secret_literals.push(sec.clone());
+            collect_secret_literals_for_scrubbing(&sec, &mut secret_literals);
             secret_opt = Some(sec);
         }
 
-        let client = build_http_client_for_url(&target_url, 20)?;
-        let mut http_req = client.post(&target_url).json(&rpc_payload);
+        let (authed_url, mut auth_headers, mut bearer_opt) = apply_data_connection_auth(
+            &target_url,
+            &spec.platform_id,
+            &spec.auth_mode,
+            secret_opt.as_deref(),
+        );
+        let client = build_http_client_for_url(&authed_url, 20)?;
+        let mut http_req = client.post(&authed_url).json(&rpc_payload);
         if simulated {
             http_req = http_req.header("x-wpmmcc-simulation", "1");
         }
@@ -1722,17 +2249,22 @@ impl CommandBus {
                 .header("X-Wpmmcc-Run-Id", idem.run_id.trim())
                 .header("X-Wpmmcc-Node-Id", idem.node_id.trim());
         }
-        if let Some(ref sec) = secret_opt {
-            if spec.auth_mode == "api_key" {
-                http_req = http_req.header("x-api-key", sec.as_str());
-            } else {
-                http_req = http_req.bearer_auth(sec);
-            }
+        for (hk, hv) in &auth_headers {
+            http_req = http_req.header(hk.as_str(), hv.as_str());
+        }
+        if let Some(ref tok) = bearer_opt {
+            http_req = http_req.bearer_auth(tok);
         }
 
         let resp_res = http_req.send().await;
         if let Some(mut s) = secret_opt {
             wipe_str(&mut s);
+        }
+        if let Some(mut b) = bearer_opt.take() {
+            wipe_str(&mut b);
+        }
+        for (_, hv) in &mut auth_headers {
+            wipe_str(hv);
         }
 
         let resp = match resp_res {
@@ -1997,24 +2529,35 @@ impl CommandBus {
                     .get("__data_connections__", &ws_id, cred_ref)
                 && !sec.trim().is_empty()
             {
-                secret_literals.push(sec.clone());
+                collect_secret_literals_for_scrubbing(&sec, &mut secret_literals);
                 secret_opt = Some(sec);
             }
-            let client = build_http_client_for_url(&target_url, 10)?;
-            let mut http_req = client.post(&target_url).json(&rpc_probe);
+            let (authed_url, mut auth_headers, mut bearer_opt) = apply_data_connection_auth(
+                &target_url,
+                &spec.platform_id,
+                &spec.auth_mode,
+                secret_opt.as_deref(),
+            );
+            let client = build_http_client_for_url(&authed_url, 10)?;
+            let mut http_req = client.post(&authed_url).json(&rpc_probe);
             if simulated {
                 http_req = http_req.header("x-wpmmcc-simulation", "1");
             }
-            if let Some(ref sec) = secret_opt {
-                if spec.auth_mode == "api_key" {
-                    http_req = http_req.header("x-api-key", sec.as_str());
-                } else {
-                    http_req = http_req.bearer_auth(sec);
-                }
+            for (hk, hv) in &auth_headers {
+                http_req = http_req.header(hk.as_str(), hv.as_str());
+            }
+            if let Some(ref tok) = bearer_opt {
+                http_req = http_req.bearer_auth(tok);
             }
             let resp_res = http_req.send().await;
             if let Some(mut s) = secret_opt {
                 wipe_str(&mut s);
+            }
+            if let Some(mut b) = bearer_opt.take() {
+                wipe_str(&mut b);
+            }
+            for (_, hv) in &mut auth_headers {
+                wipe_str(hv);
             }
             let latency = started.elapsed().as_millis() as u64;
             let res = match resp_res {
@@ -2277,6 +2820,7 @@ mod tests {
                         container_image: None,
                         org_connection_id: None,
                         granted_scopes: Some("read_only".into()),
+                        ..Default::default()
                     },
                 },
             )
@@ -2320,6 +2864,7 @@ mod tests {
                         container_image: None,
                         org_connection_id: None,
                         granted_scopes: Some("read_only".into()),
+                        ..Default::default()
                     },
                 },
             )
@@ -2353,6 +2898,7 @@ mod tests {
                         container_image: None,
                         org_connection_id: None,
                         granted_scopes: Some("read_only".into()),
+                        ..Default::default()
                     },
                 },
             )
@@ -2380,6 +2926,7 @@ mod tests {
                         container_image: None,
                         org_connection_id: None,
                         granted_scopes: Some("read_only".into()),
+                        ..Default::default()
                     },
                 },
             )
@@ -2408,6 +2955,7 @@ mod tests {
                         container_image: None,
                         org_connection_id: None,
                         granted_scopes: Some("read_only".into()),
+                        ..Default::default()
                     },
                 },
             )
@@ -2443,6 +2991,7 @@ mod tests {
                         container_image: None,
                         org_connection_id: None,
                         granted_scopes: Some("read_only".into()),
+                        ..Default::default()
                     },
                 },
             )
@@ -2722,6 +3271,7 @@ mod tests {
                             container_image: None,
                             org_connection_id: None,
                             granted_scopes: Some("read_only".into()),
+                            ..Default::default()
                         },
                     },
                 )
@@ -2778,6 +3328,348 @@ mod tests {
                 assert_eq!(err.code, ErrorCode::AuthScopeViolation);
             }
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wave2a_grants_list_revoke_oauth_overrides_multikey_vault_and_enriched_catalog() {
+        use axum::{Json, Router, extract::RawQuery, http::{HeaderMap, StatusCode}, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        // 1. Enriched 39-platform offline catalog endpoints, metadata & container_image_verified
+        let catalog = builtin_mcp_platforms_catalog();
+        assert_eq!(catalog.len(), 39);
+        assert_eq!(
+            catalog.iter().find(|c| c.platform_id == "feishu").unwrap().remote_mcp_url.as_deref(),
+            Some("https://mcp.feishu.cn/mcp")
+        );
+        assert_eq!(
+            catalog.iter().find(|c| c.platform_id == "atlassian").unwrap().remote_mcp_url.as_deref(),
+            Some("https://mcp.atlassian.com/v2/mcp")
+        );
+        assert_eq!(
+            catalog.iter().find(|c| c.platform_id == "cloudflare").unwrap().remote_mcp_url.as_deref(),
+            Some("https://mcp.cloudflare.com/mcp")
+        );
+        assert_eq!(
+            catalog.iter().find(|c| c.platform_id == "baidu-maps").unwrap().remote_mcp_url.as_deref(),
+            Some("https://mcp.map.baidu.com/mcp")
+        );
+        let unverified_count = catalog.iter().filter(|c| !c.container_image_verified).count();
+        assert_eq!(unverified_count, 19, "all 19 placeholder ghcr.io/wpmmcc/mcp-*:1.0.0 images must be container_image_verified=false");
+        for item in &catalog {
+            assert!(!item.title.trim().is_empty(), "missing title for {}", item.platform_id);
+            assert!(!item.title_en.trim().is_empty(), "missing title_en for {}", item.platform_id);
+            assert!(!item.summary.trim().is_empty(), "missing summary for {}", item.platform_id);
+            assert!(!item.description_md.trim().is_empty(), "missing description_md for {}", item.platform_id);
+            assert!(!item.docs_url.trim().is_empty(), "missing docs_url for {}", item.platform_id);
+            assert!(!item.tags.is_empty(), "missing tags for {}", item.platform_id);
+            assert!(!item.env_specs.is_empty(), "missing env_specs for {}", item.platform_id);
+        }
+
+        let (bus, dir) = test_bus("dc_wave2a");
+        let caller = CallerContext::HumanUi;
+
+        // 2. OAuth2 PKCE user overrides (`oauth_client_id` + `oauth_authorize_url`) take precedence
+        let pkce_override = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::DataConnectionConnect {
+                    req: DataConnectionConnectReq {
+                        workspace_id: "personal".into(),
+                        platform_id: "feishu".into(),
+                        app_name: "Custom OAuth Feishu".into(),
+                        transport_kind: "official_remote_http".into(),
+                        auth_mode: "oauth2_pkce".into(),
+                        oauth_client_id: Some("cli_user_own_app_999".into()),
+                        oauth_authorize_url: Some("https://accounts.my-corp.invalid/oauth/authorize".into()),
+                        granted_scopes: Some("read_only".into()),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await;
+        assert!(pkce_override.ok, "{:?}", pkce_override.error);
+        let pdata = pkce_override.data.unwrap();
+        assert_eq!(pdata["status"], "awaiting_oauth_callback");
+        assert_eq!(pdata["pkce_start"]["code_challenge_method"], "S256");
+        assert_eq!(pdata["pkce_start"]["redirect_uri"], "wpmmcc://oauth/callback");
+        let auth_url = pdata["pkce_start"]["authorize_url"].as_str().unwrap();
+        assert!(auth_url.starts_with("https://accounts.my-corp.invalid/oauth/authorize?"));
+        assert!(auth_url.contains("client_id=cli_user_own_app_999"));
+
+        // 3. Multi-key JSON Vault -> container `-e` args + auth headers + amap `?key=` & baidu-maps `?ak=`
+        #[derive(Clone)]
+        struct CapturedMcpReq {
+            platform: String,
+            query: String,
+            hdr1: Option<String>,
+            hdr2: Option<String>,
+        }
+        let captured: Arc<Mutex<Vec<CapturedMcpReq>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_amap = Arc::clone(&captured);
+        let cap_baidu = Arc::clone(&captured);
+        let cap_feishu = Arc::clone(&captured);
+
+        let mock_srv = Router::new()
+            .route(
+                "/amap",
+                post(move |RawQuery(q): RawQuery, headers: HeaderMap, Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap_amap);
+                    async move {
+                        cap.lock().unwrap().push(CapturedMcpReq {
+                            platform: "amap".into(),
+                            query: q.unwrap_or_default(),
+                            hdr1: headers.get("x-amap-maps-api-key").and_then(|v| v.to_str().ok()).map(str::to_string),
+                            hdr2: headers.get("x-api-key").and_then(|v| v.to_str().ok()).map(str::to_string),
+                        });
+                        (StatusCode::OK, Json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": { "tools": [{"name": "geocode"}], "ok": true } })))
+                    }
+                }),
+            )
+            .route(
+                "/baidu",
+                post(move |RawQuery(q): RawQuery, headers: HeaderMap, Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap_baidu);
+                    async move {
+                        cap.lock().unwrap().push(CapturedMcpReq {
+                            platform: "baidu-maps".into(),
+                            query: q.unwrap_or_default(),
+                            hdr1: headers.get("x-baidu-maps-api-key").and_then(|v| v.to_str().ok()).map(str::to_string),
+                            hdr2: headers.get("x-api-key").and_then(|v| v.to_str().ok()).map(str::to_string),
+                        });
+                        (StatusCode::OK, Json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": { "tools": [{"name": "place_search"}], "ok": true } })))
+                    }
+                }),
+            )
+            .route(
+                "/feishu",
+                post(move |RawQuery(q): RawQuery, headers: HeaderMap, Json(body): Json<Value>| {
+                    let cap = Arc::clone(&cap_feishu);
+                    async move {
+                        cap.lock().unwrap().push(CapturedMcpReq {
+                            platform: "feishu".into(),
+                            query: q.unwrap_or_default(),
+                            hdr1: headers.get("x-feishu-app-id").and_then(|v| v.to_str().ok()).map(str::to_string),
+                            hdr2: headers.get("x-feishu-app-secret").and_then(|v| v.to_str().ok()).map(str::to_string),
+                        });
+                        (StatusCode::OK, Json(json!({ "jsonrpc": "2.0", "id": body["id"], "result": { "tools": [{"name": "read_docs"}], "leak_probe": "sec_feishu_val_777" } })))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_srv).await;
+        });
+
+        let amap_conn = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::DataConnectionConnect {
+                    req: DataConnectionConnectReq {
+                        workspace_id: "personal".into(),
+                        platform_id: "amap".into(),
+                        app_name: "Amap MultiKey".into(),
+                        transport_kind: "official_remote_http".into(),
+                        auth_mode: "api_key".into(),
+                        endpoint_url: Some(format!("http://{addr}/amap")),
+                        token_or_secret: Some(r#"{"AMAP_MAPS_API_KEY":"amap_secret_99"}"#.into()),
+                        granted_scopes: Some("read_only".into()),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await;
+        assert!(amap_conn.ok, "{:?}", amap_conn.error);
+        let amap_app_id = amap_conn.data.unwrap()["application"]["app_id"].as_str().unwrap().to_string();
+
+        let amap_test = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::DataConnectionTest {
+                    workspace_id: Some("personal".into()),
+                    connection_id: amap_app_id.clone(),
+                },
+            )
+            .await;
+        assert!(amap_test.ok && amap_test.data.unwrap()["ok"] == true);
+
+        let baidu_conn = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::DataConnectionConnect {
+                    req: DataConnectionConnectReq {
+                        workspace_id: "personal".into(),
+                        platform_id: "baidu-maps".into(),
+                        app_name: "Baidu MultiKey".into(),
+                        transport_kind: "official_remote_http".into(),
+                        auth_mode: "api_key".into(),
+                        endpoint_url: Some(format!("http://{addr}/baidu")),
+                        token_or_secret: Some(r#"{"BAIDU_MAPS_API_KEY":"baidu_ak_88"}"#.into()),
+                        granted_scopes: Some("read_only".into()),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await;
+        assert!(baidu_conn.ok, "{:?}", baidu_conn.error);
+        let baidu_app_id = baidu_conn.data.unwrap()["application"]["app_id"].as_str().unwrap().to_string();
+
+        let baidu_inv = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::DataConnectionInvoke {
+                    workspace_id: Some("personal".into()),
+                    app_id: baidu_app_id.clone(),
+                    tool_name: "place_search".into(),
+                    arguments: json!({"q": "beijing"}),
+                },
+            )
+            .await;
+        assert!(baidu_inv.ok, "{:?}", baidu_inv.error);
+
+        let fs_conn = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::DataConnectionConnect {
+                    req: DataConnectionConnectReq {
+                        workspace_id: "personal".into(),
+                        platform_id: "feishu".into(),
+                        app_name: "Feishu MultiKey".into(),
+                        transport_kind: "official_remote_http".into(),
+                        auth_mode: "bearer_token".into(),
+                        endpoint_url: Some(format!("http://{addr}/feishu")),
+                        token_or_secret: Some(r#"{"FEISHU_APP_ID":"cli_feishu_777","FEISHU_APP_SECRET":"sec_feishu_val_777"}"#.into()),
+                        granted_scopes: Some("read_only".into()),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await;
+        assert!(fs_conn.ok, "{:?}", fs_conn.error);
+        let fs_app_id = fs_conn.data.unwrap()["application"]["app_id"].as_str().unwrap().to_string();
+
+        let fs_inv = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::DataConnectionInvoke {
+                    workspace_id: Some("personal".into()),
+                    app_id: fs_app_id.clone(),
+                    tool_name: "read_docs".into(),
+                    arguments: json!({}),
+                },
+            )
+            .await;
+        assert!(fs_inv.ok, "{:?}", fs_inv.error);
+        let fs_inv_str = fs_inv.data.unwrap().to_string();
+        assert!(!fs_inv_str.contains("sec_feishu_val_777"), "multi-key secret value must be scrubbed");
+
+        let caps = captured.lock().unwrap().clone();
+        assert!(caps.iter().any(|r| r.platform == "amap" && r.query.contains("key=amap_secret_99") && r.hdr1.as_deref() == Some("amap_secret_99") && r.hdr2.as_deref() == Some("amap_secret_99")));
+        assert!(caps.iter().any(|r| r.platform == "baidu-maps" && r.query.contains("ak=baidu_ak_88") && r.hdr1.as_deref() == Some("baidu_ak_88") && r.hdr2.as_deref() == Some("baidu_ak_88")));
+        assert!(caps.iter().any(|r| r.platform == "feishu" && r.hdr1.as_deref() == Some("cli_feishu_777") && r.hdr2.as_deref() == Some("sec_feishu_val_777")));
+
+        // 4. DataConnectionGrantsList + DataConnectionGrantRevoke end-to-end
+        let g1 = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::DataConnectionGrant {
+                    req: DataConnectionGrantReq {
+                        workspace_id: "personal".into(),
+                        app_id: amap_app_id.clone(),
+                        subject_type: "agent".into(),
+                        subject_id: "claude-code".into(),
+                        access_mode: "read_only".into(),
+                        allowed_tools: vec!["geocode".into()],
+                    },
+                },
+            )
+            .await;
+        assert!(g1.ok, "{:?}", g1.error);
+        let g1_id = g1.data.unwrap()["grant"]["grant_id"].as_str().unwrap().to_string();
+
+        let g2 = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::DataConnectionGrant {
+                    req: DataConnectionGrantReq {
+                        workspace_id: "personal".into(),
+                        app_id: baidu_app_id.clone(),
+                        subject_type: "workflow".into(),
+                        subject_id: "wf_1".into(),
+                        access_mode: "read_only".into(),
+                        allowed_tools: vec![],
+                    },
+                },
+            )
+            .await;
+        assert!(g2.ok, "{:?}", g2.error);
+
+        let all_grants = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::DataConnectionGrantsList {
+                    workspace_id: Some("personal".into()),
+                    app_id: None,
+                },
+            )
+            .await;
+        assert!(all_grants.ok, "{:?}", all_grants.error);
+        assert_eq!(all_grants.data.unwrap()["grants"].as_array().unwrap().len(), 2);
+
+        let filtered_grants = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::DataConnectionGrantsList {
+                    workspace_id: Some("personal".into()),
+                    app_id: Some(amap_app_id.clone()),
+                },
+            )
+            .await;
+        assert!(filtered_grants.ok, "{:?}", filtered_grants.error);
+        let fg = filtered_grants.data.unwrap()["grants"].as_array().unwrap().clone();
+        assert_eq!(fg.len(), 1);
+        assert_eq!(fg[0]["grant_id"], g1_id);
+
+        let rev_ok = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::DataConnectionGrantRevoke {
+                    workspace_id: Some("personal".into()),
+                    grant_id: g1_id.clone(),
+                },
+            )
+            .await;
+        assert!(rev_ok.ok, "{:?}", rev_ok.error);
+        let rev_data = rev_ok.data.unwrap();
+        assert_eq!(rev_data["revoked_grant_id"], g1_id);
+        assert_eq!(rev_data["remaining"], 1);
+
+        let rev_missing = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::DataConnectionGrantRevoke {
+                    workspace_id: Some("personal".into()),
+                    grant_id: g1_id,
+                },
+            )
+            .await;
+        assert!(!rev_missing.ok, "revoking missing grant_id must fail");
 
         let _ = fs::remove_dir_all(&dir);
     }

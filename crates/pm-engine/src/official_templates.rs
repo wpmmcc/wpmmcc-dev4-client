@@ -2469,19 +2469,272 @@ if __name__ == "__main__":
     },
 ];
 
+struct DerivedTemplateMetadata {
+    requires_docker: bool,
+    runtimes: Vec<String>,
+    default_ports: Vec<u16>,
+    services_summary: Vec<String>,
+    env_keys: Vec<String>,
+}
+
+fn push_unique_str(out: &mut Vec<String>, raw: String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !out.iter().any(|existing| existing == trimmed) {
+        out.push(trimmed.to_string());
+    }
+}
+
+fn push_unique_port(out: &mut Vec<u16>, port: u16) {
+    if port > 0 && !out.contains(&port) {
+        out.push(port);
+    }
+}
+
+fn extract_env_example_keys(env_example: &str, out: &mut Vec<String>) {
+    for line in env_example.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let body = trimmed.strip_prefix("export ").map(str::trim).unwrap_or(trimmed);
+        let Some((key, _)) = body.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let valid_ident = !key.is_empty()
+            && key
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if valid_ident {
+            push_unique_str(out, key.to_string());
+        }
+    }
+}
+
+fn extract_default_port_expr(expr: &str) -> Option<u16> {
+    let trimmed = expr.trim().trim_matches('"').trim_matches('\'');
+    if let Ok(port) = trimmed.parse::<u16>() {
+        return (port > 0).then_some(port);
+    }
+    if let Some(inner) = trimmed.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        if let Some((_, fallback)) = inner.split_once(":-") {
+            return extract_default_port_expr(fallback);
+        }
+        if let Some((_, fallback)) = inner.split_once('-') {
+            return extract_default_port_expr(fallback);
+        }
+    }
+    None
+}
+
+fn split_colon_depth_zero(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'{' {
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'}' && depth > 0 {
+            depth -= 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b':' && depth == 0 {
+            parts.push(&raw[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    parts.push(&raw[start..]);
+    parts
+}
+
+fn extract_compose_host_port(port_val: &serde_yaml::Value) -> Option<u16> {
+    match port_val {
+        serde_yaml::Value::Number(n) => n
+            .as_u64()
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|&p| p > 0),
+        serde_yaml::Value::String(s) => {
+            let without_proto = s.trim().split('/').next().unwrap_or(s).trim();
+            let parts = split_colon_depth_zero(without_proto);
+            if parts.len() >= 2 {
+                extract_default_port_expr(parts[parts.len() - 2])
+            } else {
+                extract_default_port_expr(without_proto)
+            }
+        }
+        serde_yaml::Value::Mapping(map) => map
+            .get(serde_yaml::Value::String("published".to_string()))
+            .and_then(|published| match published {
+                serde_yaml::Value::Number(n) => n
+                    .as_u64()
+                    .and_then(|v| u16::try_from(v).ok())
+                    .filter(|&p| p > 0),
+                serde_yaml::Value::String(s) => extract_default_port_expr(s),
+                _ => None,
+            }),
+        _ => None,
+    }
+}
+
+fn short_compose_image(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    trimmed
+        .strip_prefix("docker.io/library/")
+        .or_else(|| trimmed.strip_prefix("docker.io/"))
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn derive_official_template_metadata(spec: &OfficialTemplateSpec) -> DerivedTemplateMetadata {
+    let compose_files: Vec<(&str, &str)> = spec
+        .files
+        .iter()
+        .copied()
+        .filter(|(rel, _)| {
+            let lower = rel.to_ascii_lowercase();
+            lower.ends_with("compose.yml") || lower.ends_with("compose.yaml")
+        })
+        .collect();
+
+    let parsed_recipe =
+        wpmmcc_env_providers::parse_and_validate_workspace_recipe(spec.workspace_toml).ok();
+
+    let requires_docker = !compose_files.is_empty()
+        || parsed_recipe.as_ref().is_some_and(|recipe| {
+            recipe.services.iter().any(|svc| {
+                wpmmcc_env_providers::is_compose_provider(&svc.provider)
+                    || svc.compose_file.is_some()
+            })
+        });
+
+    let mut runtimes = Vec::new();
+    let mut default_ports = Vec::new();
+    let mut services_summary = Vec::new();
+    let mut env_keys = Vec::new();
+
+    if requires_docker {
+        push_unique_str(&mut runtimes, "docker".to_string());
+    }
+
+    let mut compose_service_entries_added = 0usize;
+    for (_rel, compose_yaml) in &compose_files {
+        if let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(compose_yaml)
+            && let Some(services) = doc.get("services").and_then(serde_yaml::Value::as_mapping)
+        {
+            for (svc_key, svc_val) in services {
+                let Some(svc_name) = svc_key.as_str() else {
+                    continue;
+                };
+                let image = svc_val
+                    .get("image")
+                    .and_then(serde_yaml::Value::as_str)
+                    .map(short_compose_image)
+                    .filter(|s| !s.is_empty());
+                let summary = match image {
+                    Some(img) => format!("{svc_name} ({img})"),
+                    None => svc_name.to_string(),
+                };
+                push_unique_str(&mut services_summary, summary);
+                compose_service_entries_added += 1;
+
+                if let Some(ports) = svc_val.get("ports").and_then(serde_yaml::Value::as_sequence) {
+                    for port_entry in ports {
+                        if let Some(host_port) = extract_compose_host_port(port_entry) {
+                            push_unique_port(&mut default_ports, host_port);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(recipe) = parsed_recipe {
+        for svc in &recipe.services {
+            for (rt_name, rt_ver) in &svc.runtimes {
+                let formatted = if rt_ver.trim().is_empty() {
+                    rt_name.trim().to_string()
+                } else {
+                    format!("{} {}", rt_name.trim(), rt_ver.trim())
+                };
+                push_unique_str(&mut runtimes, formatted);
+            }
+
+            let provider = svc.provider.trim();
+            let is_compose = wpmmcc_env_providers::is_compose_provider(provider);
+            if !is_compose
+                && !provider.is_empty()
+                && (provider != "mise" || svc.runtimes.is_empty())
+            {
+                push_unique_str(&mut runtimes, provider.to_string());
+            }
+
+            if let Some(port) = svc.port.and_then(|p| u16::try_from(p).ok()) {
+                push_unique_port(&mut default_ports, port);
+            }
+
+            if !is_compose || compose_service_entries_added == 0 {
+                let label = if svc.label.trim().is_empty() {
+                    svc.id.clone()
+                } else {
+                    svc.label.trim().to_string()
+                };
+                push_unique_str(&mut services_summary, label);
+            }
+        }
+    }
+
+    extract_env_example_keys(spec.env_example, &mut env_keys);
+    for (_rel, compose_yaml) in &compose_files {
+        for req_var in wpmmcc_env_providers::extract_required_compose_vars(compose_yaml) {
+            push_unique_str(&mut env_keys, req_var);
+        }
+    }
+
+    DerivedTemplateMetadata {
+        requires_docker,
+        runtimes,
+        default_ports,
+        services_summary,
+        env_keys,
+    }
+}
+
 /// List all built-in official free starter templates (100% login-free).
 pub fn list_official_templates() -> Vec<OfficialTemplateSummary> {
     iter_official_templates()
-        .map(|spec| OfficialTemplateSummary {
-            template_id: spec.id.to_string(),
-            name: spec.name.to_string(),
-            version: spec.version.to_string(),
-            profile: spec.profile,
-            primary_category: wpmmcc_protocol::infer_primary_category(spec.category).to_string(),
-            category: spec.category.to_string(),
-            description: spec.description.to_string(),
-            tags: spec.tags.iter().map(|s| (*s).to_string()).collect(),
-            requires_login: false,
+        .map(|spec| {
+            let meta = derive_official_template_metadata(spec);
+            OfficialTemplateSummary {
+                template_id: spec.id.to_string(),
+                name: spec.name.to_string(),
+                version: spec.version.to_string(),
+                profile: spec.profile,
+                primary_category: wpmmcc_protocol::infer_primary_category(spec.category)
+                    .to_string(),
+                category: spec.category.to_string(),
+                description: spec.description.to_string(),
+                tags: spec.tags.iter().map(|s| (*s).to_string()).collect(),
+                requires_login: false,
+                requires_docker: meta.requires_docker,
+                runtimes: meta.runtimes,
+                default_ports: meta.default_ports,
+                services_summary: meta.services_summary,
+                env_keys: meta.env_keys,
+            }
         })
         .collect()
 }
@@ -3057,5 +3310,93 @@ mod tests {
             }
         }
         assert!(inspected_images >= 40, "expected >= 40 official template images checked");
+    }
+
+    #[test]
+    fn all_45_official_templates_derive_factual_runtime_port_service_and_env_metadata() {
+        let summaries = list_official_templates();
+        assert_eq!(summaries.len(), 45);
+
+        let mut docker_count = 0usize;
+        let mut non_docker_count = 0usize;
+        for item in &summaries {
+            assert!(
+                !item.runtimes.is_empty(),
+                "template `{}` must report at least one runtime",
+                item.template_id
+            );
+            assert!(
+                !item.services_summary.is_empty(),
+                "template `{}` must report non-empty services_summary",
+                item.template_id
+            );
+            assert!(
+                !item.env_keys.is_empty(),
+                "template `{}` must report non-empty env_keys from .env.example/compose",
+                item.template_id
+            );
+            if item.requires_docker {
+                docker_count += 1;
+                assert!(
+                    item.runtimes.iter().any(|r| r == "docker"),
+                    "docker template `{}` must include `docker` in runtimes: {:?}",
+                    item.template_id,
+                    item.runtimes
+                );
+                assert!(
+                    !item.default_ports.is_empty(),
+                    "docker template `{}` must report at least one default port",
+                    item.template_id
+                );
+            } else {
+                non_docker_count += 1;
+                assert!(
+                    !item.runtimes.iter().any(|r| r == "docker"),
+                    "non-docker template `{}` must not include `docker` in runtimes: {:?}",
+                    item.template_id,
+                    item.runtimes
+                );
+            }
+        }
+        assert!(docker_count >= 35, "expected >= 35 docker templates, got {docker_count}");
+        assert!(non_docker_count >= 5, "expected >= 5 non-docker templates, got {non_docker_count}");
+
+        // Spot-check factual metadata on representative non-Docker, Docker, and multi-port templates
+        let vite = summaries
+            .iter()
+            .find(|s| s.template_id == "official-web-vite-api")
+            .unwrap();
+        assert!(!vite.requires_docker);
+        assert!(vite.runtimes.iter().any(|r| r.starts_with("python")));
+        assert!(vite.runtimes.iter().any(|r| r == "caddy"));
+        assert_eq!(vite.default_ports, vec![18310, 18311, 18312]);
+        assert!(vite.env_keys.iter().any(|k| k == "API_PORT"));
+
+        let wp = summaries
+            .iter()
+            .find(|s| s.template_id == "official-web-wordpress-cms")
+            .unwrap();
+        assert!(wp.requires_docker);
+        assert!(wp.default_ports.contains(&18340));
+        assert!(wp.services_summary.iter().any(|s| s.contains("wordpress")));
+        assert!(wp.services_summary.iter().any(|s| s.contains("mariadb")));
+        assert!(wp.env_keys.iter().any(|k| k == "WP_DB_PASS"));
+
+        let minio = summaries
+            .iter()
+            .find(|s| s.template_id == "official-script-minio-objects")
+            .unwrap();
+        assert!(minio.requires_docker);
+        assert!(minio.default_ports.contains(&18450));
+        assert!(minio.default_ports.contains(&18650));
+        assert!(minio.env_keys.iter().any(|k| k == "MINIO_ROOT_PASSWORD"));
+
+        let pio = summaries
+            .iter()
+            .find(|s| s.template_id == "official-hardware-pio")
+            .unwrap();
+        assert!(!pio.requires_docker);
+        assert!(pio.runtimes.iter().any(|r| r == "platformio"));
+        assert!(pio.env_keys.iter().any(|k| k == "PIO_BOARD"));
     }
 }

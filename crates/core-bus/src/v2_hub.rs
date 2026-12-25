@@ -93,6 +93,59 @@ pub fn canonical_official_catalog_signing_bytes(
     .into_bytes()
 }
 
+fn expand_catalog_query_terms(q: &str, taxonomy: Option<&CatalogTaxonomyBundle>) -> Vec<String> {
+    let ql = q.trim().to_lowercase();
+    if ql.is_empty() {
+        return Vec::new();
+    }
+    let mut terms = vec![ql.clone()];
+    if ql.chars().count() < 2 {
+        return terms;
+    }
+    if let Some(tax) = taxonomy {
+        for tag in &tax.tags {
+            if !tag.enabled {
+                continue;
+            }
+            let tid = tag.id.trim().to_lowercase();
+            let tzh = tag.label_zh.trim().to_lowercase();
+            let syns: Vec<String> = tag
+                .synonyms
+                .iter()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let matched = (!tid.is_empty() && (tid == ql || tid.contains(&ql) || (tid.chars().count() >= 2 && ql.contains(&tid))))
+                || (!tzh.is_empty() && (tzh.contains(&ql) || (tzh.chars().count() >= 2 && ql.contains(&tzh))))
+                || syns
+                    .iter()
+                    .any(|s| s.contains(&ql) || (s.chars().count() >= 2 && ql.contains(s.as_str())));
+            if matched {
+                if !tid.is_empty() && !terms.contains(&tid) {
+                    terms.push(tid);
+                }
+                if !tzh.is_empty() && !terms.contains(&tzh) {
+                    terms.push(tzh);
+                }
+                for s in syns {
+                    if !terms.contains(&s) {
+                        terms.push(s);
+                    }
+                }
+            }
+        }
+    }
+    terms
+}
+
+fn matches_any_query_term(haystack: &str, terms: &[String]) -> bool {
+    if haystack.trim().is_empty() {
+        return false;
+    }
+    let lower = haystack.to_lowercase();
+    terms.iter().any(|t| lower.contains(t.as_str()))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct PersistedIntegrationsStore {
     #[serde(default)]
@@ -2331,7 +2384,7 @@ impl CommandBus {
         api_base_url: Option<&str>,
         force: bool,
     ) -> Result<CachedOfficialCatalog, CommandError> {
-        self.sync_official_curated_catalog_with_timeout(api_base_url, force, Duration::from_secs(8))
+        self.sync_official_curated_catalog_with_timeout(api_base_url, force, Duration::from_secs(20))
             .await
     }
 
@@ -3613,22 +3666,51 @@ impl CommandBus {
                     .into_iter()
                     .collect();
                 let q = query.as_deref().unwrap_or("").trim().to_lowercase();
+                let query_terms = expand_catalog_query_terms(&q, snap.taxonomy.as_ref());
                 let cat_f = category.as_deref().unwrap_or("").trim();
                 let form_f = delivery_form.as_deref().unwrap_or("").trim();
                 let filtered: Vec<&OssCatalogItem> = all
                     .iter()
                     .filter(|it| {
-                        (it.status.is_empty() || it.status == "active")
-                            && (cat_f.is_empty()
-                                || it.cat == cat_f
-                                || it.primary_category == cat_f
-                                || it.subcategory == cat_f)
-                            && (form_f.is_empty() || it.delivery_form == form_f)
-                            && (q.is_empty()
-                                || it.name.to_lowercase().contains(&q)
-                                || it.desc.to_lowercase().contains(&q)
-                                || it.tags.to_lowercase().contains(&q)
-                                || it.lang.to_lowercase().contains(&q))
+                        let status_ok = it.status.is_empty() || it.status == "active";
+                        let cat_ok = if cat_f.is_empty() || cat_f.eq_ignore_ascii_case("all") {
+                            true
+                        } else if let Some(tag_val) = cat_f.strip_prefix("tag:") {
+                            let tl = tag_val.trim().to_ascii_lowercase();
+                            it.tags
+                                .split(',')
+                                .any(|t| t.trim().eq_ignore_ascii_case(&tl))
+                        } else if let Some(sub_val) = cat_f.strip_prefix("sub:") {
+                            let sl = sub_val.trim();
+                            it.subcategory.eq_ignore_ascii_case(sl) || it.sub.eq_ignore_ascii_case(sl)
+                        } else {
+                            it.cat.eq_ignore_ascii_case(cat_f)
+                                || it.primary_category.eq_ignore_ascii_case(cat_f)
+                                || it.subcategory.eq_ignore_ascii_case(cat_f)
+                                || it.sub.eq_ignore_ascii_case(cat_f)
+                                || it
+                                    .tags
+                                    .split(',')
+                                    .any(|t| t.trim().eq_ignore_ascii_case(cat_f))
+                        };
+                        let form_ok = form_f.is_empty()
+                            || form_f.eq_ignore_ascii_case("all")
+                            || it.delivery_form.eq_ignore_ascii_case(form_f);
+                        let query_ok = query_terms.is_empty()
+                            || matches_any_query_term(&it.title, &query_terms)
+                            || matches_any_query_term(&it.title_en, &query_terms)
+                            || matches_any_query_term(&it.name, &query_terms)
+                            || matches_any_query_term(&it.slug, &query_terms)
+                            || matches_any_query_term(&it.summary, &query_terms)
+                            || matches_any_query_term(&it.desc, &query_terms)
+                            || matches_any_query_term(&it.description_md, &query_terms)
+                            || matches_any_query_term(&it.tags, &query_terms)
+                            || matches_any_query_term(&it.lang, &query_terms)
+                            || matches_any_query_term(&it.primary_category, &query_terms)
+                            || matches_any_query_term(&it.subcategory, &query_terms)
+                            || matches_any_query_term(&it.cat, &query_terms)
+                            || matches_any_query_term(&it.sub, &query_terms);
+                        status_ok && cat_ok && form_ok && query_ok
                     })
                     .collect();
                 let total = filtered.len();
@@ -4054,22 +4136,71 @@ impl CommandBus {
                     .into_iter()
                     .collect();
                 let q = query.as_deref().unwrap_or("").trim().to_lowercase();
+                let query_terms = expand_catalog_query_terms(&q, snap.taxonomy.as_ref());
                 let cid = category_id.as_deref().unwrap_or("").trim();
                 let kd = kind.as_deref().unwrap_or("").trim();
                 let filtered: Vec<&SkillCatalogItem> = all
                     .iter()
                     .filter(|it| {
-                        it.can_publish
-                            && (cid.is_empty()
-                                || it.primary_category == cid
-                                || it.category_id == cid
-                                || it.category_name == cid)
-                            && (kd.is_empty() || it.kind == kd)
-                            && (q.is_empty()
-                                || it.name.to_lowercase().contains(&q)
-                                || it.slug.to_lowercase().contains(&q)
-                                || it.description.to_lowercase().contains(&q)
-                                || it.publisher.to_lowercase().contains(&q))
+                        let cat_ok = if cid.is_empty() || cid.eq_ignore_ascii_case("all") {
+                            true
+                        } else if let Some(tag_val) = cid.strip_prefix("tag:") {
+                            let tv = tag_val.trim();
+                            it.tags.iter().any(|t| t.eq_ignore_ascii_case(tv))
+                        } else if let Some(agent_val) = cid.strip_prefix("agent:") {
+                            let av = agent_val.trim();
+                            it.compatible_agents.iter().any(|a| a.eq_ignore_ascii_case(av))
+                        } else if let Some(sub_val) = cid.strip_prefix("sub:") {
+                            let sv = sub_val.trim();
+                            it.subcategory.eq_ignore_ascii_case(sv)
+                        } else if let Some(form_val) = cid
+                            .strip_prefix("delivery_form:")
+                            .or_else(|| cid.strip_prefix("form:"))
+                        {
+                            let fv = form_val.trim();
+                            it.kind.eq_ignore_ascii_case(fv) || it.runtime.eq_ignore_ascii_case(fv)
+                        } else {
+                            it.primary_category.eq_ignore_ascii_case(cid)
+                                || it.subcategory.eq_ignore_ascii_case(cid)
+                                || it.category_id.eq_ignore_ascii_case(cid)
+                                || it.category_name.eq_ignore_ascii_case(cid)
+                                || it.tags.iter().any(|t| t.eq_ignore_ascii_case(cid))
+                                || it.compatible_agents.iter().any(|a| a.eq_ignore_ascii_case(cid))
+                        };
+                        let kind_ok = if kd.is_empty() || kd.eq_ignore_ascii_case("all") {
+                            true
+                        } else if kd.eq_ignore_ascii_case("mcp_all") || kd.eq_ignore_ascii_case("mcp") {
+                            matches!(
+                                it.kind.to_ascii_lowercase().as_str(),
+                                "mcp_stdio" | "mcp_http" | "mcp_sse"
+                            )
+                        } else if kd.contains(',') {
+                            kd.split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .any(|want| it.kind.eq_ignore_ascii_case(want))
+                        } else {
+                            it.kind.eq_ignore_ascii_case(kd)
+                        };
+                        let query_ok = query_terms.is_empty()
+                            || matches_any_query_term(&it.title, &query_terms)
+                            || matches_any_query_term(&it.title_en, &query_terms)
+                            || matches_any_query_term(&it.name, &query_terms)
+                            || matches_any_query_term(&it.slug, &query_terms)
+                            || matches_any_query_term(&it.summary, &query_terms)
+                            || matches_any_query_term(&it.description, &query_terms)
+                            || matches_any_query_term(&it.description_md, &query_terms)
+                            || matches_any_query_term(&it.publisher, &query_terms)
+                            || matches_any_query_term(&it.primary_category, &query_terms)
+                            || matches_any_query_term(&it.subcategory, &query_terms)
+                            || matches_any_query_term(&it.category_name, &query_terms)
+                            || it.tags.iter().any(|t| matches_any_query_term(t, &query_terms))
+                            || it.tools.iter().any(|t| matches_any_query_term(t, &query_terms))
+                            || it
+                                .compatible_agents
+                                .iter()
+                                .any(|a| matches_any_query_term(a, &query_terms));
+                        it.can_publish && cat_ok && kind_ok && query_ok
                     })
                     .collect();
                 let total = filtered.len();
@@ -6783,6 +6914,7 @@ mod tests {
             version: "2.0.0".into(),
             updated_by: "admin".into(),
             updated_at: "2026-12-19T00:00:00Z".into(),
+            ..Default::default()
         }];
 
         let oss_sha = sha256_hex_bytes(&serde_json::to_vec(&oss_items).unwrap());
@@ -8023,6 +8155,7 @@ exit 1
             delivery_form: "deployable_service".into(),
             health_path: "/health".into(),
             status: "active".into(),
+            ..Default::default()
         }];
         let skill_items: Vec<SkillCatalogItem> = vec![];
         let connectors = vec![McpPlatformCatalogItem {
@@ -8042,6 +8175,7 @@ exit 1
             oauth_client_id: Some("cli_v3_synced".into()),
             container_env_keys: vec![],
             status: "active".into(),
+            ..Default::default()
         }];
         let taxonomy = CatalogTaxonomyBundle {
             categories: vec![wpmmcc_protocol::TaxonomyCategorySpec {
@@ -8197,6 +8331,269 @@ exit 1
         assert!(plats.iter().any(|p| p["platform"] == "forgejo" && p["base_url"] == "https://codeberg.org/api/v1"));
 
         srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn wave2a_catalog_multifield_synonym_search_and_mcp_all_pagination() {
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let tmp = std::env::temp_dir().join(format!("wpmmcc-w2a-search-{}", Uuid::new_v4().simple()));
+        let prof = ProfileConfig::resolve_with_home(&tmp, Some("w2a-search"));
+        let bus = CommandBus::new_test_unlocked(prof);
+
+        let oss_items = vec![
+            OssCatalogItem {
+                id: 1,
+                slug: "metabase".into(),
+                primary_category: "data-bi".into(),
+                subcategory: "bi-analytics".into(),
+                cat: "BI".into(),
+                sub: "bi-analytics".into(),
+                delivery_form: "deployable_service".into(),
+                name: "metabase/metabase".into(),
+                title: "Metabase 数据分析".into(),
+                title_en: "Metabase Business Intelligence".into(),
+                summary: "Open source SQL analytics".into(),
+                description_md: "## BI Charts\nBuild SQL dashboards.".into(),
+                tags: "bi,sql,analytics".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+            OssCatalogItem {
+                id: 2,
+                slug: "ripgrep".into(),
+                primary_category: "client-apps".into(),
+                subcategory: "cli-devtool".into(),
+                cat: "CLI".into(),
+                sub: "cli-devtool".into(),
+                delivery_form: "cli_desktop_tool".into(),
+                name: "BurntSushi/ripgrep".into(),
+                title: "ripgrep 极速检索".into(),
+                title_en: "Fast Regex Search CLI".into(),
+                summary: "Recursive line-oriented search tool".into(),
+                tags: "cli,regex".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+        ];
+        let skill_items = vec![
+            SkillCatalogItem {
+                id: "sk_1".into(),
+                slug: "pr-reviewer".into(),
+                name: "PR Reviewer".into(),
+                title: "代码审查专家".into(),
+                title_en: "Pull Request Security Auditor".into(),
+                summary: "Automated diff audit".into(),
+                description: "Audits diffs".into(),
+                description_md: "Detects SQL injection and RBAC drift.".into(),
+                kind: "skill_md".into(),
+                primary_category: "ai-agents".into(),
+                subcategory: "code-review".into(),
+                category_id: "ai-agents".into(),
+                category_name: "AI Agents".into(),
+                publisher: "Anthropic".into(),
+                compatible_agents: vec!["claude-code".into()],
+                tags: vec!["code-review".into(), "security".into()],
+                tools: vec!["diff_inspector".into()],
+                can_publish: true,
+                ..Default::default()
+            },
+            SkillCatalogItem {
+                id: "mcp_1".into(),
+                slug: "pg-stdio".into(),
+                name: "Postgres Stdio".into(),
+                kind: "mcp_stdio".into(),
+                primary_category: "data-bi".into(),
+                subcategory: "relational-cache".into(),
+                category_id: "data-bi".into(),
+                category_name: "Data".into(),
+                publisher: "MCP".into(),
+                compatible_agents: vec!["codex".into()],
+                tags: vec!["postgresql".into()],
+                tools: vec!["run_sql_query".into()],
+                can_publish: true,
+                ..Default::default()
+            },
+            SkillCatalogItem {
+                id: "mcp_2".into(),
+                slug: "cf-http".into(),
+                name: "Cloudflare HTTP".into(),
+                kind: "mcp_http".into(),
+                primary_category: "automation-ops".into(),
+                subcategory: "observability".into(),
+                category_id: "automation-ops".into(),
+                category_name: "Ops".into(),
+                publisher: "Cloudflare".into(),
+                compatible_agents: vec!["claude-code".into(), "cursor".into()],
+                tags: vec!["cloud-platform".into()],
+                tools: vec!["workers_logs".into()],
+                can_publish: true,
+                ..Default::default()
+            },
+            SkillCatalogItem {
+                id: "mcp_3".into(),
+                slug: "legacy-sse".into(),
+                name: "Metrics SSE".into(),
+                kind: "mcp_sse".into(),
+                primary_category: "automation-ops".into(),
+                subcategory: "observability".into(),
+                category_id: "automation-ops".into(),
+                category_name: "Ops".into(),
+                publisher: "Community".into(),
+                compatible_agents: vec!["cursor".into()],
+                tags: vec!["monitoring".into()],
+                tools: vec!["tail_metrics_stream".into()],
+                can_publish: true,
+                ..Default::default()
+            },
+        ];
+        let taxonomy = CatalogTaxonomyBundle {
+            categories: vec![],
+            subcategories: vec![],
+            tags: vec![wpmmcc_protocol::TaxonomyTagSpec {
+                id: "bi".into(),
+                label_zh: "商业智能".into(),
+                synonyms: vec!["报表".into(), "数据看板".into()],
+                enabled: true,
+            }],
+        };
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_b64 = B64.encode(kp.public_key().as_ref());
+        let oss_sha = sha256_hex_bytes(&serde_json::to_vec(&oss_items).unwrap());
+        let sk_sha = sha256_hex_bytes(&serde_json::to_vec(&skill_items).unwrap());
+        let tax_sha = sha256_hex_bytes(&serde_json::to_vec(&taxonomy).unwrap());
+        let manifest = OfficialCatalogSnapshotManifest {
+            schema: "wpmmcc.official.catalog.v3".into(),
+            catalog_version: "2026.12.25-v3".into(),
+            sequence: 7,
+            issued_at: "2026-12-25T00:00:00Z".into(),
+            oss_sha256: oss_sha.clone(),
+            skills_sha256: sk_sha.clone(),
+            industry_solutions_sha256: None,
+            connectors_sha256: None,
+            taxonomy_sha256: Some(tax_sha.clone()),
+            workflow_templates_sha256: None,
+            public_key_b64: pub_b64.clone(),
+            signature_b64: String::new(),
+        };
+        let sig_b64 = B64.encode(kp.sign(&manifest.canonical_signing_bytes()).as_ref());
+        let cache_dir = bus.profile.data_dir.join("official-catalog-cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let cached = CachedOfficialCatalog {
+            schema: manifest.schema,
+            catalog_version: manifest.catalog_version,
+            sequence: manifest.sequence,
+            issued_at: manifest.issued_at,
+            synced_at: "2026-12-25T00:00:00Z".into(),
+            source_url: "https://api.wpmmcc.dev".into(),
+            public_key_b64: pub_b64,
+            signature_b64: sig_b64,
+            oss_sha256: oss_sha,
+            skills_sha256: sk_sha,
+            industry_solutions_sha256: None,
+            connectors_sha256: None,
+            taxonomy_sha256: Some(tax_sha),
+            workflow_templates_sha256: None,
+            oss_items,
+            skill_items,
+            taxonomy: Some(taxonomy),
+            mcp_connectors: vec![],
+            workflow_templates: vec![],
+        };
+        fs::write(
+            cache_dir.join("snapshot.json"),
+            serde_json::to_vec_pretty(&cached).unwrap(),
+        )
+        .unwrap();
+
+        // 1. OSS search matches via taxonomy synonym ("报表" -> tag "bi" -> Metabase) & title_en
+        let syn_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::OssCatalogSearch {
+                    query: Some("报表".into()),
+                    category: None,
+                    delivery_form: None,
+                    api_base_url: None,
+                    force_sync: None,
+                    page: Some(1),
+                    page_size: Some(10),
+                },
+            )
+            .await;
+        assert!(syn_res.ok, "{:?}", syn_res.error);
+        let syn_data = syn_res.data.unwrap();
+        assert_eq!(syn_data["total"], 1);
+        assert_eq!(syn_data["items"][0]["slug"], "metabase");
+
+        // 2. Skill search: `kind = Some("all")` returns all 4; `kind = Some("mcp_all")` returns all 3 MCP kinds with accurate pagination
+        let all_sk = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::SkillCatalogSearch {
+                    query: None,
+                    category_id: Some("all".into()),
+                    kind: Some("all".into()),
+                    api_base_url: None,
+                    force_sync: None,
+                    page: Some(1),
+                    page_size: Some(2),
+                },
+            )
+            .await;
+        assert!(all_sk.ok);
+        let all_sk_data = all_sk.data.unwrap();
+        assert_eq!(all_sk_data["total"], 4);
+        assert_eq!(all_sk_data["items"].as_array().unwrap().len(), 2);
+
+        let mcp_all = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::SkillCatalogSearch {
+                    query: None,
+                    category_id: None,
+                    kind: Some("mcp_all".into()),
+                    api_base_url: None,
+                    force_sync: None,
+                    page: Some(2),
+                    page_size: Some(2),
+                },
+            )
+            .await;
+        assert!(mcp_all.ok);
+        let mcp_all_data = mcp_all.data.unwrap();
+        assert_eq!(mcp_all_data["total"], 3);
+        assert_eq!(mcp_all_data["items"].as_array().unwrap().len(), 1);
+
+        // 3. Skill search matches `tools`, `title_en`, `description_md`, `agent:` filter
+        let tool_hit = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::SkillCatalogSearch {
+                    query: Some("tail_metrics_stream".into()),
+                    category_id: Some("agent:cursor".into()),
+                    kind: Some("mcp_all".into()),
+                    api_base_url: None,
+                    force_sync: None,
+                    page: Some(1),
+                    page_size: Some(10),
+                },
+            )
+            .await;
+        assert!(tool_hit.ok);
+        let th_data = tool_hit.data.unwrap();
+        assert_eq!(th_data["total"], 1);
+        assert_eq!(th_data["items"][0]["slug"], "legacy-sse");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -411,6 +411,42 @@ enum Commands {
     },
 }
 
+#[derive(clap::Args)]
+struct DataConnectionConnectArgs {
+    #[arg(long = "workspace-id", default_value = "personal")]
+    workspace_id: String,
+    #[arg(long = "platform-id")]
+    platform_id: String,
+    #[arg(long = "app-name")]
+    app_name: String,
+    #[arg(long = "transport-kind", default_value = "official_remote_http")]
+    transport_kind: String,
+    #[arg(long = "auth-mode", default_value = "bearer_token")]
+    auth_mode: String,
+    #[arg(long = "endpoint-url")]
+    endpoint_url: Option<String>,
+    #[arg(long = "token")]
+    token_or_secret: Option<String>,
+    #[arg(long = "oauth-code")]
+    oauth_code: Option<String>,
+    #[arg(long = "oauth-state")]
+    oauth_state: Option<String>,
+    #[arg(long = "oauth-code-verifier")]
+    oauth_code_verifier: Option<String>,
+    #[arg(long = "target-host-id")]
+    target_host_id: Option<String>,
+    #[arg(long = "container-image")]
+    container_image: Option<String>,
+    #[arg(long = "org-connection-id")]
+    org_connection_id: Option<String>,
+    #[arg(long = "granted-scopes")]
+    granted_scopes: Option<String>,
+    #[arg(long = "oauth-client-id")]
+    oauth_client_id: Option<String>,
+    #[arg(long = "oauth-authorize-url")]
+    oauth_authorize_url: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum DataConnectionSub {
     /// List connected DataConnection apps.
@@ -419,36 +455,7 @@ enum DataConnectionSub {
         workspace_id: Option<String>,
     },
     /// Connect or start OAuth2 PKCE for a DataConnection app.
-    Connect {
-        #[arg(long = "workspace-id", default_value = "personal")]
-        workspace_id: String,
-        #[arg(long = "platform-id")]
-        platform_id: String,
-        #[arg(long = "app-name")]
-        app_name: String,
-        #[arg(long = "transport-kind", default_value = "official_remote_http")]
-        transport_kind: String,
-        #[arg(long = "auth-mode", default_value = "bearer_token")]
-        auth_mode: String,
-        #[arg(long = "endpoint-url")]
-        endpoint_url: Option<String>,
-        #[arg(long = "token")]
-        token_or_secret: Option<String>,
-        #[arg(long = "oauth-code")]
-        oauth_code: Option<String>,
-        #[arg(long = "oauth-state")]
-        oauth_state: Option<String>,
-        #[arg(long = "oauth-code-verifier")]
-        oauth_code_verifier: Option<String>,
-        #[arg(long = "target-host-id")]
-        target_host_id: Option<String>,
-        #[arg(long = "container-image")]
-        container_image: Option<String>,
-        #[arg(long = "org-connection-id")]
-        org_connection_id: Option<String>,
-        #[arg(long = "granted-scopes")]
-        granted_scopes: Option<String>,
-    },
+    Connect(Box<DataConnectionConnectArgs>),
     /// Grant a connected DataConnection app to an agent, project, or workflow.
     Grant {
         #[arg(long = "workspace-id", default_value = "personal")]
@@ -463,6 +470,20 @@ enum DataConnectionSub {
         access_mode: String,
         #[arg(long = "allowed-tool")]
         allowed_tools: Vec<String>,
+    },
+    /// List persisted DataConnection grants in a workspace.
+    GrantsList {
+        #[arg(long = "workspace-id")]
+        workspace_id: Option<String>,
+        #[arg(long = "app-id")]
+        app_id: Option<String>,
+    },
+    /// Revoke a persisted DataConnection grant by grant_id.
+    GrantRevoke {
+        #[arg(long = "workspace-id")]
+        workspace_id: Option<String>,
+        #[arg(long = "grant-id")]
+        grant_id: String,
     },
     /// Invoke a tool on a DataConnection app.
     Invoke {
@@ -4377,37 +4398,24 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             DataConnectionSub::List { workspace_id } => {
                 CommandRequest::DataConnectionList { workspace_id }
             }
-            DataConnectionSub::Connect {
-                workspace_id,
-                platform_id,
-                app_name,
-                transport_kind,
-                auth_mode,
-                endpoint_url,
-                token_or_secret,
-                oauth_code,
-                oauth_state,
-                oauth_code_verifier,
-                target_host_id,
-                container_image,
-                org_connection_id,
-                granted_scopes,
-            } => CommandRequest::DataConnectionConnect {
+            DataConnectionSub::Connect(args) => CommandRequest::DataConnectionConnect {
                 req: DataConnectionConnectReq {
-                    workspace_id,
-                    platform_id,
-                    app_name,
-                    transport_kind,
-                    auth_mode,
-                    endpoint_url,
-                    token_or_secret,
-                    oauth_code,
-                    oauth_state,
-                    oauth_code_verifier,
-                    target_host_id,
-                    container_image,
-                    org_connection_id,
-                    granted_scopes,
+                    workspace_id: args.workspace_id,
+                    platform_id: args.platform_id,
+                    app_name: args.app_name,
+                    transport_kind: args.transport_kind,
+                    auth_mode: args.auth_mode,
+                    endpoint_url: args.endpoint_url,
+                    token_or_secret: args.token_or_secret,
+                    oauth_code: args.oauth_code,
+                    oauth_state: args.oauth_state,
+                    oauth_code_verifier: args.oauth_code_verifier,
+                    target_host_id: args.target_host_id,
+                    container_image: args.container_image,
+                    org_connection_id: args.org_connection_id,
+                    granted_scopes: args.granted_scopes,
+                    oauth_client_id: args.oauth_client_id,
+                    oauth_authorize_url: args.oauth_authorize_url,
                 },
             },
             DataConnectionSub::Grant {
@@ -4426,6 +4434,20 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                     access_mode,
                     allowed_tools,
                 },
+            },
+            DataConnectionSub::GrantsList {
+                workspace_id,
+                app_id,
+            } => CommandRequest::DataConnectionGrantsList {
+                workspace_id,
+                app_id,
+            },
+            DataConnectionSub::GrantRevoke {
+                workspace_id,
+                grant_id,
+            } => CommandRequest::DataConnectionGrantRevoke {
+                workspace_id,
+                grant_id,
             },
             DataConnectionSub::Invoke {
                 workspace_id,
@@ -7486,6 +7508,42 @@ mod tests {
         assert!(matches!(
             build_command_request(dc_grant.command).unwrap(),
             CommandRequest::DataConnectionGrant { req } if req.app_id == "fapp_1"
+        ));
+
+        let dc_grants_list = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "data-connection",
+            "grants-list",
+            "--workspace-id",
+            "personal",
+            "--app-id",
+            "fapp_1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(dc_grants_list.command).unwrap(),
+            CommandRequest::DataConnectionGrantsList {
+                workspace_id: Some(ws),
+                app_id: Some(aid),
+            } if ws == "personal" && aid == "fapp_1"
+        ));
+
+        let dc_grant_revoke = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "data-connection",
+            "grant-revoke",
+            "--workspace-id",
+            "personal",
+            "--grant-id",
+            "dcg_42",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(dc_grant_revoke.command).unwrap(),
+            CommandRequest::DataConnectionGrantRevoke {
+                workspace_id: Some(ws),
+                grant_id,
+            } if ws == "personal" && grant_id == "dcg_42"
         ));
 
         let sim_get = Cli::try_parse_from(["wpmmcc-dev", "simulation-mode", "get"]).unwrap();

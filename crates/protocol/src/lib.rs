@@ -1321,7 +1321,8 @@ pub struct TemplateCategoryPrimarySpec {
     pub subcategories: &'static [TemplateCategorySubSpec],
 }
 
-/// Canonical two-tier template marketplace taxonomy (9 primary groups x 37 leaf categories).
+/// Canonical two-tier unified catalog & template taxonomy (9 primary groups, deduplicated superset
+/// of legacy starter template subcategories and `catalog-standard/taxonomy.json` canonical IDs).
 pub const TEMPLATE_CATEGORY_TAXONOMY: &[TemplateCategoryPrimarySpec] = &[
     TemplateCategoryPrimarySpec {
         id: "web-content",
@@ -1332,6 +1333,17 @@ pub const TEMPLATE_CATEGORY_TAXONOMY: &[TemplateCategoryPrimarySpec] = &[
             TemplateCategorySubSpec { id: "commerce-cms", label_zh: "电商与支付商城", label_en: "E-Commerce & Stores" },
             TemplateCategorySubSpec { id: "docs-blog", label_zh: "文档站与技术博客", label_en: "Docs & Blogs" },
             TemplateCategorySubSpec { id: "docs", label_zh: "知识库与维基站点", label_en: "Knowledge Base & Wikis" },
+            TemplateCategorySubSpec { id: "cms-portal", label_zh: "内容管理与门户", label_en: "CMS & Portals" },
+            TemplateCategorySubSpec { id: "publishing-newsletter", label_zh: "内容出版与邮件订阅", label_en: "Publishing & Newsletters" },
+            TemplateCategorySubSpec { id: "social-media", label_zh: "社媒内容分发", label_en: "Social Media Publishing" },
+            TemplateCategorySubSpec { id: "commerce-retail", label_zh: "电商独立站", label_en: "E-Commerce & Retail" },
+            TemplateCategorySubSpec { id: "payments-billing", label_zh: "支付与订阅计费", label_en: "Payments & Billing" },
+            TemplateCategorySubSpec { id: "hospitality-booking", label_zh: "酒店与预订", label_en: "Hospitality & Booking" },
+            TemplateCategorySubSpec { id: "real-estate", label_zh: "房产与物业门户", label_en: "Real Estate Portals" },
+            TemplateCategorySubSpec { id: "docs-wiki", label_zh: "文档站与内容前端", label_en: "Docs & Wiki Sites" },
+            TemplateCategorySubSpec { id: "marketing-site", label_zh: "营销官网与落地页", label_en: "Marketing & Landing Sites" },
+            TemplateCategorySubSpec { id: "elearning", label_zh: "在线教学", label_en: "E-Learning & Courses" },
+            TemplateCategorySubSpec { id: "web-scraping", label_zh: "网页抓取与内容采集", label_en: "Web Scraping & Crawling" },
         ],
     },
     TemplateCategoryPrimarySpec {
@@ -1345,6 +1357,19 @@ pub const TEMPLATE_CATEGORY_TAXONOMY: &[TemplateCategoryPrimarySpec] = &[
             TemplateCategorySubSpec { id: "baas", label_zh: "BaaS 与身份认证平台", label_en: "BaaS & Auth" },
             TemplateCategorySubSpec { id: "api", label_zh: "后端微服务 API", label_en: "Backend APIs & Services" },
             TemplateCategorySubSpec { id: "lowcode", label_zh: "低代码与表单平台", label_en: "Low-Code Platforms" },
+            TemplateCategorySubSpec { id: "crm", label_zh: "客户关系管理", label_en: "CRM" },
+            TemplateCategorySubSpec { id: "erp", label_zh: "企业资源计划", label_en: "ERP" },
+            TemplateCategorySubSpec { id: "erp-suite", label_zh: "ERP 与制造管理", label_en: "ERP & Manufacturing" },
+            TemplateCategorySubSpec { id: "finance-accounting", label_zh: "财务记账与发票", label_en: "Finance & Accounting" },
+            TemplateCategorySubSpec { id: "hr-payroll", label_zh: "人力资源与薪酬", label_en: "HR & Payroll" },
+            TemplateCategorySubSpec { id: "pos-retail", label_zh: "门店收银与进销存", label_en: "POS & Retail" },
+            TemplateCategorySubSpec { id: "healthcare", label_zh: "医疗与诊所信息系统", label_en: "Healthcare & Clinics" },
+            TemplateCategorySubSpec { id: "inventory-assets", label_zh: "仓储与资产台账", label_en: "Inventory & Assets" },
+            TemplateCategorySubSpec { id: "food-service", label_zh: "餐饮与后厨管理", label_en: "Food Service" },
+            TemplateCategorySubSpec { id: "baas-auth", label_zh: "BaaS 与身份认证", label_en: "BaaS & Authentication" },
+            TemplateCategorySubSpec { id: "headless-data", label_zh: "无头 CMS 与数据后台", label_en: "Headless CMS & Data Backend" },
+            TemplateCategorySubSpec { id: "lowcode-internal", label_zh: "低代码与多维表格", label_en: "Low-Code & Internal Tools" },
+            TemplateCategorySubSpec { id: "fullstack-starter", label_zh: "全栈研发框架", label_en: "Fullstack Starters & Frameworks" },
         ],
     },
     TemplateCategoryPrimarySpec {
@@ -1357,6 +1382,12 @@ pub const TEMPLATE_CATEGORY_TAXONOMY: &[TemplateCategoryPrimarySpec] = &[
             TemplateCategorySubSpec { id: "mcp-agent", label_zh: "MCP 与多智能体工作流", label_en: "MCP & Agent Workflows" },
             TemplateCategorySubSpec { id: "vector-db", label_zh: "向量数据库与语义索引", label_en: "Vector Databases" },
             TemplateCategorySubSpec { id: "llm-ops", label_zh: "模型网关与 LLMOps", label_en: "LLM Gateway & Ops" },
+            TemplateCategorySubSpec { id: "agent-orchestration", label_zh: "智能体编排与应用平台", label_en: "Agent Orchestration" },
+            TemplateCategorySubSpec { id: "llm-runtime", label_zh: "模型推理与网关", label_en: "LLM Runtime & Gateway" },
+            TemplateCategorySubSpec { id: "rag-knowledge", label_zh: "RAG 与知识库", label_en: "RAG & Knowledge Base" },
+            TemplateCategorySubSpec { id: "coding-assistant", label_zh: "编程助手与研发规范", label_en: "Coding Assistant & Dev Specs" },
+            TemplateCategorySubSpec { id: "mcp-server", label_zh: "MCP 服务与工具开发", label_en: "MCP Servers & Tooling" },
+            TemplateCategorySubSpec { id: "prompt-eval", label_zh: "提示词工程与评测", label_en: "Prompt Engineering & Eval" },
         ],
     },
     TemplateCategoryPrimarySpec {
@@ -1370,6 +1401,13 @@ pub const TEMPLATE_CATEGORY_TAXONOMY: &[TemplateCategoryPrimarySpec] = &[
             TemplateCategorySubSpec { id: "analytics", label_zh: "产品埋点与流量分析", label_en: "Analytics & Telemetry" },
             TemplateCategorySubSpec { id: "data-app", label_zh: "交互式数据与 Notebook", label_en: "Data Apps & Notebooks" },
             TemplateCategorySubSpec { id: "storage", label_zh: "对象存储与私有云盘", label_en: "Object Storage & Drives" },
+            TemplateCategorySubSpec { id: "bi-analytics", label_zh: "商业智能与可视化", label_en: "BI & Visualization" },
+            TemplateCategorySubSpec { id: "relational-db", label_zh: "关系型数据库", label_en: "Relational Databases" },
+            TemplateCategorySubSpec { id: "cache-kv", label_zh: "缓存与键值存储", label_en: "Cache & Key-Value" },
+            TemplateCategorySubSpec { id: "search-engine", label_zh: "全文与混合检索", label_en: "Full-Text & Hybrid Search" },
+            TemplateCategorySubSpec { id: "vector-search", label_zh: "向量检索与嵌入引擎", label_en: "Vector Search & Embeddings" },
+            TemplateCategorySubSpec { id: "object-storage", label_zh: "对象存储", label_en: "Object Storage" },
+            TemplateCategorySubSpec { id: "etl-pipeline", label_zh: "ETL 与数据同步管道", label_en: "ETL & Data Pipelines" },
         ],
     },
     TemplateCategoryPrimarySpec {
@@ -1382,6 +1420,14 @@ pub const TEMPLATE_CATEGORY_TAXONOMY: &[TemplateCategoryPrimarySpec] = &[
             TemplateCategorySubSpec { id: "observability", label_zh: "日志监控与可观测告警", label_en: "Observability & Alerts" },
             TemplateCategorySubSpec { id: "search", label_zh: "站内全文检索引擎", label_en: "Full-Text Search" },
             TemplateCategorySubSpec { id: "growth", label_zh: "增长短链与表单收集", label_en: "Growth, Links & Forms" },
+            TemplateCategorySubSpec { id: "workflow-automation", label_zh: "工作流自动化", label_en: "Workflow Automation" },
+            TemplateCategorySubSpec { id: "git-cicd", label_zh: "代码托管与 CI/CD", label_en: "Git Hosting & CI/CD" },
+            TemplateCategorySubSpec { id: "testing-qa", label_zh: "自动化测试与验收", label_en: "Automated Testing & QA" },
+            TemplateCategorySubSpec { id: "gateway-proxy", label_zh: "网关与反向代理", label_en: "Gateway & Reverse Proxy" },
+            TemplateCategorySubSpec { id: "reverse-proxy", label_zh: "反向代理与负载均衡", label_en: "Reverse Proxy & Ingress" },
+            TemplateCategorySubSpec { id: "security-audit", label_zh: "安全扫描与审计", label_en: "Security Scanning & Audit" },
+            TemplateCategorySubSpec { id: "backup-dr", label_zh: "备份与容灾恢复", label_en: "Backup & Disaster Recovery" },
+            TemplateCategorySubSpec { id: "game-server", label_zh: "游戏服务器面板", label_en: "Game Server Panels" },
         ],
     },
     TemplateCategoryPrimarySpec {
@@ -1391,6 +1437,11 @@ pub const TEMPLATE_CATEGORY_TAXONOMY: &[TemplateCategoryPrimarySpec] = &[
         subcategories: &[
             TemplateCategorySubSpec { id: "desktop-app", label_zh: "桌面端 GUI 应用", label_en: "Desktop GUI Apps" },
             TemplateCategorySubSpec { id: "mobile-cross", label_zh: "跨平台移动应用", label_en: "Cross-Platform Mobile" },
+            TemplateCategorySubSpec { id: "desktop-mobile-framework", label_zh: "跨平台桌面与移动框架", label_en: "Cross-Platform Desktop & Mobile Frameworks" },
+            TemplateCategorySubSpec { id: "ui-components", label_zh: "UI 组件与前端设计", label_en: "UI Components & Design Systems" },
+            TemplateCategorySubSpec { id: "dev-cli", label_zh: "开发者命令行工具", label_en: "Developer CLI Tools" },
+            TemplateCategorySubSpec { id: "cli-devtool", label_zh: "命令行与开发效率工具", label_en: "CLI & Developer Tools" },
+            TemplateCategorySubSpec { id: "browser-automation", label_zh: "浏览器自动化", label_en: "Browser Automation" },
         ],
     },
     TemplateCategoryPrimarySpec {
@@ -1402,6 +1453,13 @@ pub const TEMPLATE_CATEGORY_TAXONOMY: &[TemplateCategoryPrimarySpec] = &[
             TemplateCategorySubSpec { id: "iot", label_zh: "物联网网关与设备控制", label_en: "IoT Gateways & Home" },
             TemplateCategorySubSpec { id: "telemetry", label_zh: "设备遥测与工业时序", label_en: "Industrial Telemetry" },
             TemplateCategorySubSpec { id: "iot-logger", label_zh: "串口日志与采数脚本", label_en: "Serial Loggers & Collectors" },
+            TemplateCategorySubSpec { id: "smart-home", label_zh: "智能家居与物联网中枢", label_en: "Smart Home & IoT Hubs" },
+            TemplateCategorySubSpec { id: "iot-home", label_zh: "智能家居与家庭自动化", label_en: "IoT & Smart Home" },
+            TemplateCategorySubSpec { id: "mqtt-messaging", label_zh: "MQTT 与设备通信", label_en: "MQTT & Device Messaging" },
+            TemplateCategorySubSpec { id: "fleet-gps", label_zh: "车队与 GPS 遥测", label_en: "Fleet & GPS Telemetry" },
+            TemplateCategorySubSpec { id: "smart-agriculture", label_zh: "智慧农业", label_en: "Smart Agriculture" },
+            TemplateCategorySubSpec { id: "embedded-firmware", label_zh: "嵌入式固件", label_en: "Embedded Firmware" },
+            TemplateCategorySubSpec { id: "industrial-edge", label_zh: "工业边缘计算与网关", label_en: "Industrial Edge & Gateways" },
         ],
     },
     TemplateCategoryPrimarySpec {
@@ -1413,6 +1471,17 @@ pub const TEMPLATE_CATEGORY_TAXONOMY: &[TemplateCategoryPrimarySpec] = &[
             TemplateCategorySubSpec { id: "im-bot", label_zh: "即时通讯与机器人", label_en: "IM & Chat Bots" },
             TemplateCategorySubSpec { id: "project-mgmt", label_zh: "项目协同与工单", label_en: "Project Management & Ticketing" },
             TemplateCategorySubSpec { id: "crm-erp", label_zh: "CRM 与企业管理", label_en: "CRM & Enterprise ERP" },
+            TemplateCategorySubSpec { id: "knowledge-base", label_zh: "团队知识库", label_en: "Team Knowledge Base" },
+            TemplateCategorySubSpec { id: "project-issue", label_zh: "项目管理与任务协作", label_en: "Projects & Issue Tracking" },
+            TemplateCategorySubSpec { id: "helpdesk-ticketing", label_zh: "客服与工单", label_en: "Helpdesk & Ticketing" },
+            TemplateCategorySubSpec { id: "support-helpdesk", label_zh: "客户支持与工单系统", label_en: "Support & Helpdesk" },
+            TemplateCategorySubSpec { id: "im-chat", label_zh: "即时通讯", label_en: "Instant Messaging" },
+            TemplateCategorySubSpec { id: "im-meeting", label_zh: "即时通讯与音视频会议", label_en: "IM & Video Meetings" },
+            TemplateCategorySubSpec { id: "community-forum", label_zh: "社区论坛", label_en: "Community Forums" },
+            TemplateCategorySubSpec { id: "calendar-booking", label_zh: "预约与日程", label_en: "Calendar & Scheduling" },
+            TemplateCategorySubSpec { id: "doc-office", label_zh: "文档处理与办公", label_en: "Docs & Office Tools" },
+            TemplateCategorySubSpec { id: "office-suite", label_zh: "在线办公套件", label_en: "Office Suite" },
+            TemplateCategorySubSpec { id: "esign-contract", label_zh: "电子签署与合同", label_en: "E-Sign & Contracts" },
         ],
     },
     TemplateCategoryPrimarySpec {
@@ -1424,6 +1493,166 @@ pub const TEMPLATE_CATEGORY_TAXONOMY: &[TemplateCategoryPrimarySpec] = &[
         ],
     },
 ];
+
+fn classify_single_spdx_token(raw: &str) -> &'static str {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .trim();
+    let base = trimmed
+        .split_once(" WITH ")
+        .or_else(|| trimmed.split_once(" with "))
+        .map(|(lhs, _)| lhs.trim())
+        .unwrap_or(trimmed);
+    match base.to_ascii_lowercase().as_str() {
+        "mit"
+        | "apache-2.0"
+        | "bsd-2-clause"
+        | "bsd-3-clause"
+        | "isc"
+        | "zlib"
+        | "postgresql"
+        | "unlicense"
+        | "0bsd" => "permissive",
+        "mpl-2.0"
+        | "lgpl-2.1"
+        | "lgpl-2.1-only"
+        | "lgpl-2.1-or-later"
+        | "lgpl-2.1+"
+        | "lgpl-3.0"
+        | "lgpl-3.0-only"
+        | "lgpl-3.0-or-later"
+        | "lgpl-3.0+"
+        | "epl-2.0" => "weak_copyleft",
+        "gpl-2.0"
+        | "gpl-2.0-only"
+        | "gpl-2.0-or-later"
+        | "gpl-2.0+"
+        | "gpl-3.0"
+        | "gpl-3.0-only"
+        | "gpl-3.0-or-later"
+        | "gpl-3.0+"
+        | "agpl-3.0"
+        | "agpl-3.0-only"
+        | "agpl-3.0-or-later"
+        | "agpl-3.0+"
+        | "osl-3.0" => "strong_copyleft",
+        "busl-1.1"
+        | "bsl-1.1"
+        | "elastic-2.0"
+        | "sspl-1.0"
+        | "licenseref-rsalv2"
+        | "rsalv2"
+        | "licenseref-sustainable-use"
+        | "sustainable-use" => "source_available",
+        _ => "unknown",
+    }
+}
+
+fn spdx_risk_rank(risk: &str) -> u8 {
+    match risk {
+        "permissive" => 0,
+        "weak_copyleft" => 1,
+        "strong_copyleft" => 2,
+        "source_available" => 3,
+        _ => 4,
+    }
+}
+
+/// Classify an SPDX license identifier, legacy alias, or compound (`OR` / `AND` / `/`) expression
+/// into the 5 canonical risk tiers defined in `catalog-standard/taxonomy.json`:
+/// `"permissive"` | `"weak_copyleft"` | `"strong_copyleft"` | `"source_available"` | `"unknown"`.
+pub fn classify_spdx_license_risk(license: &str) -> &'static str {
+    let trimmed = license.trim();
+    if trimmed.is_empty() {
+        return "unknown";
+    }
+    let direct = classify_single_spdx_token(trimmed);
+    if direct != "unknown" {
+        return direct;
+    }
+
+    // Handle disjunctive dual-license expressions (`A OR B`, `Apache-2.0/MIT`) by taking the
+    // lowest-risk (most permissive) option available to the licensee.
+    let or_parts: Vec<&str> = if trimmed.contains(" OR ") {
+        trimmed.split(" OR ").collect()
+    } else if trimmed.contains(" or ") {
+        trimmed.split(" or ").collect()
+    } else if trimmed.contains('/') {
+        trimmed.split('/').collect()
+    } else {
+        Vec::new()
+    };
+    if or_parts.len() > 1 {
+        return or_parts
+            .into_iter()
+            .map(classify_spdx_license_risk)
+            .min_by_key(|r| spdx_risk_rank(r))
+            .unwrap_or("unknown");
+    }
+
+    // Handle conjunctive expressions (`A AND B`) by taking the highest-risk obligation.
+    let and_parts: Vec<&str> = if trimmed.contains(" AND ") {
+        trimmed.split(" AND ").collect()
+    } else if trimmed.contains(" and ") {
+        trimmed.split(" and ").collect()
+    } else {
+        Vec::new()
+    };
+    if and_parts.len() > 1 {
+        return and_parts
+            .into_iter()
+            .map(classify_spdx_license_risk)
+            .max_by_key(|r| spdx_risk_rank(r))
+            .unwrap_or("unknown");
+    }
+
+    "unknown"
+}
+
+/// Map legacy subcategory alias slugs into canonical `catalog-standard/taxonomy.json` subcategory IDs,
+/// while returning already-canonical or unknown slugs trimmed as-is.
+pub fn normalize_catalog_subcategory(subcategory: &str) -> &str {
+    let trimmed = subcategory.trim();
+    if trimmed.eq_ignore_ascii_case("cms") {
+        "cms-portal"
+    } else if trimmed.eq_ignore_ascii_case("commerce-cms") {
+        "commerce-retail"
+    } else if trimmed.eq_ignore_ascii_case("rag") {
+        "rag-knowledge"
+    } else if trimmed.eq_ignore_ascii_case("mcp-agent") {
+        "mcp-server"
+    } else if trimmed.eq_ignore_ascii_case("automation") {
+        "workflow-automation"
+    } else if trimmed.eq_ignore_ascii_case("cicd-devops") {
+        "git-cicd"
+    } else if trimmed.eq_ignore_ascii_case("project-mgmt") {
+        "project-issue"
+    } else if trimmed.eq_ignore_ascii_case("im-bot") {
+        "im-meeting"
+    } else if trimmed.eq_ignore_ascii_case("collab-docs") {
+        "knowledge-base"
+    } else if trimmed.eq_ignore_ascii_case("bi") {
+        "bi-analytics"
+    } else if trimmed.eq_ignore_ascii_case("database")
+        || trimmed.eq_ignore_ascii_case("relational-cache")
+    {
+        "relational-db"
+    } else if trimmed.eq_ignore_ascii_case("baas") {
+        "baas-auth"
+    } else if trimmed.eq_ignore_ascii_case("lowcode") {
+        "lowcode-internal"
+    } else if trimmed.eq_ignore_ascii_case("fullstack") {
+        "fullstack-starter"
+    } else if trimmed.eq_ignore_ascii_case("desktop-tauri-electron") {
+        "desktop-app"
+    } else if trimmed.eq_ignore_ascii_case("crm-erp") {
+        "crm"
+    } else {
+        trimmed
+    }
+}
 
 /// Infer the canonical level-1 (`primary_category`) ID from a level-2 slug, legacy slug, or L1 ID.
 pub fn infer_primary_category(raw: &str) -> &'static str {
@@ -1503,8 +1732,6 @@ pub fn infer_primary_category(raw: &str) -> &'static str {
         | "office"
         | "collab"
         | "im"
-        | "crm"
-        | "erp"
         | "doc-office"
         | "knowledge-base"
         | "calendar-booking" => "collab-office",
@@ -2139,7 +2366,7 @@ pub struct CloudSessionInfo {
 }
 
 /// Cloud template marketplace catalog entry returned by `GET /v1/templates`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct CloudTemplateItem {
     pub id: String,
     pub owner_user_id: String,
@@ -2152,17 +2379,37 @@ pub struct CloudTemplateItem {
     pub description: String,
     pub created_at: String,
     #[serde(default, deserialize_with = "de_null_default")]
+    #[specta(type = bool)]
     pub is_official: bool,
     #[serde(default, deserialize_with = "de_null_default")]
+    #[specta(type = String)]
     pub primary_category: String,
     #[serde(default, deserialize_with = "de_null_default")]
+    #[specta(type = String)]
     pub category: String,
     #[serde(default, deserialize_with = "de_null_default")]
+    #[specta(type = Vec<String>)]
     pub tags: Vec<String>,
     #[serde(default, deserialize_with = "de_null_default")]
+    #[specta(type = String)]
     pub license: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_url: Option<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    #[specta(type = bool)]
+    pub requires_docker: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    #[specta(type = Vec<String>)]
+    pub runtimes: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    #[specta(type = Vec<u16>)]
+    pub default_ports: Vec<u16>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    #[specta(type = Vec<String>)]
+    pub services_summary: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    #[specta(type = Vec<String>)]
+    pub env_keys: Vec<String>,
 }
 
 fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -2651,6 +2898,16 @@ pub struct OfficialTemplateSummary {
     pub description: String,
     pub tags: Vec<String>,
     pub requires_login: bool,
+    #[serde(default)]
+    pub requires_docker: bool,
+    #[serde(default)]
+    pub runtimes: Vec<String>,
+    #[serde(default)]
+    pub default_ports: Vec<u16>,
+    #[serde(default)]
+    pub services_summary: Vec<String>,
+    #[serde(default)]
+    pub env_keys: Vec<String>,
 }
 
 /// T06: isolated official-template demo run under profile `demos/<demo_run_id>/`.
@@ -5028,6 +5285,17 @@ pub enum CommandRequest {
     DataConnectionGrant {
         req: DataConnectionGrantReq,
     },
+    DataConnectionGrantsList {
+        #[serde(default)]
+        workspace_id: Option<String>,
+        #[serde(default)]
+        app_id: Option<String>,
+    },
+    DataConnectionGrantRevoke {
+        #[serde(default)]
+        workspace_id: Option<String>,
+        grant_id: String,
+    },
     SimulationModeGet,
     SimulationModeSet {
         enabled: bool,
@@ -5565,6 +5833,8 @@ const DESC_CATALOG_INDUSTRY_SOLUTIONS_INSTALL: CommandDescriptor = desc("catalog
 const DESC_MCP_PLATFORMS_CATALOG_LIST: CommandDescriptor = desc("mcp.platforms.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.mcp_platforms_list.v2", "wpmmcc.res.mcp_platform_catalog_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_DATA_CONNECTION_CONNECT: CommandDescriptor = desc("data_connection.connect", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.data_connection_connect.v2", "wpmmcc.res.fade_application.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_DATA_CONNECTION_GRANT: CommandDescriptor = desc("data_connection.grant", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.data_connection_grant.v2", "wpmmcc.res.data_connection_grant.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_DATA_CONNECTION_GRANTS_LIST: CommandDescriptor = desc("data_connection.grants.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.data_connection_grants_list.v2", "wpmmcc.res.data_connection_grants_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_DATA_CONNECTION_GRANT_REVOKE: CommandDescriptor = desc("data_connection.grant.revoke", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.data_connection_grant_revoke.v2", "wpmmcc.res.data_connection_grant_revoke.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_SIMULATION_MODE_GET: CommandDescriptor = desc("simulation_mode.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.simulation_mode_get.v2", "wpmmcc.res.simulation_mode_state.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_SIMULATION_MODE_SET: CommandDescriptor = desc("simulation_mode.set", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.simulation_mode_set.v2", "wpmmcc.res.simulation_mode_state.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_DATA_CONNECTION_INVOKE: CommandDescriptor = desc("data_connection.invoke", PermissionLevel::L2ControlledEnv, Some("data_connection_invoke"), "wpmmcc.cmd.data_connection_invoke.v2", "wpmmcc.res.data_connection_invoke.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI_MCP);
@@ -5840,6 +6110,8 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_MCP_PLATFORMS_CATALOG_LIST,
     DESC_DATA_CONNECTION_CONNECT,
     DESC_DATA_CONNECTION_GRANT,
+    DESC_DATA_CONNECTION_GRANTS_LIST,
+    DESC_DATA_CONNECTION_GRANT_REVOKE,
     DESC_SIMULATION_MODE_GET,
     DESC_SIMULATION_MODE_SET,
     DESC_DATA_CONNECTION_INVOKE,
@@ -6122,6 +6394,8 @@ impl CommandRequest {
             Self::McpPlatformsCatalogList { .. } => &DESC_MCP_PLATFORMS_CATALOG_LIST,
             Self::DataConnectionConnect { .. } => &DESC_DATA_CONNECTION_CONNECT,
             Self::DataConnectionGrant { .. } => &DESC_DATA_CONNECTION_GRANT,
+            Self::DataConnectionGrantsList { .. } => &DESC_DATA_CONNECTION_GRANTS_LIST,
+            Self::DataConnectionGrantRevoke { .. } => &DESC_DATA_CONNECTION_GRANT_REVOKE,
             Self::SimulationModeGet => &DESC_SIMULATION_MODE_GET,
             Self::SimulationModeSet { .. } => &DESC_SIMULATION_MODE_SET,
             Self::DataConnectionInvoke { .. } => &DESC_DATA_CONNECTION_INVOKE,
@@ -6261,6 +6535,7 @@ impl CommandRequest {
             | Self::VaultStatus
             | Self::FadeTaskProjectKanbanSummary { .. }
             | Self::DataConnectionList { .. }
+            | Self::DataConnectionGrantsList { .. }
             | Self::CatalogIndustrySolutionsList { .. }
             | Self::McpPlatformsCatalogList { .. }
             | Self::SimulationModeGet
@@ -6443,6 +6718,7 @@ impl CommandRequest {
             | Self::CatalogIndustrySolutionsInstall { .. }
             | Self::DataConnectionConnect { .. }
             | Self::DataConnectionGrant { .. }
+            | Self::DataConnectionGrantRevoke { .. }
             | Self::DataConnectionInvoke { .. }
             | Self::WorkflowTrigger { .. }
             | Self::WorkflowRunnerDeploy { .. }
@@ -6960,7 +7236,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 272);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 274);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -7989,6 +8265,7 @@ mod tests {
                     container_image: None,
                     org_connection_id: None,
                     granted_scopes: Some("read_only".into()),
+                    ..Default::default()
                 },
             },
             CommandRequest::DataConnectionGrant {
@@ -8000,6 +8277,14 @@ mod tests {
                     access_mode: "read_only".into(),
                     allowed_tools: vec![],
                 },
+            },
+            CommandRequest::DataConnectionGrantsList {
+                workspace_id: None,
+                app_id: None,
+            },
+            CommandRequest::DataConnectionGrantRevoke {
+                workspace_id: None,
+                grant_id: "dcg_1".into(),
             },
             CommandRequest::SimulationModeGet,
             CommandRequest::SimulationModeSet {
@@ -9377,8 +9662,8 @@ mod tests {
             ("office", "collab-office"),
             ("collab", "collab-office"),
             ("im", "collab-office"),
-            ("crm", "collab-office"),
-            ("erp", "collab-office"),
+            ("crm", "app-backend"),
+            ("erp", "app-backend"),
             ("doc-office", "collab-office"),
             ("knowledge-base", "collab-office"),
             ("cicd-devops", "automation-ops"),
@@ -9532,5 +9817,266 @@ mod tests {
             .filter_map(|d| d.mcp_tool_name)
             .collect();
         assert_eq!(mcp_tools.len(), 20);
+    }
+
+    #[test]
+    fn stage4_spdx_risk_taxonomy_normalization_templates_and_non_mcp_grant_commands() {
+        // 1. SPDX license risk classification across all 5 risk tiers, aliases, and compound expressions
+        for (lic, expected) in [
+            ("MIT", "permissive"),
+            ("Apache-2.0", "permissive"),
+            ("BSD-2-Clause", "permissive"),
+            ("BSD-3-Clause", "permissive"),
+            ("ISC", "permissive"),
+            ("Zlib", "permissive"),
+            ("PostgreSQL", "permissive"),
+            ("Unlicense", "permissive"),
+            ("0BSD", "permissive"),
+            ("Apache-2.0/MIT", "permissive"),
+            ("Apache-2.0 OR MIT", "permissive"),
+            ("MIT OR GPL-3.0-only", "permissive"),
+            ("Apache-2.0 WITH LLVM-exception", "permissive"),
+            ("MPL-2.0", "weak_copyleft"),
+            ("LGPL-2.1-only", "weak_copyleft"),
+            ("LGPL-2.1-or-later", "weak_copyleft"),
+            ("LGPL-2.1", "weak_copyleft"),
+            ("LGPL-3.0-only", "weak_copyleft"),
+            ("LGPL-3.0-or-later", "weak_copyleft"),
+            ("LGPL-3.0", "weak_copyleft"),
+            ("EPL-2.0", "weak_copyleft"),
+            ("GPL-2.0-only", "strong_copyleft"),
+            ("GPL-2.0-or-later", "strong_copyleft"),
+            ("GPL-2.0", "strong_copyleft"),
+            ("GPL-3.0-only", "strong_copyleft"),
+            ("GPL-3.0-or-later", "strong_copyleft"),
+            ("GPL-3.0", "strong_copyleft"),
+            ("AGPL-3.0-only", "strong_copyleft"),
+            ("AGPL-3.0-or-later", "strong_copyleft"),
+            ("AGPL-3.0", "strong_copyleft"),
+            ("OSL-3.0", "strong_copyleft"),
+            ("MIT AND GPL-3.0-only", "strong_copyleft"),
+            ("BUSL-1.1", "source_available"),
+            ("BSL-1.1", "source_available"),
+            ("Elastic-2.0", "source_available"),
+            ("SSPL-1.0", "source_available"),
+            ("LicenseRef-RSALv2", "source_available"),
+            ("RSALv2", "source_available"),
+            ("LicenseRef-Sustainable-Use", "source_available"),
+            ("Sustainable-Use", "source_available"),
+            ("MIT AND BUSL-1.1", "source_available"),
+            ("", "unknown"),
+            ("NOASSERTION", "unknown"),
+            ("Custom-Proprietary-1.0", "unknown"),
+        ] {
+            assert_eq!(
+                classify_spdx_license_risk(lic),
+                expected,
+                "classify_spdx_license_risk({lic:?})"
+            );
+        }
+
+        // 2. Legacy subcategory alias normalization + canonical/unknown trimmed pass-through
+        for (raw, expected) in [
+            ("cms", "cms-portal"),
+            ("commerce-cms", "commerce-retail"),
+            ("rag", "rag-knowledge"),
+            ("mcp-agent", "mcp-server"),
+            ("automation", "workflow-automation"),
+            ("cicd-devops", "git-cicd"),
+            ("project-mgmt", "project-issue"),
+            ("im-bot", "im-meeting"),
+            ("collab-docs", "knowledge-base"),
+            ("bi", "bi-analytics"),
+            ("database", "relational-db"),
+            ("relational-cache", "relational-db"),
+            ("baas", "baas-auth"),
+            ("lowcode", "lowcode-internal"),
+            ("fullstack", "fullstack-starter"),
+            ("desktop-tauri-electron", "desktop-app"),
+            ("crm-erp", "crm"),
+            ("  CMS  ", "cms-portal"),
+            ("  cms-portal  ", "cms-portal"),
+            ("  custom-sub  ", "custom-sub"),
+        ] {
+            assert_eq!(
+                normalize_catalog_subcategory(raw),
+                expected,
+                "normalize_catalog_subcategory({raw:?})"
+            );
+        }
+
+        // 3. TEMPLATE_CATEGORY_TAXONOMY uniqueness (per-primary & global) + required canonical IDs
+        assert_eq!(TEMPLATE_CATEGORY_TAXONOMY.len(), 9);
+        let mut global_subs = BTreeSet::new();
+        for group in TEMPLATE_CATEGORY_TAXONOMY {
+            let mut local_subs = BTreeSet::new();
+            for sub in group.subcategories {
+                assert!(
+                    local_subs.insert(sub.id),
+                    "duplicate subcategory `{}` inside primary `{}`",
+                    sub.id,
+                    group.id
+                );
+                assert!(
+                    global_subs.insert(sub.id),
+                    "duplicate subcategory `{}` across primary groups (hit in `{}`)",
+                    sub.id,
+                    group.id
+                );
+            }
+        }
+        for canonical in [
+            "agent-orchestration",
+            "llm-runtime",
+            "rag-knowledge",
+            "coding-assistant",
+            "mcp-server",
+            "prompt-eval",
+            "cms-portal",
+            "publishing-newsletter",
+            "social-media",
+            "commerce-retail",
+            "payments-billing",
+            "hospitality-booking",
+            "real-estate",
+            "docs-wiki",
+            "marketing-site",
+            "elearning",
+            "web-scraping",
+            "crm",
+            "erp",
+            "erp-suite",
+            "finance-accounting",
+            "hr-payroll",
+            "pos-retail",
+            "healthcare",
+            "inventory-assets",
+            "food-service",
+            "baas-auth",
+            "headless-data",
+            "lowcode-internal",
+            "fullstack-starter",
+            "bi-analytics",
+            "relational-db",
+            "cache-kv",
+            "search-engine",
+            "vector-db",
+            "vector-search",
+            "object-storage",
+            "etl-pipeline",
+            "workflow-automation",
+            "git-cicd",
+            "observability",
+            "testing-qa",
+            "gateway-proxy",
+            "reverse-proxy",
+            "security-audit",
+            "backup-dr",
+            "game-server",
+            "project-issue",
+            "helpdesk-ticketing",
+            "support-helpdesk",
+            "im-chat",
+            "im-meeting",
+            "community-forum",
+            "calendar-booking",
+            "knowledge-base",
+            "doc-office",
+            "office-suite",
+            "esign-contract",
+            "browser-automation",
+            "desktop-app",
+            "mobile-cross",
+            "desktop-mobile-framework",
+            "ui-components",
+            "dev-cli",
+            "cli-devtool",
+            "smart-home",
+            "iot-home",
+            "mqtt-messaging",
+            "fleet-gps",
+            "smart-agriculture",
+            "embedded-firmware",
+            "industrial-edge",
+        ] {
+            assert!(
+                global_subs.contains(canonical),
+                "missing canonical subcategory `{canonical}` in TEMPLATE_CATEGORY_TAXONOMY"
+            );
+        }
+
+        // 4. OfficialTemplateSummary & CloudTemplateItem backward-compat & populated round-trip
+        let legacy_off: OfficialTemplateSummary = serde_json::from_str(
+            r#"{"template_id":"t1","name":"T1","version":"1.0.0","profile":"web","description":"d","tags":[],"requires_login":false}"#,
+        )
+        .unwrap();
+        assert!(!legacy_off.requires_docker);
+        assert!(legacy_off.runtimes.is_empty());
+        assert!(legacy_off.default_ports.is_empty());
+        assert!(legacy_off.services_summary.is_empty());
+        assert!(legacy_off.env_keys.is_empty());
+
+        let legacy_cloud_nulls: CloudTemplateItem = serde_json::from_str(
+            r#"{"id":"c1","owner_user_id":"u1","slug":"s1","name":"N1","profile":"web","visibility":"free_public","latest_version":"1.0.0","status":"active","description":"d","created_at":"2026-01-01T00:00:00Z","requires_docker":null,"runtimes":null,"default_ports":null,"services_summary":null,"env_keys":null}"#,
+        )
+        .unwrap();
+        assert!(!legacy_cloud_nulls.requires_docker);
+        assert!(legacy_cloud_nulls.runtimes.is_empty());
+        assert!(legacy_cloud_nulls.default_ports.is_empty());
+        assert!(legacy_cloud_nulls.services_summary.is_empty());
+        assert!(legacy_cloud_nulls.env_keys.is_empty());
+
+        let full_cloud: CloudTemplateItem = serde_json::from_str(
+            r#"{"id":"c2","owner_user_id":"u1","slug":"s2","name":"N2","profile":"web","visibility":"free_public","latest_version":"1.0.0","status":"active","description":"d","created_at":"2026-01-01T00:00:00Z","requires_docker":true,"runtimes":["docker","python 3.12"],"default_ports":[18340,18341],"services_summary":["wordpress","mariadb"],"env_keys":["APP_ENV","WP_DB_PASS"]}"#,
+        )
+        .unwrap();
+        assert!(full_cloud.requires_docker);
+        assert_eq!(full_cloud.runtimes, vec!["docker", "python 3.12"]);
+        assert_eq!(full_cloud.default_ports, vec![18340u16, 18341u16]);
+        assert_eq!(full_cloud.services_summary, vec!["wordpress", "mariadb"]);
+        assert_eq!(full_cloud.env_keys, vec!["APP_ENV", "WP_DB_PASS"]);
+
+        // 5. Two new non-MCP DataConnection grant commands & exact 20 MCP tools with 0 L3
+        let grants_list = CommandRequest::DataConnectionGrantsList {
+            workspace_id: Some("personal".into()),
+            app_id: Some("fapp_1".into()),
+        };
+        assert_eq!(grants_list.command_id(), "data_connection.grants.list");
+        assert_eq!(grants_list.permission_level(), PermissionLevel::L0Read);
+        assert!(!grants_list.is_mcp_exposed());
+        let grants_list_round: CommandRequest =
+            serde_json::from_str(&serde_json::to_string(&grants_list).unwrap()).unwrap();
+        assert_eq!(grants_list_round, grants_list);
+
+        let grant_revoke = CommandRequest::DataConnectionGrantRevoke {
+            workspace_id: Some("personal".into()),
+            grant_id: "dcg_42".into(),
+        };
+        assert_eq!(grant_revoke.command_id(), "data_connection.grant.revoke");
+        assert_eq!(
+            grant_revoke.permission_level(),
+            PermissionLevel::L2ControlledEnv
+        );
+        assert!(!grant_revoke.is_mcp_exposed());
+        let grant_revoke_round: CommandRequest =
+            serde_json::from_str(&serde_json::to_string(&grant_revoke).unwrap()).unwrap();
+        assert_eq!(grant_revoke_round, grant_revoke);
+
+        let mcp_descriptors: Vec<&CommandDescriptor> = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter(|d| d.mcp_tool_name.is_some())
+            .collect();
+        let distinct_mcp_tools: BTreeSet<&str> = mcp_descriptors
+            .iter()
+            .filter_map(|d| d.mcp_tool_name)
+            .collect();
+        assert_eq!(distinct_mcp_tools.len(), 20);
+        assert_eq!(
+            mcp_descriptors
+                .iter()
+                .filter(|d| d.permission == PermissionLevel::L3HumanOnly)
+                .count(),
+            0
+        );
     }
 }

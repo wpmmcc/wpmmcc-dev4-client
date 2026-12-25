@@ -876,6 +876,7 @@ async fn c05_tunnel_2d_merge_unbind_dataconnection_test_shortcut_edit_launch_and
                     target_host_id: None,
                     container_image: None,
                     org_connection_id: None,
+                    ..Default::default()
                 },
             },
         )

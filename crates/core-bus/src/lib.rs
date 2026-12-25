@@ -1242,6 +1242,8 @@ impl CommandBus {
                     | CommandRequest::McpPlatformsCatalogList { .. }
                     | CommandRequest::DataConnectionConnect { .. }
                     | CommandRequest::DataConnectionGrant { .. }
+                    | CommandRequest::DataConnectionGrantsList { .. }
+                    | CommandRequest::DataConnectionGrantRevoke { .. }
                     | CommandRequest::SimulationModeGet
                     | CommandRequest::SimulationModeSet { .. }
                     | CommandRequest::DataConnectionInvoke { .. }
@@ -2896,6 +2898,8 @@ impl CommandBus {
             dc_req @ (CommandRequest::McpPlatformsCatalogList { .. }
             | CommandRequest::DataConnectionConnect { .. }
             | CommandRequest::DataConnectionGrant { .. }
+            | CommandRequest::DataConnectionGrantsList { .. }
+            | CommandRequest::DataConnectionGrantRevoke { .. }
             | CommandRequest::SimulationModeGet
             | CommandRequest::SimulationModeSet { .. }
             | CommandRequest::DataConnectionInvoke { .. }
@@ -6026,6 +6030,8 @@ impl CommandBus {
                     | CommandRequest::McpPlatformsCatalogList { .. }
                     | CommandRequest::DataConnectionConnect { .. }
                     | CommandRequest::DataConnectionGrant { .. }
+                    | CommandRequest::DataConnectionGrantsList { .. }
+                    | CommandRequest::DataConnectionGrantRevoke { .. }
                     | CommandRequest::SimulationModeGet
                     | CommandRequest::SimulationModeSet { .. }
                     | CommandRequest::DataConnectionInvoke { .. }
@@ -37369,6 +37375,7 @@ compose_service = "db"
                     container_image: None,
                     org_connection_id: None,
                     granted_scopes: None,
+                    ..Default::default()
                 },
             },
             CommandRequest::ByoModelConfigUpsert {

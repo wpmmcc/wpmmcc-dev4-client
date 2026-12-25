@@ -785,11 +785,7 @@ impl CommandBus {
                     kind: ResolvedTemplateRecipeKind::DeclarativeCompose {
                         service_id: "stack",
                         web: "app",
-                        version: if item.pushed_at.trim().is_empty() {
-                            String::new()
-                        } else {
-                            "0.1.0".into()
-                        },
+                        version: "1.0.0".into(),
                         container_port: cport,
                         health_path,
                         compose_yaml: yaml,

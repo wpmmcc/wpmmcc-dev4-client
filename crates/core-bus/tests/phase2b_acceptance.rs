@@ -525,6 +525,7 @@ async fn p2b_simulation_mode_connect_mcp_invoke_permissions_and_http_errors() {
                     container_image: None,
                     org_connection_id: None,
                     granted_scopes: Some("read_write".into()),
+                    ..Default::default()
                 },
             },
         )
@@ -685,6 +686,7 @@ async fn p2b_simulation_mode_connect_mcp_invoke_permissions_and_http_errors() {
                     container_image: None,
                     org_connection_id: None,
                     granted_scopes: Some("read_only".into()),
+                    ..Default::default()
                 },
             },
         )
@@ -1263,6 +1265,7 @@ async fn p2b_org_mcp_gateway_rbac_audit_and_revocation_e2e() {
                     container_image: None,
                     org_connection_id: Some(conn_id.clone()),
                     granted_scopes: Some("read_write".into()),
+                    ..Default::default()
                 },
             },
         )
@@ -1505,6 +1508,7 @@ async fn p2b_catalog_industry_solutions_signed_snapshot_and_tamper_fail_closed()
             version: "1.0.0".into(),
             updated_by: "official".into(),
             updated_at: "2026-12-19T00:00:00Z".into(),
+            ..Default::default()
         },
         IndustrySolutionItem {
             solution_id: "sol_manufacturing".into(),
@@ -1519,6 +1523,7 @@ async fn p2b_catalog_industry_solutions_signed_snapshot_and_tamper_fail_closed()
             version: "1.0.0".into(),
             updated_by: "official".into(),
             updated_at: "2026-12-19T00:00:00Z".into(),
+            ..Default::default()
         },
     ];
 

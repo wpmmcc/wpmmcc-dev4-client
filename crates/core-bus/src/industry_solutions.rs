@@ -18,13 +18,13 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use wpmmcc_pm_engine::fs_atomic::{AtomicWriteOptions, SymlinkPolicy, atomic_write_bytes_with_options};
 use wpmmcc_protocol::{
-    CommandError, CommandRequest, ErrorCode, FadeAction, FadeAppType, FadeApplication,
-    FadeAssetEnvelope, FadeAssetType, FadeDeployment, FadeRelease, FadeWorkspaceType,
-    IndustrySolutionInstallReq, IndustrySolutionInstallResult, IndustrySolutionItem,
-    IndustrySolutionListResponse, ManagedContainerRecord, OfficialCatalogSnapshotManifest,
-    WORKFLOW_DEFINITION_SCHEMA_VERSION, WorkflowDefinition, WorkflowEdge, WorkflowNode,
-    WorkflowNodeDescriptor, WorkflowNodeKind, WorkflowTemplateItem, WorkflowTemplateListResponse,
-    WorkflowTriggerSpec, infer_primary_category,
+    CatalogEnvVarSpec, CommandError, CommandRequest, ErrorCode, FadeAction, FadeAppType,
+    FadeApplication, FadeAssetEnvelope, FadeAssetType, FadeDeployment, FadeRelease,
+    FadeWorkspaceType, IndustrySolutionInstallReq, IndustrySolutionInstallResult,
+    IndustrySolutionItem, IndustrySolutionListResponse, ManagedContainerRecord,
+    OfficialCatalogSnapshotManifest, WORKFLOW_DEFINITION_SCHEMA_VERSION, WorkflowDefinition,
+    WorkflowEdge, WorkflowNode, WorkflowNodeDescriptor, WorkflowNodeKind, WorkflowTemplateItem,
+    WorkflowTemplateListResponse, WorkflowTriggerSpec, infer_primary_category,
 };
 
 use crate::{CallerContext, CommandBus, OFFICIAL_CLOUD_API_BASE_URL};
@@ -67,15 +67,20 @@ pub fn normalize_legacy_agent_id(raw: &str) -> String {
     }
 }
 
-/// Six clean offline built-in Workflow Template DAG seeds (`workflow.templates.list` fallback & merge).
+/// Eight canonical offline built-in Workflow Template DAG seeds (`workflow.templates.list` fallback & merge),
+/// aligned 1:1 with Portal and verified against `executor.rs` / `workflow_bridge.rs` runtime node schemas.
 pub fn builtin_curated_workflow_templates() -> Vec<WorkflowTemplateItem> {
+    #[allow(clippy::too_many_arguments)]
     let mk_seed = |template_id: &str,
                    slug: &str,
                    name: &str,
+                   title_en: &str,
                    primary_category: &str,
                    subcategory: &str,
                    description: &str,
+                   description_md: &str,
                    tags: &[&str],
+                   required_bindings: &[&str],
                    wf_def: WorkflowDefinition|
      -> WorkflowTemplateItem {
         let wf_json = serde_json::to_string(&wf_def).unwrap_or_else(|_| "{}".to_string());
@@ -92,24 +97,19 @@ pub fn builtin_curated_workflow_templates() -> Vec<WorkflowTemplateItem> {
             workflow_json: wf_json,
             sha256: sha,
             status: "active".to_string(),
-            updated_at: "2026-12-20T00:00:00Z".to_string(),
+            updated_at: "2026-12-25T00:00:00Z".to_string(),
+            title_en: title_en.to_string(),
+            description_md: description_md.to_string(),
+            required_bindings: required_bindings.iter().map(|s| (*s).to_string()).collect(),
         }
     };
 
     let build_dag = |id: &str,
                      name: &str,
                      desc: &str,
-                     trigger_kind: WorkflowNodeKind,
-                     cron: Option<&str>,
-                     webhook_path: Option<&str>,
-                     step1_id: &str,
-                     step1_label: &str,
-                     step1_kind: WorkflowNodeKind,
-                     step1_cfg: Value,
-                     step2_id: &str,
-                     step2_label: &str,
-                     step2_kind: WorkflowNodeKind,
-                     step2_cfg: Value|
+                     triggers: Vec<WorkflowTriggerSpec>,
+                     nodes: Vec<WorkflowNode>,
+                     edges: Vec<WorkflowEdge>|
      -> WorkflowDefinition {
         WorkflowDefinition {
             schema_version: WORKFLOW_DEFINITION_SCHEMA_VERSION,
@@ -117,217 +117,333 @@ pub fn builtin_curated_workflow_templates() -> Vec<WorkflowTemplateItem> {
             workspace_id: "personal".to_string(),
             name: name.to_string(),
             description: desc.to_string(),
-            triggers: vec![WorkflowTriggerSpec {
-                trigger_id: "trig_1".to_string(),
-                kind: trigger_kind,
-                enabled: true,
-                cron_expr: cron.map(str::to_string),
-                webhook_path: webhook_path.map(str::to_string),
-                config: json!({}),
-            }],
-            nodes: vec![
-                WorkflowNode {
-                    node_id: "trigger_start".to_string(),
-                    kind: trigger_kind,
-                    label: "触发入口".to_string(),
-                    position_x: 80.0,
-                    position_y: 120.0,
-                    config: json!({}),
-                    retry_count: 0,
-                    timeout_secs: Some(30),
-                },
-                WorkflowNode {
-                    node_id: step1_id.to_string(),
-                    kind: step1_kind,
-                    label: step1_label.to_string(),
-                    position_x: 340.0,
-                    position_y: 120.0,
-                    config: step1_cfg,
-                    retry_count: 1,
-                    timeout_secs: Some(60),
-                },
-                WorkflowNode {
-                    node_id: step2_id.to_string(),
-                    kind: step2_kind,
-                    label: step2_label.to_string(),
-                    position_x: 620.0,
-                    position_y: 120.0,
-                    config: step2_cfg,
-                    retry_count: 1,
-                    timeout_secs: Some(60),
-                },
-            ],
-            edges: vec![
-                WorkflowEdge {
-                    edge_id: "e_1".to_string(),
-                    source: "trigger_start".to_string(),
-                    target: step1_id.to_string(),
-                    source_handle: None,
-                    condition_expr: None,
-                },
-                WorkflowEdge {
-                    edge_id: "e_2".to_string(),
-                    source: step1_id.to_string(),
-                    target: step2_id.to_string(),
-                    source_handle: None,
-                    condition_expr: None,
-                },
-            ],
+            triggers,
+            nodes,
+            edges,
             target_execution_host: "local".to_string(),
-            created_at: "2026-12-20T00:00:00Z".to_string(),
-            updated_at: "2026-12-20T00:00:00Z".to_string(),
+            created_at: "2026-12-25T00:00:00Z".to_string(),
+            updated_at: "2026-12-25T00:00:00Z".to_string(),
         }
     };
 
+    let mk_node = |node_id: &str,
+                   kind: WorkflowNodeKind,
+                   label: &str,
+                   x: f64,
+                   config: Value,
+                   timeout_secs: u32,
+                   retry_count: u32| WorkflowNode {
+        node_id: node_id.to_string(),
+        kind,
+        label: label.to_string(),
+        position_x: x,
+        position_y: 120.0,
+        config,
+        timeout_secs: Some(timeout_secs),
+        retry_count,
+    };
+
+    let mk_edge = |edge_id: &str,
+                   source: &str,
+                   target: &str,
+                   source_handle: Option<&str>,
+                   condition_expr: Option<&str>| WorkflowEdge {
+        edge_id: edge_id.to_string(),
+        source: source.to_string(),
+        target: target.to_string(),
+        source_handle: source_handle.map(str::to_string),
+        condition_expr: condition_expr.map(str::to_string),
+    };
+
     vec![
+        // 1. wft_ci_release_gate (`ci-release-gate`)
         mk_seed(
-            "wft_daily_standup_digest",
-            "daily-standup-digest",
-            "每日站会与研发进展自动汇总",
-            "collab-office",
-            "im-bot",
-            "定时拉取项目看板进展与提交记录，汇总生成每日站会简报并推送至协同频道。",
-            &["standup", "feishu", "slack", "digest"],
+            "wft_ci_release_gate",
+            "ci-release-gate",
+            "CI 发版质量门禁流水线",
+            "CI Release Quality Gate Pipeline",
+            "automation-ops",
+            "cicd-devops",
+            "自动执行代码安全审计、门禁通过判定并推送发版结论至协同频道。",
+            "## CI Release Quality Gate\n\nTriggered on release webhook events to run `sk_openai_sec_audit`, enforce zero-finding release gate conditions, and notify Feishu/Slack release channels.",
+            &["ci-cd", "release", "security-scan", "workflow"],
+            &["skill:sk_openai_sec_audit", "data_connection:feishu"],
             build_dag(
-                "wft_daily_standup_digest",
-                "每日站会与研发进展自动汇总",
-                "定时汇总看板与提交摘要并输出结构化站会播报。",
-                WorkflowNodeKind::TriggerCron,
-                Some("0 9 * * 1-5"),
-                None,
-                "collect_summary",
-                "整理项目进展摘要",
-                WorkflowNodeKind::Skill,
-                json!({ "skill_slug": "wpmmcc-workflow", "prompt": "Summarize daily board & commit progress" }),
-                "publish_brief",
-                "推送站会简报至协同频道",
-                WorkflowNodeKind::AppDataConnection,
-                json!({ "platform_id": "feishu", "tool_name": "send_message", "channel": "standup-digest" }),
+                "wft_ci_release_gate",
+                "CI 发版质量门禁流水线",
+                "自动执行代码安全审计、门禁通过判定并推送发版结论至协同频道。",
+                vec![WorkflowTriggerSpec {
+                    trigger_id: "trg_ci_release".into(),
+                    kind: WorkflowNodeKind::TriggerWebhook,
+                    enabled: true,
+                    cron_expr: None,
+                    webhook_path: Some("/hooks/ci-release-gate".into()),
+                    config: json!({"event": "release.created"}),
+                }],
+                vec![
+                    mk_node("n_trigger", WorkflowNodeKind::TriggerWebhook, "Git Tag / Release Webhook", 80.0, json!({"webhook_path": "/hooks/ci-release-gate"}), 30, 0),
+                    mk_node("n_sec_skill", WorkflowNodeKind::Skill, "安全与供应链审查 Skill", 340.0, json!({"skill_id": "sk_openai_sec_audit", "inputs": {"scope": "release"}}), 180, 1),
+                    mk_node("n_gate", WorkflowNodeKind::Condition, "门禁通过判定", 600.0, json!({"expression": "findings_count == 0", "true_route": "true", "false_route": "false"}), 30, 0),
+                    mk_node("n_notify", WorkflowNodeKind::AppDataConnection, "推送飞书/Slack 发版结论", 860.0, json!({"connection_id": "feishu", "platform_id": "feishu", "tool_name": "send_message", "params": {"channel": "release-gate"}}), 60, 2),
+                ],
+                vec![
+                    mk_edge("e1", "n_trigger", "n_sec_skill", None, None),
+                    mk_edge("e2", "n_sec_skill", "n_gate", None, None),
+                    mk_edge("e3", "n_gate", "n_notify", Some("true"), Some("findings_count == 0")),
+                ],
             ),
         ),
+        // 2. wft_pr_code_review_gate (`pr-code-review-gate`)
         mk_seed(
             "wft_pr_code_review_gate",
             "pr-code-review-gate",
             "PR 代码安全审查与质量门禁",
+            "PR Code Security Review & Quality Gate",
             "automation-ops",
             "cicd-devops",
-            "接收代码变更事件，运行规范检查与安全审查提示，输出审查清单与风险评级。",
+            "接收代码变更事件，拉取 GitHub PR Diff 并由编程 Agent 执行安全与规范审查和门禁判定。",
+            "## PR Code Security Review Gate\n\nListens for PR webhook events, fetches diff context via GitHub MCP, runs `AgentDecision` security review with `claude-code`, and gates merge readiness.",
             &["git", "code-review", "security", "ci"],
+            &["data_connection:github", "agent:claude-code"],
             build_dag(
                 "wft_pr_code_review_gate",
                 "PR 代码安全审查与质量门禁",
                 "自动化 PR 变更静态审查与安全门禁报告。",
-                WorkflowNodeKind::TriggerWebhook,
-                None,
-                Some("hooks/pr-review"),
-                "parse_diff_meta",
-                "安全与规范审查",
-                WorkflowNodeKind::AgentDecision,
-                json!({ "agent_id": "claude-code", "prompt": "Review PR diff for security and regressions" }),
-                "emit_review_checklist",
-                "质量门禁条件判定",
-                WorkflowNodeKind::Condition,
-                json!({ "expression": "severity != 'critical'" }),
+                vec![WorkflowTriggerSpec {
+                    trigger_id: "trg_pr_review".into(),
+                    kind: WorkflowNodeKind::TriggerWebhook,
+                    enabled: true,
+                    cron_expr: None,
+                    webhook_path: Some("/hooks/pr-code-review".into()),
+                    config: json!({"events": ["pull_request.opened", "pull_request.synchronize"]}),
+                }],
+                vec![
+                    mk_node("n_pr_hook", WorkflowNodeKind::TriggerWebhook, "PR Opened / Updated", 80.0, json!({"webhook_path": "/hooks/pr-code-review"}), 30, 0),
+                    mk_node("n_fetch_pr", WorkflowNodeKind::AppDataConnection, "拉取 GitHub PR Diff", 320.0, json!({"connection_id": "github", "platform_id": "github", "tool_name": "issues_pr", "params": {}}), 60, 1),
+                    mk_node("n_agent_review", WorkflowNodeKind::AgentDecision, "Agent 安全与规范审查", 580.0, json!({"agent_id": "claude-code", "prompt": "Review the pull request diff for security vulnerabilities, schema drift, and regressions.", "route_keys": ["approve", "changes_requested"]}), 240, 1),
+                    mk_node("n_review_gate", WorkflowNodeKind::Condition, "质量门禁条件判定", 840.0, json!({"expression": "severity != 'critical'", "true_route": "pass", "false_route": "block"}), 30, 0),
+                ],
+                vec![
+                    mk_edge("e1", "n_pr_hook", "n_fetch_pr", None, None),
+                    mk_edge("e2", "n_fetch_pr", "n_agent_review", None, None),
+                    mk_edge("e3", "n_agent_review", "n_review_gate", None, None),
+                ],
             ),
         ),
+        // 3. wft_daily_backup_audit (`daily-backup-audit`)
         mk_seed(
-            "wft_ai_rag_kb_ingest",
-            "ai-rag-kb-ingest",
-            "文档解析与知识库增量入库",
+            "wft_daily_backup_audit",
+            "daily-backup-audit",
+            "每日数据库备份与校验审计",
+            "Daily Database Backup & Retention Audit",
+            "data-bi",
+            "relational-cache",
+            "按 Cron 定时巡检 PostgreSQL 容器运行态、备份快照保留策略与完整性审计报告。",
+            "## Daily Database Backup Audit\n\nRuns nightly at 02:30 UTC to inspect the PostgreSQL container status, verify backup retention thresholds, and generate an operational health report.",
+            &["backup", "postgresql", "monitoring", "audit"],
+            &["container:postgres", "skill:sk_wpmmcc_workflow"],
+            build_dag(
+                "wft_daily_backup_audit",
+                "每日数据库备份与校验审计",
+                "定时巡检数据库容器运行态、加密备份保留窗口与完整性状态。",
+                vec![WorkflowTriggerSpec {
+                    trigger_id: "trg_daily_backup".into(),
+                    kind: WorkflowNodeKind::TriggerCron,
+                    enabled: true,
+                    cron_expr: Some("30 2 * * *".into()),
+                    webhook_path: None,
+                    config: json!({"timezone": "UTC"}),
+                }],
+                vec![
+                    mk_node("n_cron", WorkflowNodeKind::TriggerCron, "每日 02:30 定时触发", 80.0, json!({"cron_expr": "30 2 * * *"}), 30, 0),
+                    mk_node("n_check_db", WorkflowNodeKind::ContainerAction, "检查 PostgreSQL 容器状态", 340.0, json!({"container_id": "postgres", "action": "status"}), 60, 1),
+                    mk_node("n_retention", WorkflowNodeKind::Condition, "核验备份保留阈值", 600.0, json!({"expression": "snapshot_count >= 3", "true_route": "healthy", "false_route": "alert"}), 30, 0),
+                    mk_node("n_audit_report", WorkflowNodeKind::Skill, "汇总备份巡检报告", 860.0, json!({"skill_id": "sk_wpmmcc_workflow", "inputs": {"report_kind": "backup_health"}}), 120, 1),
+                ],
+                vec![
+                    mk_edge("e1", "n_cron", "n_check_db", None, None),
+                    mk_edge("e2", "n_check_db", "n_retention", None, None),
+                    mk_edge("e3", "n_retention", "n_audit_report", None, None),
+                ],
+            ),
+        ),
+        // 4. wft_rag_knowledge_ingest (`rag-knowledge-ingest`)
+        mk_seed(
+            "wft_rag_knowledge_ingest",
+            "rag-knowledge-ingest",
+            "企业知识库 RAG 自动切片入库流水线",
+            "Enterprise RAG Knowledge Base Ingest Pipeline",
             "ai-agents",
             "rag-knowledge",
-            "手动触发将项目文档/规范切片清洗，生成结构化知识库条目供 Agent 检索。",
-            &["rag", "knowledge", "docs", "agent"],
+            "同步 Notion/飞书变更文档，调用 PDF/文档解析技能分片并巡检 RAGFlow 知识库容器。",
+            "## RAG Knowledge Base Ingest\n\nPulls updated documents from Notion, extracts structured chunks with `sk_anthropic_pdf`, and verifies the target RAGFlow container readiness.",
+            &["rag", "knowledge-base", "vector-db", "docs"],
+            &["data_connection:notion", "skill:sk_anthropic_pdf", "container:ragflow"],
             build_dag(
-                "wft_ai_rag_kb_ingest",
-                "文档解析与知识库增量入库",
+                "wft_rag_knowledge_ingest",
+                "企业知识库 RAG 自动切片入库流水线",
                 "文档清洗分片与知识索引更新流水线。",
-                WorkflowNodeKind::TriggerManual,
-                None,
-                None,
-                "chunk_documents",
-                "文档清洗与分片",
-                WorkflowNodeKind::Skill,
-                json!({ "skill_slug": "wpmmcc-workflow", "chunk_size": 800, "overlap": 120 }),
-                "emit_index_manifest",
-                "写入知识库检索索引",
-                WorkflowNodeKind::AppContainer,
-                json!({ "service_slug": "ragflow", "index_name": "workspace-knowledge" }),
+                vec![WorkflowTriggerSpec {
+                    trigger_id: "trg_rag_manual".into(),
+                    kind: WorkflowNodeKind::TriggerManual,
+                    enabled: true,
+                    cron_expr: None,
+                    webhook_path: None,
+                    config: json!({}),
+                }],
+                vec![
+                    mk_node("n_manual", WorkflowNodeKind::TriggerManual, "手动或定时同步知识源", 80.0, json!({}), 30, 0),
+                    mk_node("n_fetch_docs", WorkflowNodeKind::AppDataConnection, "拉取 Notion 增量文档", 340.0, json!({"connection_id": "notion", "platform_id": "notion", "tool_name": "search_pages", "params": {}}), 90, 2),
+                    mk_node("n_parse_pdf", WorkflowNodeKind::Skill, "文档结构化解析与切片", 600.0, json!({"skill_id": "sk_anthropic_pdf", "inputs": {"chunk_size": 800, "overlap": 120}}), 180, 1),
+                    mk_node("n_rag_app", WorkflowNodeKind::AppContainer, "巡检 RAGFlow 检索容器", 860.0, json!({"container_id": "ragflow", "action": "inspect"}), 60, 1),
+                ],
+                vec![
+                    mk_edge("e1", "n_manual", "n_fetch_docs", None, None),
+                    mk_edge("e2", "n_fetch_docs", "n_parse_pdf", None, None),
+                    mk_edge("e3", "n_parse_pdf", "n_rag_app", None, None),
+                ],
             ),
         ),
+        // 5. wft_issue_triage_sync (`issue-triage-sync`)
         mk_seed(
-            "wft_nightly_backup_audit",
-            "nightly-backup-audit",
-            "夜间备份巡检与容量告警",
-            "automation-ops",
-            "monitoring",
-            "每日凌晨检查对象存储备份快照完整性与保留策略，发现异常即时生成巡检工单。",
-            &["backup", "audit", "s3", "ops"],
+            "wft_issue_triage_sync",
+            "issue-triage-sync",
+            "跨平台工单与研发看板自动分诊同步",
+            "Cross-Platform Issue Triage & Board Sync",
+            "collab-office",
+            "project-issue",
+            "利用 Agent 决策节点对新增客户工单进行优先级分类，并自动创建 Linear 研发任务。",
+            "## Issue Triage & Sync\n\nClassifies incoming webhook tickets into `p0_incident`, `bug`, or `feature` using `claude-code` and creates structured Linear tracking issues.",
+            &["project-management", "agent", "triage", "linear"],
+            &["agent:claude-code", "data_connection:linear"],
             build_dag(
-                "wft_nightly_backup_audit",
-                "夜间备份巡检与容量告警",
-                "巡检加密备份完整性与保留窗口。",
-                WorkflowNodeKind::TriggerCron,
-                Some("30 2 * * *"),
-                None,
-                "check_retention",
-                "核验备份保留与校验状态",
-                WorkflowNodeKind::Condition,
-                json!({ "expression": "snapshot_count >= 3" }),
-                "emit_audit_report",
-                "汇总备份巡检报告",
-                WorkflowNodeKind::Skill,
-                json!({ "skill_slug": "wpmmcc-workflow", "report_kind": "backup_health" }),
+                "wft_issue_triage_sync",
+                "跨平台工单与研发看板自动分诊同步",
+                "智能优先级分类并同步至研发任务看板。",
+                vec![WorkflowTriggerSpec {
+                    trigger_id: "trg_issue_hook".into(),
+                    kind: WorkflowNodeKind::TriggerWebhook,
+                    enabled: true,
+                    cron_expr: None,
+                    webhook_path: Some("/hooks/issue-triage".into()),
+                    config: json!({}),
+                }],
+                vec![
+                    mk_node("n_hook", WorkflowNodeKind::TriggerWebhook, "新工单 Webhook 触发", 80.0, json!({"webhook_path": "/hooks/issue-triage"}), 30, 0),
+                    mk_node("n_classify", WorkflowNodeKind::AgentDecision, "AI 优先级与归属模块分诊", 340.0, json!({"agent_id": "claude-code", "prompt": "Classify the incoming support issue into p0_incident, bug, or feature and summarize reproduction context.", "route_keys": ["p0_incident", "bug", "feature"]}), 90, 1),
+                    mk_node("n_linear", WorkflowNodeKind::AppDataConnection, "创建 Linear 研发任务", 620.0, json!({"connection_id": "linear", "platform_id": "linear", "tool_name": "issue_create", "params": {}}), 60, 1),
+                ],
+                vec![
+                    mk_edge("e1", "n_hook", "n_classify", None, None),
+                    mk_edge("e2", "n_classify", "n_linear", None, None),
+                ],
             ),
         ),
+        // 6. wft_incident_alert_bridge (`incident-alert-bridge`)
+        mk_seed(
+            "wft_incident_alert_bridge",
+            "incident-alert-bridge",
+            "线上故障监控告警与根因定位桥接",
+            "Production Incident Alert & Root-Cause Bridge",
+            "automation-ops",
+            "observability",
+            "汇聚 Sentry 与 Grafana 故障告警，拉取堆栈并调用 BYO 模型汇总根因后通知值班群。",
+            "## Incident Alert Bridge\n\nIngests alert webhooks, pulls Sentry event stacktraces, runs BYO model root-cause triage, and notifies the DingTalk on-call group.",
+            &["observability", "monitoring", "incident", "sentry"],
+            &["data_connection:sentry", "byo_model:byo_default", "data_connection:dingding"],
+            build_dag(
+                "wft_incident_alert_bridge",
+                "线上故障监控告警与根因定位桥接",
+                "故障告警上下文汇聚、根因摘要与值班群通知。",
+                vec![WorkflowTriggerSpec {
+                    trigger_id: "trg_incident_alert".into(),
+                    kind: WorkflowNodeKind::TriggerWebhook,
+                    enabled: true,
+                    cron_expr: None,
+                    webhook_path: Some("/hooks/incident-alert".into()),
+                    config: json!({}),
+                }],
+                vec![
+                    mk_node("n_alert", WorkflowNodeKind::TriggerWebhook, "Grafana / Sentry 告警 Webhook", 80.0, json!({"webhook_path": "/hooks/incident-alert"}), 30, 0),
+                    mk_node("n_sentry", WorkflowNodeKind::AppDataConnection, "拉取 Sentry 堆栈上下文", 340.0, json!({"connection_id": "sentry", "platform_id": "sentry", "tool_name": "event_stacktrace", "params": {}}), 60, 1),
+                    mk_node("n_diag", WorkflowNodeKind::ByoModelDecision, "BYO 大模型根因摘要", 600.0, json!({"byo_model_config_id": "byo_default", "prompt": "Summarize probable root cause, user impact, and recommended rollback action.", "route_keys": ["page_oncall", "log_only"]}), 90, 1),
+                    mk_node("n_oncall", WorkflowNodeKind::AppDataConnection, "通知钉钉值班群", 860.0, json!({"connection_id": "dingding", "platform_id": "dingding", "tool_name": "send_message", "params": {"channel": "oncall-alerts"}}), 60, 2),
+                ],
+                vec![
+                    mk_edge("e1", "n_alert", "n_sentry", None, None),
+                    mk_edge("e2", "n_sentry", "n_diag", None, None),
+                    mk_edge("e3", "n_diag", "n_oncall", None, None),
+                ],
+            ),
+        ),
+        // 7. wft_daily_standup_digest (`daily-standup-digest`)
+        mk_seed(
+            "wft_daily_standup_digest",
+            "daily-standup-digest",
+            "每日站会与研发进展自动汇总",
+            "Daily Standup & Engineering Progress Digest",
+            "collab-office",
+            "im-meeting",
+            "定时拉取项目看板进展与提交记录，汇总生成每日站会简报并推送至协同频道。",
+            "## Daily Standup Digest\n\nRuns weekday mornings at 09:00 to compile Kanban progress and recent commits using `sk_wpmmcc_workflow` and publish a standup digest to Feishu.",
+            &["standup", "feishu", "slack", "digest"],
+            &["skill:sk_wpmmcc_workflow", "data_connection:feishu"],
+            build_dag(
+                "wft_daily_standup_digest",
+                "每日站会与研发进展自动汇总",
+                "定时汇总看板与提交摘要并输出结构化站会播报。",
+                vec![WorkflowTriggerSpec {
+                    trigger_id: "trg_standup_cron".into(),
+                    kind: WorkflowNodeKind::TriggerCron,
+                    enabled: true,
+                    cron_expr: Some("0 9 * * 1-5".into()),
+                    webhook_path: None,
+                    config: json!({}),
+                }],
+                vec![
+                    mk_node("trigger_start", WorkflowNodeKind::TriggerCron, "工作日 09:00 定时触发", 80.0, json!({"cron_expr": "0 9 * * 1-5"}), 30, 0),
+                    mk_node("collect_summary", WorkflowNodeKind::Skill, "整理项目进展摘要", 340.0, json!({"skill_id": "sk_wpmmcc_workflow", "inputs": {"prompt": "Summarize daily board and commit progress"}}), 60, 1),
+                    mk_node("publish_brief", WorkflowNodeKind::AppDataConnection, "推送站会简报至飞书频道", 620.0, json!({"connection_id": "feishu", "platform_id": "feishu", "tool_name": "send_message", "params": {"channel": "standup-digest"}}), 60, 1),
+                ],
+                vec![
+                    mk_edge("e_1", "trigger_start", "collect_summary", None, None),
+                    mk_edge("e_2", "collect_summary", "publish_brief", None, None),
+                ],
+            ),
+        ),
+        // 8. wft_bi_metrics_weekly_report (`bi-metrics-weekly-report`)
         mk_seed(
             "wft_bi_metrics_weekly_report",
             "bi-metrics-weekly-report",
             "业务指标周报自动采集与归档",
+            "Weekly BI Metrics Digest & Archive",
             "data-bi",
             "bi-analytics",
-            "每周定时汇总关键业务 KPI、环比趋势与异常波动，输出可直接分发的周报草稿。",
+            "每周定时巡检 Metabase 指标看板并由 Agent 汇总生成可直接分发的 Markdown 周报。",
+            "## Weekly BI Metrics Report\n\nRuns every Monday at 08:00 to verify Metabase availability and generate a structured Markdown KPI summary with period-over-period anomalies.",
             &["bi", "analytics", "weekly-report", "metrics"],
+            &["container:metabase", "agent:claude-code"],
             build_dag(
                 "wft_bi_metrics_weekly_report",
                 "业务指标周报自动采集与归档",
                 "定时汇总业务核心 KPI 并输出周报。",
-                WorkflowNodeKind::TriggerCron,
-                Some("0 8 * * 1"),
-                None,
-                "aggregate_kpis",
-                "汇总周期核心指标",
-                WorkflowNodeKind::AppContainer,
-                json!({ "service_slug": "metabase", "window_days": 7 }),
-                "render_weekly_md",
-                "生成 Markdown 指标周报",
-                WorkflowNodeKind::Agent,
-                json!({ "agent_id": "claude-code", "format": "markdown" }),
-            ),
-        ),
-        mk_seed(
-            "wft_release_smoke_verify",
-            "release-smoke-verify",
-            "版本发布冒烟验证与回滚预检",
-            "app-backend",
-            "fullstack-starter",
-            "发版后执行端到端接口健康检查与关键路径验证，汇总发布验收报告。",
-            &["release", "smoke", "deploy", "qa"],
-            build_dag(
-                "wft_release_smoke_verify",
-                "版本发布冒烟验证与回滚预检",
-                "发布后关键接口冒烟检查与验收记录。",
-                WorkflowNodeKind::TriggerManual,
-                None,
-                None,
-                "prepare_smoke_matrix",
-                "执行发布健康探针",
-                WorkflowNodeKind::AppContainer,
-                json!({ "checks": ["healthz", "readyz", "auth"] }),
-                "finalize_release_signoff",
-                "验收条件门禁",
-                WorkflowNodeKind::Condition,
-                json!({ "expression": "all_checks_green == true" }),
+                vec![WorkflowTriggerSpec {
+                    trigger_id: "trg_bi_weekly".into(),
+                    kind: WorkflowNodeKind::TriggerCron,
+                    enabled: true,
+                    cron_expr: Some("0 8 * * 1".into()),
+                    webhook_path: None,
+                    config: json!({}),
+                }],
+                vec![
+                    mk_node("trigger_start", WorkflowNodeKind::TriggerCron, "每周一 08:00 定时触发", 80.0, json!({"cron_expr": "0 8 * * 1"}), 30, 0),
+                    mk_node("aggregate_kpis", WorkflowNodeKind::AppContainer, "巡检 Metabase 指标服务", 340.0, json!({"container_id": "metabase", "action": "status"}), 60, 1),
+                    mk_node("render_weekly_md", WorkflowNodeKind::Agent, "生成 Markdown 指标周报", 620.0, json!({"agent_id": "claude-code", "prompt": "Aggregate weekly KPI trends and anomalies from Metabase and output a structured Markdown executive digest."}), 120, 1),
+                ],
+                vec![
+                    mk_edge("e_1", "trigger_start", "aggregate_kpis", None, None),
+                    mk_edge("e_2", "aggregate_kpis", "render_weekly_md", None, None),
+                ],
             ),
         ),
     ]
@@ -366,28 +482,195 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+struct SolutionWorkflowSeedSpec<'a> {
+    solution_id: &'a str,
+    slug: &'a str,
+    wf_name: &'a str,
+    trigger_kind: WorkflowNodeKind,
+    cron_expr: Option<&'a str>,
+    webhook_path: Option<&'a str>,
+    primary_container: &'a str,
+    primary_skill: &'a str,
+    check_expr: &'a str,
+}
+
+fn build_solution_workflow_v1_json(spec: &SolutionWorkflowSeedSpec<'_>) -> String {
+    let SolutionWorkflowSeedSpec {
+        solution_id,
+        slug,
+        wf_name,
+        trigger_kind,
+        cron_expr,
+        webhook_path,
+        primary_container,
+        primary_skill,
+        check_expr,
+    } = *spec;
+    let mut trig_cfg = serde_json::Map::new();
+    if let Some(c) = cron_expr {
+        trig_cfg.insert("cron_expr".into(), json!(c));
+    }
+    if let Some(w) = webhook_path {
+        trig_cfg.insert("webhook_path".into(), json!(w));
+    }
+    let def = WorkflowDefinition {
+        schema_version: WORKFLOW_DEFINITION_SCHEMA_VERSION,
+        workflow_id: format!("wf_{}", slug.replace('-', "_")),
+        workspace_id: "personal".to_string(),
+        name: wf_name.to_string(),
+        description: format!("Executable v1 sample workflow for industry solution `{solution_id}`."),
+        triggers: vec![WorkflowTriggerSpec {
+            trigger_id: "trig_1".to_string(),
+            kind: trigger_kind,
+            enabled: true,
+            cron_expr: cron_expr.map(str::to_string),
+            webhook_path: webhook_path.map(str::to_string),
+            config: json!({}),
+        }],
+        nodes: vec![
+            WorkflowNode {
+                node_id: "trigger_start".to_string(),
+                kind: trigger_kind,
+                label: "触发入口".to_string(),
+                position_x: 80.0,
+                position_y: 120.0,
+                config: Value::Object(trig_cfg),
+                timeout_secs: Some(30),
+                retry_count: 0,
+            },
+            WorkflowNode {
+                node_id: "inspect_service".to_string(),
+                kind: WorkflowNodeKind::AppContainer,
+                label: format!("巡检 {primary_container} 服务"),
+                position_x: 340.0,
+                position_y: 120.0,
+                config: json!({
+                    "container_id": primary_container,
+                    "action": "status"
+                }),
+                timeout_secs: Some(60),
+                retry_count: 1,
+            },
+            WorkflowNode {
+                node_id: "gate_check".to_string(),
+                kind: WorkflowNodeKind::Condition,
+                label: "健康门禁条件判断".to_string(),
+                position_x: 600.0,
+                position_y: 120.0,
+                config: json!({
+                    "expression": check_expr,
+                    "true_route": "healthy",
+                    "false_route": "alert"
+                }),
+                timeout_secs: Some(30),
+                retry_count: 0,
+            },
+            WorkflowNode {
+                node_id: "run_skill_summary".to_string(),
+                kind: WorkflowNodeKind::Skill,
+                label: format!("执行业务技能 ({primary_skill})"),
+                position_x: 860.0,
+                position_y: 120.0,
+                config: json!({
+                    "skill_id": primary_skill,
+                    "inputs": { "solution_id": solution_id }
+                }),
+                timeout_secs: Some(120),
+                retry_count: 1,
+            },
+        ],
+        edges: vec![
+            WorkflowEdge {
+                edge_id: "e1".to_string(),
+                source: "trigger_start".to_string(),
+                target: "inspect_service".to_string(),
+                source_handle: None,
+                condition_expr: None,
+            },
+            WorkflowEdge {
+                edge_id: "e2".to_string(),
+                source: "inspect_service".to_string(),
+                target: "gate_check".to_string(),
+                source_handle: None,
+                condition_expr: None,
+            },
+            WorkflowEdge {
+                edge_id: "e3".to_string(),
+                source: "gate_check".to_string(),
+                target: "run_skill_summary".to_string(),
+                source_handle: None,
+                condition_expr: None,
+            },
+        ],
+        target_execution_host: "local".to_string(),
+        created_at: "2026-12-25T00:00:00Z".to_string(),
+        updated_at: "2026-12-25T00:00:00Z".to_string(),
+    };
+    serde_json::to_string(&def).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn env_spec(name: &str, required: bool, secret: bool, description: &str) -> CatalogEnvVarSpec {
+    CatalogEnvVarSpec {
+        name: name.to_string(),
+        required,
+        secret,
+        description: description.to_string(),
+    }
+}
+
 /// Built-in offline 18-solution seed fallback (`C-03`), aligned 1:1 with `cloud-api`
-/// `curated_industry_solutions()` so first-run offline / air-gapped machines work out of the box.
+/// `curated_industry_solutions()` with full v1 executable workflows and enriched metadata.
 pub fn builtin_curated_industry_solutions() -> Vec<IndustrySolutionItem> {
+    #[allow(clippy::too_many_arguments)]
     let mk = |solution_id: &str,
               slug: &str,
               name: &str,
+              title_en: &str,
               summary: &str,
+              min_ram_gb: u32,
               oss: &[&str],
               skills: &[&str],
-              wf_json: &str| IndustrySolutionItem {
-        solution_id: solution_id.to_string(),
-        slug: slug.to_string(),
-        industry_key: slug.to_string(),
-        name: name.to_string(),
-        summary: summary.to_string(),
-        oss_project_ids: oss.iter().map(|s| (*s).to_string()).collect(),
-        skill_ids: skills.iter().map(|s| (*s).to_string()).collect(),
-        sample_workflow_json: Some(wf_json.to_string()),
-        status: "active".to_string(),
-        version: "1.0.0".to_string(),
-        updated_by: "official_seed".to_string(),
-        updated_at: "2026-12-19T00:00:00Z".to_string(),
+              envs: Vec<CatalogEnvVarSpec>,
+              wf_name: &str,
+              trigger_kind: WorkflowNodeKind,
+              cron_expr: Option<&str>,
+              webhook_path: Option<&str>,
+              primary_container: &str| {
+        let primary_skill = skills.first().copied().unwrap_or("sk_wpmmcc_workflow");
+        let wf_json = build_solution_workflow_v1_json(&SolutionWorkflowSeedSpec {
+            solution_id,
+            slug,
+            wf_name,
+            trigger_kind,
+            cron_expr,
+            webhook_path,
+            primary_container,
+            primary_skill,
+            check_expr: "status != 'error'",
+        });
+        let description_md = format!(
+            "## {name} ({title_en})\n\n{summary}\n\n- **Recommended RAM**: >= {min_ram_gb} GB\n- **Bundled OSS IDs**: {}\n- **Bundled Skills/MCPs**: {}",
+            oss.join(", "),
+            skills.join(", ")
+        );
+        IndustrySolutionItem {
+            solution_id: solution_id.to_string(),
+            slug: slug.to_string(),
+            industry_key: slug.to_string(),
+            name: name.to_string(),
+            summary: summary.to_string(),
+            oss_project_ids: oss.iter().map(|s| (*s).to_string()).collect(),
+            skill_ids: skills.iter().map(|s| (*s).to_string()).collect(),
+            sample_workflow_json: Some(wf_json),
+            status: "active".to_string(),
+            version: "1.0.0".to_string(),
+            updated_by: "official_seed".to_string(),
+            updated_at: "2026-12-25T00:00:00Z".to_string(),
+            title_en: title_en.to_string(),
+            description_md,
+            min_ram_gb,
+            env_specs: envs,
+        }
     };
 
     vec![
@@ -395,163 +678,329 @@ pub fn builtin_curated_industry_solutions() -> Vec<IndustrySolutionItem> {
             "sol_ecommerce_retail",
             "ecommerce-retail",
             "电商零售全渠道套件",
+            "Omnichannel E-Commerce & Retail Suite",
             "覆盖独立站电商交易、商品库存、财务支付核对与销售 BI 看板的一站式开源零售方案。",
+            8,
             &["203", "901", "401", "501"],
             &["mcp_stripe_official", "sk_anthropic_xlsx", "sk_wpmmcc_workflow"],
-            r#"{"name":"电商订单对账与异常通知","triggers":["webhook"],"nodes":["medusa","stripe_mcp","metabase","n8n"]}"#,
+            vec![
+                env_spec("STRIPE_SECRET_KEY", false, true, "Stripe payment reconciliation API key"),
+                env_spec("DATABASE_URL", true, true, "PostgreSQL connection URI for store & BI"),
+            ],
+            "电商订单对账与异常通知",
+            WorkflowNodeKind::TriggerWebhook,
+            None,
+            Some("/hooks/solutions/ecommerce-retail"),
+            "medusa",
         ),
         mk(
             "sol_food_local_life",
             "food-local-life",
             "餐饮与本地生活门店运营套件",
+            "Food Service & Local Store Operations Suite",
             "整合门店 POS 收银点单、后厨采购备料、到店预约排位与自动化对账工作流。",
+            4,
             &["902", "903", "906", "501"],
             &["mcp_stripe_official", "mcp_official_sqlite", "sk_wpmmcc_workflow"],
-            r#"{"name":"每日打烊备货与营收汇总","triggers":["cron"],"nodes":["opensourcepos","kitchenowl","sqlite_mcp","n8n"]}"#,
+            vec![
+                env_spec("POS_DB_PASSWORD", true, true, "Store POS database password"),
+            ],
+            "每日打烊备货与营收汇总",
+            WorkflowNodeKind::TriggerCron,
+            Some("0 22 * * *"),
+            None,
+            "opensourcepos",
         ),
         mk(
             "sol_education_training",
             "education-training",
             "教育培训与 AI 教学实训套件",
+            "Education LMS & AI Tutoring Suite",
             "结合开源 LMS 课程学习平台、RAG 教材知识库、教案文档协作与约课排期服务。",
+            8,
             &["904", "601", "104", "906"],
             &["sk_anthropic_pdf", "sk_anthropic_docx", "mcp_official_memory"],
-            r#"{"name":"课件解析入库与学员答疑","triggers":["manual"],"nodes":["classroomio","ragflow","outline","pdf_skill"]}"#,
+            vec![
+                env_spec("LLM_API_KEY", false, true, "Optional BYO LLM API key for course RAG"),
+            ],
+            "课件解析入库与学员答疑",
+            WorkflowNodeKind::TriggerManual,
+            None,
+            None,
+            "ragflow",
         ),
         mk(
             "sol_healthcare_clinic",
             "healthcare-clinic",
             "医疗健康与诊所数字化套件",
+            "Healthcare & Clinic Digitalization Suite",
             "提供诊所电子病历、患者分时段预约挂号、医学指南检索与报告 PDF 归档能力。",
+            8,
             &["905", "906", "104", "604"],
             &["sk_anthropic_pdf", "sk_openai_sec_audit", "mcp_official_postgres"],
-            r#"{"name":"患者随访预约与病历归档","triggers":["webhook"],"nodes":["openhospital","cal_diy","stirling_pdf","postgres_mcp"]}"#,
+            vec![
+                env_spec("POSTGRES_URL", true, true, "Clinic EHR PostgreSQL connection URI"),
+            ],
+            "患者随访预约与病历归档",
+            WorkflowNodeKind::TriggerWebhook,
+            None,
+            Some("/hooks/solutions/healthcare-clinic"),
+            "openhospital",
         ),
         mk(
             "sol_manufacturing_mes",
             "manufacturing-mes",
             "制造与工厂 MES 生产协同套件",
-            "打通 BOM 生产工单、车间设备 MQTT 遥测采集、产能监控大盘与企业 ERP 台账。",
-            &["907", "302", "802", "503"],
+            "Manufacturing MES & Factory Telemetry Suite",
+            "打通 BOM 生产工单、车间设备 MQTT 遥测采集、产能监控大盘与企业 BI 分析台账。",
+            8,
+            &["907", "401", "802", "503"],
             &["sk_anthropic_xlsx", "mcp_official_postgres", "sk_wpmmcc_workflow"],
-            r#"{"name":"产线设备告警与工单联动","triggers":["mqtt"],"nodes":["mosquitto","erpnext","grafana","postgres_mcp"]}"#,
+            vec![
+                env_spec("MQTT_BROKER_URL", false, false, "Shop-floor MQTT telemetry broker endpoint"),
+                env_spec("POSTGRES_URL", true, true, "MES & BI PostgreSQL connection URI"),
+            ],
+            "产线设备告警与工单联动",
+            WorkflowNodeKind::TriggerWebhook,
+            None,
+            Some("/hooks/solutions/manufacturing-mes"),
+            "erpnext",
         ),
         mk(
             "sol_logistics_warehousing",
             "logistics-warehousing",
             "物流仓储与车队追踪套件",
+            "Logistics, Warehousing & Fleet Tracking Suite",
             "集成库位物资条码台账、车队 GPS 实时轨迹、多维运单后台与自动化异常派单。",
+            6,
             &["908", "909", "304", "501"],
             &["sk_anthropic_xlsx", "mcp_official_postgres", "sk_wpmmcc_workflow"],
-            r#"{"name":"入库盘点与运输延迟预警","triggers":["cron"],"nodes":["homebox","traccar","nocodb","n8n"]}"#,
+            vec![
+                env_spec("TRACCAR_DB_PASSWORD", true, true, "Fleet GPS database password"),
+            ],
+            "入库盘点与运输延迟预警",
+            WorkflowNodeKind::TriggerCron,
+            Some("0 6 * * *"),
+            None,
+            "traccar",
         ),
         mk(
             "sol_finance_smb_erp",
             "finance-smb-erp",
             "财务会计与中小企业 ERP 套件",
+            "Finance, Accounting & SMB ERP Suite",
             "覆盖企业总账会计、发票报价收款、进销存 ERP 与经营现金流 BI 报表分析。",
+            8,
             &["910", "911", "302", "401"],
             &["sk_anthropic_xlsx", "sk_anthropic_pdf", "mcp_stripe_official"],
-            r#"{"name":"月度发票核销与财务报表导出","triggers":["cron"],"nodes":["akaunting","invoiceninja","metabase","xlsx_skill"]}"#,
+            vec![
+                env_spec("APP_KEY", true, true, "Encryption key for invoicing and accounting ledgers"),
+            ],
+            "月度发票核销与财务报表导出",
+            WorkflowNodeKind::TriggerCron,
+            Some("0 9 1 * *"),
+            None,
+            "akaunting",
         ),
         mk(
             "sol_legal_contracts",
             "legal-contracts",
             "法律合规与电子合同审签套件",
+            "Legal Compliance & E-Signature Contract Suite",
             "提供电子合同签署、PDF 拆合OCR、法规条款 RAG 比对与法务知识沉淀库。",
+            8,
             &["912", "604", "104", "601"],
             &["sk_anthropic_docx", "sk_anthropic_pdf", "sk_openai_sec_audit"],
-            r#"{"name":"合同条款风险预审与归档签署","triggers":["manual"],"nodes":["ragflow","docuseal","stirling_pdf","docx_skill"]}"#,
+            vec![
+                env_spec("DOCUSEAL_SECRET_KEY", true, true, "Signing secret for DocuSeal templates"),
+            ],
+            "合同条款风险预审与归档签署",
+            WorkflowNodeKind::TriggerManual,
+            None,
+            None,
+            "docuseal",
         ),
         mk(
             "sol_real_estate_property",
             "real-estate-property",
             "房地产经纪与物业管理套件",
+            "Real Estate Brokerage & Property Management Suite",
             "结合房源展示门户、客户跟进 CRM、物业工单多维表格与租约电子签署。",
+            6,
             &["913", "301", "304", "912"],
             &["sk_anthropic_pdf", "sk_anthropic_frontend_design", "mcp_official_postgres"],
-            r#"{"name":"看房线索入库与租约自动生成","triggers":["webhook"],"nodes":["property_web_builder","twenty","docuseal","nocodb"]}"#,
+            vec![
+                env_spec("POSTGRES_URL", true, true, "Property listings & CRM PostgreSQL URI"),
+            ],
+            "看房线索入库与租约自动生成",
+            WorkflowNodeKind::TriggerWebhook,
+            None,
+            Some("/hooks/solutions/real-estate-property"),
+            "twenty",
         ),
         mk(
             "sol_hr_recruiting",
             "hr-recruiting",
             "人力资源、招聘与薪酬套件",
+            "HR, Recruiting & Payroll Suite",
             "打通招聘流程与考勤薪酬 HRMS、面试预约排期、员工手册 Wiki 与花名册台账。",
+            6,
             &["914", "906", "601", "304"],
             &["sk_anthropic_docx", "sk_anthropic_pdf", "sk_anthropic_xlsx"],
-            r#"{"name":"候选人面试排期与入职档案归档","triggers":["webhook"],"nodes":["hrms","cal_diy","outline","nocodb"]}"#,
+            vec![
+                env_spec("HRMS_ADMIN_PASSWORD", true, true, "Initial admin password for Frappe HRMS"),
+            ],
+            "候选人面试排期与入职档案归档",
+            WorkflowNodeKind::TriggerWebhook,
+            None,
+            Some("/hooks/solutions/hr-recruiting"),
+            "hrms",
         ),
         mk(
             "sol_marketing_content",
             "marketing-content",
             "市场营销与全媒体内容增长套件",
+            "Marketing & Omnichannel Content Growth Suite",
             "整合社媒多渠道定时分发、EDM 邮件订阅触达、内容博客 CMS 与自动化拉新编排。",
+            6,
             &["915", "916", "202", "501"],
             &["sk_anthropic_frontend_design", "mcp_official_fetch", "sk_wpmmcc_workflow"],
-            r#"{"name":"内容发布与订阅周报自动投递","triggers":["cron"],"nodes":["ghost","postiz","listmonk","n8n"]}"#,
+            vec![
+                env_spec("SMTP_PASSWORD", false, true, "SMTP credential for Listmonk newsletter delivery"),
+            ],
+            "内容发布与订阅周报自动投递",
+            WorkflowNodeKind::TriggerCron,
+            Some("0 10 * * 1"),
+            None,
+            "ghost",
         ),
         mk(
             "sol_support_ticketing",
             "support-ticketing",
             "全渠道智能客服与工单协同套件",
+            "Omnichannel AI Support & SLA Ticketing Suite",
             "结合全渠道即时客服、SLA 工单升级流转、Dify AI 问答机器人与研发缺陷看板。",
+            8,
             &["917", "918", "101", "602"],
             &["mcp_official_memory", "mcp_official_fetch", "sk_wpmmcc_workflow"],
-            r#"{"name":"客服会话 AI 分类与工单转研发","triggers":["webhook"],"nodes":["chatwoot","dify","zammad","plane"]}"#,
+            vec![
+                env_spec("CHATWOOT_API_TOKEN", false, true, "Chatwoot bot & inbox integration token"),
+            ],
+            "客服会话 AI 分类与工单转研发",
+            WorkflowNodeKind::TriggerWebhook,
+            None,
+            Some("/hooks/solutions/support-ticketing"),
+            "chatwoot",
         ),
         mk(
             "sol_data_analytics_bi",
             "data-analytics-bi",
             "企业级数据分析、数据湖与 BI 套件",
+            "Enterprise Data Analytics, Lakehouse & BI Suite",
             "集成 Apache Superset 与 Metabase 双 BI 引擎、PostgreSQL 数据仓、MinIO 对象存储与 Qdrant 向量库。",
+            16,
             &["919", "401", "403", "404", "406"],
             &["mcp_official_postgres", "mcp_official_sqlite", "sk_anthropic_xlsx"],
-            r#"{"name":"数据指标巡检与 BI 周报生成","triggers":["cron"],"nodes":["postgres","superset","metabase","xlsx_skill"]}"#,
+            vec![
+                env_spec("POSTGRES_URL", true, true, "Analytics warehouse PostgreSQL URI"),
+                env_spec("MINIO_ROOT_PASSWORD", true, true, "MinIO S3 object storage root secret"),
+            ],
+            "数据指标巡检与 BI 周报生成",
+            WorkflowNodeKind::TriggerCron,
+            Some("0 8 * * 1"),
+            None,
+            "metabase",
         ),
         mk(
             "sol_hospitality_travel",
             "hospitality-travel",
             "酒店民宿与文旅预订运营套件",
+            "Hospitality, Hotel PMS & Travel Booking Suite",
             "提供酒店房态预订 PMS、行程预约日历、会员客户 CRM 与订单确认自动化流程。",
+            6,
             &["920", "906", "301", "501"],
             &["mcp_stripe_official", "sk_anthropic_frontend_design", "mcp_official_fetch"],
-            r#"{"name":"客房预订确认与会员回访","triggers":["webhook"],"nodes":["qloapps","cal_diy","twenty","n8n"]}"#,
+            vec![
+                env_spec("PMS_DB_PASSWORD", true, true, "Hotel PMS database password"),
+            ],
+            "客房预订确认与会员回访",
+            WorkflowNodeKind::TriggerWebhook,
+            None,
+            Some("/hooks/solutions/hospitality-travel"),
+            "qloapps",
         ),
         mk(
             "sol_gov_nonprofit_community",
             "gov-nonprofit-community",
             "政务公开、非营利组织与社区治理套件",
+            "Civic Portal, Nonprofit & Community Governance Suite",
             "包含公共议事社区论坛、政策知识库、私有化即时协同与无头政务信息发布底座。",
+            8,
             &["921", "601", "603", "924"],
             &["sk_anthropic_docx", "sk_anthropic_pdf", "sk_openai_sec_audit"],
-            r#"{"name":"社区提案汇总与公开文档发布","triggers":["manual"],"nodes":["discourse","directus","outline","rocketchat"]}"#,
+            vec![
+                env_spec("DIRECTUS_SECRET", true, true, "Directus headless portal signing secret"),
+            ],
+            "社区提案汇总与公开文档发布",
+            WorkflowNodeKind::TriggerManual,
+            None,
+            None,
+            "discourse",
         ),
         mk(
             "sol_agriculture",
             "agriculture",
             "智慧农业与大棚物联网监测套件",
+            "Smart Agriculture & Greenhouse IoT Monitoring Suite",
             "整合 farmOS 农事种植台账、温室传感器控制中枢、MQTT 边缘通信与墒情监控看板。",
+            4,
             &["922", "801", "802", "503"],
             &["sk_anthropic_xlsx", "mcp_official_sqlite", "sk_wpmmcc_workflow"],
-            r#"{"name":"土壤温湿度异常告警与农事记录","triggers":["mqtt"],"nodes":["mosquitto","home_assistant","farmos","grafana"]}"#,
+            vec![
+                env_spec("MQTT_USERNAME", false, false, "Edge telemetry MQTT broker username"),
+                env_spec("MQTT_PASSWORD", false, true, "Edge telemetry MQTT broker password"),
+            ],
+            "土壤温湿度异常告警与农事记录",
+            WorkflowNodeKind::TriggerWebhook,
+            None,
+            Some("/hooks/solutions/agriculture"),
+            "farmos",
         ),
         mk(
             "sol_gaming_entertainment",
             "gaming-entertainment",
             "游戏联机服务与数字娱乐运营套件",
+            "Multiplayer Game Hosting & Community Ops Suite",
             "覆盖容器化游戏联机服编排面板、Redis 排行榜缓存、实时负载监控与玩家社群频道。",
+            8,
             &["923", "402", "503", "603"],
             &["mcp_cloudflare_remote", "mcp_sentry_remote", "sk_anthropic_webapp_testing"],
-            r#"{"name":"游戏节点压测告警与社群公告","triggers":["webhook"],"nodes":["pterodactyl","redis","grafana","rocketchat"]}"#,
+            vec![
+                env_spec("REDIS_PASSWORD", true, true, "Redis leaderboard & session cache password"),
+            ],
+            "游戏节点压测告警与社群公告",
+            WorkflowNodeKind::TriggerWebhook,
+            None,
+            Some("/hooks/solutions/gaming-entertainment"),
+            "pterodactyl",
         ),
         mk(
             "sol_automotive_service",
             "automotive-service",
             "汽车维保门店与车联网服务套件",
+            "Automotive Service Shop & Connected Fleet Suite",
             "打通车辆轨迹与维保提醒、到店保养预约、车主 CRM 档案与门店配件收银结算。",
+            6,
             &["909", "906", "301", "902"],
             &["mcp_official_postgres", "sk_anthropic_pdf", "sk_wpmmcc_workflow"],
-            r#"{"name":"里程保养触发预约与工单结算","triggers":["webhook"],"nodes":["traccar","cal_diy","twenty","opensourcepos"]}"#,
+            vec![
+                env_spec("POSTGRES_URL", true, true, "Customer CRM & vehicle telemetry PostgreSQL URI"),
+            ],
+            "里程保养触发预约与工单结算",
+            WorkflowNodeKind::TriggerWebhook,
+            None,
+            Some("/hooks/solutions/automotive-service"),
+            "traccar",
         ),
     ]
 }
@@ -972,7 +1421,7 @@ impl CommandBus {
         let cache_dir = self.industry_solutions_cache_dir()?;
 
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(20))
             .build()
             .map_err(|e| io_err(format!("构建 HTTP 客户端失败: {e}")))?;
 
@@ -1855,9 +2304,15 @@ impl CommandBus {
             let ql = q.to_ascii_lowercase();
             items.retain(|it| {
                 it.name.to_ascii_lowercase().contains(&ql)
+                    || it.title_en.to_ascii_lowercase().contains(&ql)
                     || it.slug.to_ascii_lowercase().contains(&ql)
                     || it.description.to_ascii_lowercase().contains(&ql)
+                    || it.description_md.to_ascii_lowercase().contains(&ql)
                     || it.tags.iter().any(|t| t.to_ascii_lowercase().contains(&ql))
+                    || it
+                        .required_bindings
+                        .iter()
+                        .any(|b| b.to_ascii_lowercase().contains(&ql))
             });
         }
 
@@ -2011,6 +2466,7 @@ mod tests {
             version: "1.0.0".into(),
             updated_by: "official_admin".into(),
             updated_at: "2026-12-19T00:00:00Z".into(),
+            ..Default::default()
         }];
 
         let oss_bytes = serde_json::to_vec(&json!([])).unwrap();
@@ -2125,7 +2581,7 @@ mod tests {
             Some("wftpl"),
         ));
 
-        // 1. Offline WorkflowTemplatesList returns all 6 valid DAG seeds
+        // 1. Offline WorkflowTemplatesList returns all 8 canonical valid DAG seeds
         let list_all = bus
             .dispatch(
                 &CallerContext::HumanUi,
@@ -2139,7 +2595,7 @@ mod tests {
         assert!(list_all.ok, "{:?}", list_all.error);
         let all_data = list_all.data.unwrap();
         let items = all_data["items"].as_array().unwrap();
-        assert_eq!(items.len(), 6);
+        assert_eq!(items.len(), 8);
         assert_eq!(all_data["sync_source"], "builtin_seed");
 
         // 2. Category & query filtering work accurately
@@ -2203,5 +2659,128 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2a_eight_canonical_workflow_templates_and_18_solutions_pass_runtime_schemas() {
+        let templates = builtin_curated_workflow_templates();
+        let expected_ids = [
+            ("wft_ci_release_gate", "ci-release-gate"),
+            ("wft_pr_code_review_gate", "pr-code-review-gate"),
+            ("wft_daily_backup_audit", "daily-backup-audit"),
+            ("wft_rag_knowledge_ingest", "rag-knowledge-ingest"),
+            ("wft_issue_triage_sync", "issue-triage-sync"),
+            ("wft_incident_alert_bridge", "incident-alert-bridge"),
+            ("wft_daily_standup_digest", "daily-standup-digest"),
+            ("wft_bi_metrics_weekly_report", "bi-metrics-weekly-report"),
+        ];
+        assert_eq!(templates.len(), 8);
+        for (idx, (eid, eslug)) in expected_ids.iter().enumerate() {
+            assert_eq!(templates[idx].template_id, *eid);
+            assert_eq!(templates[idx].slug, *eslug);
+            assert!(!templates[idx].title_en.trim().is_empty(), "missing title_en on {eid}");
+            assert!(!templates[idx].description_md.trim().is_empty(), "missing description_md on {eid}");
+            assert!(!templates[idx].required_bindings.is_empty(), "missing required_bindings on {eid}");
+
+            let def: WorkflowDefinition = serde_json::from_str(&templates[idx].workflow_json)
+                .unwrap_or_else(|e| panic!("{eid} invalid WorkflowDefinition JSON: {e}"));
+            assert_eq!(def.schema_version, WORKFLOW_DEFINITION_SCHEMA_VERSION);
+            wpmmcc_workflow_engine::validate_workflow_dag(&def)
+                .unwrap_or_else(|e| panic!("{eid} DAG validation failed: {e}"));
+            wpmmcc_workflow_engine::validate_workflow_urls(&def)
+                .unwrap_or_else(|e| panic!("{eid} URL validation failed: {e}"));
+            wpmmcc_workflow_engine::validate_host_placement(&def)
+                .unwrap_or_else(|e| panic!("{eid} host validation failed: {e}"));
+
+            for node in &def.nodes {
+                match node.kind {
+                    WorkflowNodeKind::Condition => {
+                        assert!(
+                            node.config.get("expression").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()),
+                            "{eid}:{} Condition must define config.expression",
+                            node.node_id
+                        );
+                    }
+                    WorkflowNodeKind::Skill => {
+                        assert!(
+                            node.config.get("skill_id").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()),
+                            "{eid}:{} Skill must define config.skill_id",
+                            node.node_id
+                        );
+                    }
+                    WorkflowNodeKind::Agent | WorkflowNodeKind::AgentDecision => {
+                        assert!(
+                            node.config.get("agent_id").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()),
+                            "{eid}:{} Agent/AgentDecision must define config.agent_id",
+                            node.node_id
+                        );
+                        assert!(
+                            node.config.get("prompt").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()),
+                            "{eid}:{} Agent/AgentDecision must define config.prompt",
+                            node.node_id
+                        );
+                    }
+                    WorkflowNodeKind::ByoModelDecision => {
+                        assert!(
+                            node.config.get("byo_model_config_id").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()),
+                            "{eid}:{} ByoModelDecision must define config.byo_model_config_id",
+                            node.node_id
+                        );
+                        assert!(
+                            node.config.get("prompt").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()),
+                            "{eid}:{} ByoModelDecision must define config.prompt",
+                            node.node_id
+                        );
+                    }
+                    WorkflowNodeKind::AppContainer | WorkflowNodeKind::ContainerAction => {
+                        assert!(
+                            node.config.get("container_id").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()),
+                            "{eid}:{} Container node must define config.container_id",
+                            node.node_id
+                        );
+                        let act = node.config.get("action").and_then(Value::as_str).unwrap_or("");
+                        assert!(
+                            matches!(act, "status" | "inspect"),
+                            "{eid}:{} Container action must be status/inspect, got {act}",
+                            node.node_id
+                        );
+                    }
+                    WorkflowNodeKind::AppDataConnection => {
+                        assert!(
+                            node.config.get("connection_id").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()),
+                            "{eid}:{} AppDataConnection must define config.connection_id",
+                            node.node_id
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Verify all 18 industry solutions have enriched fields, `sol_manufacturing_mes` fix (`401` not `302`),
+        // and valid v1 `WorkflowDefinition` sample workflows.
+        let solutions = builtin_curated_industry_solutions();
+        assert_eq!(solutions.len(), 18);
+        let mes = solutions
+            .iter()
+            .find(|s| s.solution_id == "sol_manufacturing_mes")
+            .unwrap();
+        assert!(mes.oss_project_ids.contains(&"401".to_string()));
+        assert!(!mes.oss_project_ids.contains(&"302".to_string()));
+
+        for sol in &solutions {
+            assert!(!sol.title_en.trim().is_empty(), "missing title_en on {}", sol.solution_id);
+            assert!(!sol.description_md.trim().is_empty(), "missing description_md on {}", sol.solution_id);
+            assert!(sol.min_ram_gb >= 4, "missing min_ram_gb on {}", sol.solution_id);
+            assert!(!sol.env_specs.is_empty(), "missing env_specs on {}", sol.solution_id);
+            let wf_raw = sol.sample_workflow_json.as_deref().expect("missing sample_workflow_json");
+            let wf_def: WorkflowDefinition = serde_json::from_str(wf_raw)
+                .unwrap_or_else(|e| panic!("{} sample_workflow_json must be valid WorkflowDefinition v1: {e}", sol.solution_id));
+            assert_eq!(wf_def.schema_version, WORKFLOW_DEFINITION_SCHEMA_VERSION);
+            assert!(!wf_def.nodes.is_empty());
+            wpmmcc_workflow_engine::validate_workflow_dag(&wf_def).unwrap();
+            wpmmcc_workflow_engine::validate_workflow_urls(&wf_def).unwrap();
+            wpmmcc_workflow_engine::validate_host_placement(&wf_def).unwrap();
+        }
     }
 }

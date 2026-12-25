@@ -499,6 +499,7 @@ async fn p2c_end_to_end_mixed_dag_byo_models_and_malformed_json_fail_closed() {
                     container_image: None,
                     org_connection_id: None,
                     granted_scopes: Some("read_write".into()),
+                    ..Default::default()
                 },
             },
         )

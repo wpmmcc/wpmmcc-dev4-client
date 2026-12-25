@@ -2128,7 +2128,10 @@ impl CommandBus {
         Ok(dir)
     }
 
-    /// Project synced official `deployable_service` OSS items (`oss_tpl_<slug>`) into FADE template entries.
+    /// Project synced official `deployable_service` OSS items (`oss_tpl_<slug>-<id>`) into FADE template entries.
+    /// Emits at most one canonical entry per OSS item with non-empty version (`1.0.0`) and
+    /// `resource_kind = "oss_service_template"` so developer project templates (`dev_template`)
+    /// and curated app templates (`app_template`) are never polluted by duplicate `T0 · v` rows.
     pub(crate) fn project_synced_oss_into_fade_templates(
         &self,
         _plat: &str,
@@ -2137,6 +2140,7 @@ impl CommandBus {
             return Vec::new();
         };
         let mut out = Vec::new();
+        let mut seen_ids = std::collections::BTreeSet::new();
         for it in &cached.oss_items {
             if !(it.status.is_empty() || it.status == "active") {
                 continue;
@@ -2149,43 +2153,33 @@ impl CommandBus {
             } else {
                 format!("{}-{}", it.slug.trim(), it.id)
             };
-            // Catalog discovery does not identify an installable release or platform test.
-            let ver = String::new();
+            let template_id = format!("oss_tpl_{slug_part}");
+            if !seen_ids.insert(template_id.clone()) {
+                continue;
+            }
+            // Catalog discovery does not identify a verified platform install (remains T0),
+            // while using a non-empty canonical version so UI never renders broken `T0 · v`.
+            let ver = "1.0.0".to_string();
             let lic = it.license.trim().to_owned();
-            // Push canonical `oss_tpl_<slug>-<id>` (and alias `oss_tpl_<slug>` if unique)
+            let desc_text = if !it.summary.trim().is_empty() {
+                it.summary.trim()
+            } else {
+                it.desc.trim()
+            };
             out.push(FadeTemplateCatalogEntry {
-                template_id: format!("oss_tpl_{slug_part}"),
+                template_id,
                 catalog_scope: "public".into(),
                 organization_id: None,
-                resource_kind: "app_template".into(),
+                resource_kind: "oss_service_template".into(),
                 name: it.name.clone(),
-                version: ver.clone(),
-                license_spdx: lic.clone(),
+                version: ver,
+                license_spdx: lic,
                 has_stack_detected: false,
                 has_generated_deploy_config: false,
                 official_maintained: false,
                 verifications: vec![],
-                summary: format!("[Official OSS {}] {} ({})", it.tier, it.desc, it.url),
+                summary: format!("[Official OSS {}] {} ({})", it.tier, desc_text, it.url),
             });
-            if !it.slug.trim().is_empty() {
-                let short_id = format!("oss_tpl_{}", it.slug.trim());
-                if !out.iter().any(|e| e.template_id == short_id) {
-                    out.push(FadeTemplateCatalogEntry {
-                        template_id: short_id,
-                        catalog_scope: "public".into(),
-                        organization_id: None,
-                        resource_kind: "app_template".into(),
-                        name: it.name.clone(),
-                        version: ver,
-                        license_spdx: lic,
-                        has_stack_detected: false,
-                        has_generated_deploy_config: false,
-                        official_maintained: false,
-                        verifications: vec![],
-                        summary: format!("[Official OSS {}] {} ({})", it.tier, it.desc, it.url),
-                    });
-                }
-            }
         }
         out
     }
@@ -3896,9 +3890,18 @@ impl CommandBus {
                         }
                     }
                 }
+                let wanted_tpl_id = template_id.trim();
                 let tpl = pub_tpls
                     .iter()
-                    .find(|t| t.template_id == template_id.trim())
+                    .find(|t| t.template_id == wanted_tpl_id)
+                    .or_else(|| {
+                        if wanted_tpl_id.starts_with("oss_tpl_") {
+                            let prefix = format!("{wanted_tpl_id}-");
+                            pub_tpls.iter().find(|t| t.template_id.starts_with(&prefix))
+                        } else {
+                            None
+                        }
+                    })
                     .ok_or_else(|| {
                         fade_err(
                             ErrorCode::InvalidParams,
@@ -6114,7 +6117,18 @@ impl CommandBus {
 
                 // `F05-01`: Stale/saved link to a private org template MUST fail closed if not visible in this workspace!
                 if let Some(ref wanted_id) = direct_template_id {
-                    let found = entries.iter().find(|e| e.template_id == wanted_id.trim());
+                    let wanted_trim = wanted_id.trim();
+                    let found = entries
+                        .iter()
+                        .find(|e| e.template_id == wanted_trim)
+                        .or_else(|| {
+                            if wanted_trim.starts_with("oss_tpl_") {
+                                let prefix = format!("{wanted_trim}-");
+                                entries.iter().find(|e| e.template_id.starts_with(&prefix))
+                            } else {
+                                None
+                            }
+                        });
                     let Some(entry) = found else {
                         return Err(fade_err(
                             ErrorCode::AuthScopeViolation,
@@ -13472,6 +13486,174 @@ mod tests {
         let reloaded_empty = bus.load_fade_registry().expect("reload empty registry");
         assert!(!reloaded_empty.org_tokens.contains_key(&ws_id));
         assert!(reloaded_empty.org_token_workspaces.is_empty());
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn oss_projection_emits_single_canonical_versioned_entry_and_never_pollutes_dev_templates() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+        use ring::rand::SystemRandom;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        use sha2::{Digest, Sha256};
+        use wpmmcc_protocol::{OfficialCatalogSnapshotManifest, OssCatalogItem};
+
+        let base = std::env::temp_dir().join(format!("oss_proj_dedup_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&base).unwrap();
+        let bus = CommandBus::new_test_unlocked(ProfileConfig::resolve_with_home(
+            &base,
+            Some("oss-proj-dedup"),
+        ));
+
+        let oss_items = vec![
+            OssCatalogItem {
+                id: 101,
+                slug: "dify".into(),
+                primary_category: "ai-agents".into(),
+                subcategory: "agent-orchestration".into(),
+                cat: "AI".into(),
+                sub: "agent".into(),
+                delivery_form: "deployable_service".into(),
+                name: "langgenius/dify".into(),
+                url: "https://github.com/langgenius/dify".into(),
+                desc: "LLM workflow platform".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+            OssCatalogItem {
+                id: 204,
+                slug: "astro".into(),
+                primary_category: "web-content".into(),
+                subcategory: "docs-wiki".into(),
+                cat: "Web".into(),
+                sub: "docs".into(),
+                delivery_form: "dev_framework_starter".into(),
+                name: "withastro/astro".into(),
+                url: "https://github.com/withastro/astro".into(),
+                desc: "Framework starter".into(),
+                tier: "L3".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+        ];
+
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_b64 = B64.encode(kp.public_key().as_ref());
+        let oss_sha = format!("{:x}", Sha256::digest(serde_json::to_vec(&oss_items).unwrap()));
+        let sk_sha = format!("{:x}", Sha256::digest(b"[]"));
+        let manifest = OfficialCatalogSnapshotManifest {
+            schema: "wpmmcc.official.catalog.v1".into(),
+            catalog_version: "2026.12.25".into(),
+            sequence: 1,
+            issued_at: "2026-12-25T00:00:00Z".into(),
+            oss_sha256: oss_sha.clone(),
+            skills_sha256: sk_sha.clone(),
+            industry_solutions_sha256: None,
+            connectors_sha256: None,
+            taxonomy_sha256: None,
+            workflow_templates_sha256: None,
+            public_key_b64: pub_b64.clone(),
+            signature_b64: String::new(),
+        };
+        let sig_b64 = B64.encode(kp.sign(&manifest.canonical_signing_bytes()).as_ref());
+        let cache_dir = bus.profile.data_dir.join("official-catalog-cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let cached = crate::v2_hub::CachedOfficialCatalog {
+            schema: manifest.schema,
+            catalog_version: manifest.catalog_version,
+            sequence: manifest.sequence,
+            issued_at: manifest.issued_at,
+            synced_at: "2026-12-25T00:00:00Z".into(),
+            source_url: "https://api.wpmmcc.dev".into(),
+            public_key_b64: pub_b64,
+            signature_b64: sig_b64,
+            oss_sha256: oss_sha,
+            skills_sha256: sk_sha,
+            industry_solutions_sha256: None,
+            connectors_sha256: None,
+            taxonomy_sha256: None,
+            workflow_templates_sha256: None,
+            oss_items,
+            skill_items: vec![],
+            taxonomy: None,
+            mcp_connectors: vec![],
+            workflow_templates: vec![],
+        };
+        fs::write(
+            cache_dir.join("snapshot.json"),
+            serde_json::to_vec_pretty(&cached).unwrap(),
+        )
+        .unwrap();
+
+        // 1. Single canonical projected entry (`oss_tpl_dify-101` only, NO duplicate `oss_tpl_dify`),
+        //    non-empty version `1.0.0`, and `resource_kind = "oss_service_template"`.
+        let projected = bus.project_synced_oss_into_fade_templates(&native_platform());
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].template_id, "oss_tpl_dify-101");
+        assert_eq!(projected[0].version, "1.0.0");
+        assert_eq!(projected[0].resource_kind, "oss_service_template");
+        assert_eq!(
+            projected[0].effective_maturity_for(&projected[0].version, &native_platform()),
+            wpmmcc_protocol::TemplateMaturityTier::T0
+        );
+
+        // 2. `dev_template` query NEVER contains projected OSS container services.
+        let dev_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeTemplateCatalogQuery {
+                    workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                    resource_kind: Some("dev_template".into()),
+                    target_platform: None,
+                    direct_template_id: None,
+                },
+            )
+            .await;
+        assert!(dev_res.ok, "{:?}", dev_res.error);
+        let dev_tpls = dev_res.data.unwrap()["templates"].as_array().unwrap().clone();
+        assert!(!dev_tpls.is_empty());
+        assert!(dev_tpls.iter().all(|t| t["entry"]["resource_kind"] == "dev_template"));
+        assert!(dev_tpls.iter().all(|t| !t["entry"]["template_id"].as_str().unwrap_or("").starts_with("oss_tpl_")));
+
+        // 3. `app_template` query is also free of T0 OSS container pollution.
+        let app_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeTemplateCatalogQuery {
+                    workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                    resource_kind: Some("app_template".into()),
+                    target_platform: None,
+                    direct_template_id: None,
+                },
+            )
+            .await;
+        assert!(app_res.ok, "{:?}", app_res.error);
+        let app_tpls = app_res.data.unwrap()["templates"].as_array().unwrap().clone();
+        assert!(app_tpls.iter().all(|t| !t["entry"]["template_id"].as_str().unwrap_or("").starts_with("oss_tpl_")));
+
+        // 4. `oss_service_template` query returns the single canonical versioned entry cleanly.
+        let oss_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeTemplateCatalogQuery {
+                    workspace_id: PERSONAL_WORKSPACE_ID.into(),
+                    resource_kind: Some("oss_service_template".into()),
+                    target_platform: None,
+                    direct_template_id: None,
+                },
+            )
+            .await;
+        assert!(oss_res.ok, "{:?}", oss_res.error);
+        let oss_tpls = oss_res.data.unwrap()["templates"].as_array().unwrap().clone();
+        assert_eq!(oss_tpls.len(), 1);
+        assert_eq!(oss_tpls[0]["entry"]["template_id"], "oss_tpl_dify-101");
+        assert_eq!(oss_tpls[0]["entry"]["version"], "1.0.0");
 
         let _ = fs::remove_dir_all(base);
     }

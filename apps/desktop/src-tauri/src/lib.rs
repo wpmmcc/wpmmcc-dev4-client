@@ -1863,6 +1863,48 @@ async fn dispatch_command(
 
 #[tauri::command]
 #[specta::specta]
+async fn data_connection_grants_list(
+    state: tauri::State<'_, AppState>,
+    workspace_id: Option<String>,
+    app_id: Option<String>,
+) -> Result<DynamicCommandResponse, String> {
+    Ok(dispatch_command_inner(
+        &state.owner,
+        Some(&state.profile_info),
+        Some(&state.shell_logger),
+        None,
+        CommandRequest::DataConnectionGrantsList {
+            workspace_id,
+            app_id,
+        },
+        None,
+    )
+    .await)
+}
+
+#[tauri::command]
+#[specta::specta]
+async fn data_connection_grant_revoke(
+    state: tauri::State<'_, AppState>,
+    workspace_id: Option<String>,
+    grant_id: String,
+) -> Result<DynamicCommandResponse, String> {
+    Ok(dispatch_command_inner(
+        &state.owner,
+        Some(&state.profile_info),
+        Some(&state.shell_logger),
+        None,
+        CommandRequest::DataConnectionGrantRevoke {
+            workspace_id,
+            grant_id,
+        },
+        None,
+    )
+    .await)
+}
+
+#[tauri::command]
+#[specta::specta]
 async fn list_run_targets(
     state: tauri::State<'_, AppState>,
     project_dir: String,
@@ -2970,6 +3012,8 @@ fn register_specta_types(builder: Builder<tauri::Wry>) -> Builder<tauri::Wry> {
         .typ::<UpgradeVerificationOutcome>()
         .typ::<UpdaterProgressEventDto>()
         .typ::<wpmmcc_protocol::FadeApplication>()
+        .typ::<wpmmcc_protocol::CatalogEnvVarSpec>()
+        .typ::<wpmmcc_protocol::DataConnectionGrantRecord>()
         .typ::<wpmmcc_protocol::DataConnectionTestResult>()
         .typ::<wpmmcc_protocol::CatalogTaxonomyBundle>()
         .typ::<wpmmcc_protocol::InstalledExtensionRecord>()
@@ -2998,6 +3042,8 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         cancel_operation,
         run_hardware_doctor,
         dispatch_command,
+        data_connection_grants_list,
+        data_connection_grant_revoke,
         list_run_targets,
         list_workspace_services,
         pick_directory,
@@ -3039,6 +3085,8 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         cancel_operation,
         run_hardware_doctor,
         dispatch_command,
+        data_connection_grants_list,
+        data_connection_grant_revoke,
         list_run_targets,
         list_workspace_services,
         pick_directory,

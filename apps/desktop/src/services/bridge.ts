@@ -8,6 +8,8 @@ import {
   type BusEvent_Serialize,
   type CapabilityAtom_Serialize,
   type CapabilityCatalogReport_Serialize,
+  type CatalogEnvVarSpec,
+  type CatalogEnvVarSpec_Serialize,
   type CloudAuthCallbackPayload,
   type CloudTemplatePublishReport_Serialize,
   type CommandDescriptorDto_Serialize,
@@ -17,6 +19,9 @@ import {
   type ContainerRuleAdvisory,
   type ContainerSynthesisInput_Deserialize,
   type ContainerSynthesisPlan_Serialize,
+  type DataConnectionConnectReq_Deserialize,
+  type DataConnectionGrantRecord,
+  type DataConnectionGrantRecord_Serialize,
   type DeeplinkAuthPayload_Serialize,
   type DesktopCloudAuthStartDto,
   type DockerAssistReport_Serialize,
@@ -74,6 +79,7 @@ import {
   type TemplateLockSummary_Serialize,
   type UpdateCheckDto_Serialize,
   type UpdateInstallDto_Serialize,
+  type WorkflowTemplateItem_Serialize,
   type WorkspaceServiceBrief_Serialize,
 } from "../bindings";
 import { getCurrentLocale, translate } from "../i18n";
@@ -93,6 +99,8 @@ export type {
   BusEvent_Serialize as BusEvent,
   CapabilityAtom_Serialize as CapabilityAtomDto,
   CapabilityCatalogReport_Serialize as CapabilityCatalogReportDto,
+  CatalogEnvVarSpec,
+  CatalogEnvVarSpec_Serialize as CatalogEnvVarSpecDto,
   CloudAuthCallbackPayload,
   CloudTemplatePublishReport_Serialize as CloudTemplatePublishReportDto,
   CommandDescriptorDto_Serialize as CommandDescriptorDto,
@@ -101,6 +109,9 @@ export type {
   ContainerRuleAdvisory,
   ContainerSynthesisInput_Deserialize as ContainerSynthesisInputDto,
   ContainerSynthesisPlan_Serialize as ContainerSynthesisPlanDto,
+  DataConnectionConnectReq_Deserialize as DataConnectionConnectReqDto,
+  DataConnectionGrantRecord,
+  DataConnectionGrantRecord_Serialize as DataConnectionGrantRecordDto,
   DeeplinkAuthPayload_Serialize as DeeplinkAuthPayload,
   DesktopCloudAuthStartDto,
   DockerAssistReport_Serialize as DockerAssistReportDto,
@@ -152,6 +163,7 @@ export type {
   TemplateLockSummary_Serialize as TemplateLockSummaryDto,
   UpdateCheckDto_Serialize as UpdateCheckDto,
   UpdateInstallDto_Serialize as UpdateInstallDto,
+  WorkflowTemplateItem_Serialize as WorkflowTemplateItemDto,
   WorkspaceServiceBrief_Serialize,
 };
 
@@ -844,6 +856,11 @@ export interface OfficialTemplateSummaryDto {
   description: string;
   tags: string[];
   requires_login: boolean;
+  requires_docker?: boolean;
+  runtimes?: string[];
+  default_ports?: number[];
+  services_summary?: string[];
+  env_keys?: string[];
 }
 
 export interface TemplateDemoSummaryDto {
@@ -1183,6 +1200,11 @@ export interface CloudTemplateItemDto {
   tags?: string[];
   license?: string;
   upstream_url?: string | null;
+  requires_docker?: boolean;
+  runtimes?: string[];
+  default_ports?: number[];
+  services_summary?: string[];
+  env_keys?: string[];
 }
 
 export interface CloudSharedProjectItemDto {
@@ -1587,6 +1609,7 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "vault_status",
   "fade_task_project_kanban_summary",
   "data_connection_list",
+  "data_connection_grants_list",
   "catalog_industry_solutions_list",
   "mcp_platforms_catalog_list",
   "simulation_mode_get",
@@ -2416,6 +2439,49 @@ export async function acceptFadeOrgInviteAndConnect(params: {
       password: params.password,
       device_label: params.deviceLabel?.trim() || null,
       request_offline_lease: params.requestOfflineLease ?? true,
+    },
+  });
+}
+
+export interface DataConnectionGrantsListPayloadDto {
+  ok: boolean;
+  workspace_id: string;
+  grants: DataConnectionGrantRecord_Serialize[];
+}
+
+export interface DataConnectionGrantRevokePayloadDto {
+  ok: boolean;
+  workspace_id: string;
+  revoked_grant_id: string;
+  remaining: number;
+}
+
+export async function dataConnectionGrantsList(params?: {
+  workspaceId?: string | null;
+  appId?: string | null;
+}): Promise<DynamicCommandResponse_Serialize> {
+  const workspaceId = params?.workspaceId?.trim() || null;
+  const appId = params?.appId?.trim() || null;
+  return dispatch(null, {
+    command: "data_connection_grants_list",
+    params: {
+      workspace_id: workspaceId,
+      app_id: appId,
+    },
+  });
+}
+
+export async function dataConnectionGrantRevoke(params: {
+  workspaceId?: string | null;
+  grantId: string;
+}): Promise<DynamicCommandResponse_Serialize> {
+  const workspaceId = params.workspaceId?.trim() || null;
+  const grantId = params.grantId.trim();
+  return dispatch(null, {
+    command: "data_connection_grant_revoke",
+    params: {
+      workspace_id: workspaceId,
+      grant_id: grantId,
     },
   });
 }
