@@ -10,10 +10,13 @@ import {
   Play,
   PlugZap,
   Plus,
+  Puzzle,
   RefreshCw,
+  Server,
   Sparkles,
+  Trash2,
 } from "lucide-react";
-import type { RunTargetDef_Serialize } from "../bindings";
+import type { InstalledExtensionRecord, RunTargetDef_Serialize } from "../bindings";
 import { useI18n } from "../i18n";
 import {
   dispatch,
@@ -36,6 +39,7 @@ interface Props {
   initialIssues?: IssueRecordDto[];
   initialAdapters?: AgentAdapterDto[];
   initialAgentRuns?: AgentRunRecordDto[];
+  hideMountedExtensions?: boolean;
 }
 
 interface InlineRetestResult {
@@ -81,6 +85,7 @@ export default function IssuesAgentsTab({
   initialIssues,
   initialAdapters,
   initialAgentRuns,
+  hideMountedExtensions = false,
 }: Props) {
   const { t } = useI18n();
   const show = (sec: IssuesAgentsSection) => !sections || sections.includes(sec);
@@ -99,6 +104,9 @@ export default function IssuesAgentsTab({
   const [showMoreAdapters, setShowMoreAdapters] = useState(false);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [projectMountedExtensions, setProjectMountedExtensions] = useState<InstalledExtensionRecord[]>([]);
+  const [confirmUninstallExtKey, setConfirmUninstallExtKey] = useState<string | null>(null);
+  const [uninstallingExt, setUninstallingExt] = useState(false);
 
   // External-Agent Run Observability (`agent_runs`, read-only L0)
   const [agentRuns, setAgentRuns] = useState<AgentRunRecordDto[]>(initialAgentRuns ?? []);
@@ -237,7 +245,7 @@ export default function IssuesAgentsTab({
     setAgentRunsLoading(true);
     setAgentRunsError(null);
     try {
-      const [issRes, adpRes, targetsList, runsRes] = await Promise.all([
+      const [issRes, adpRes, targetsList, runsRes, extRes] = await Promise.all([
         dirOrNull && showIssues
           ? dispatch(dirOrNull, { command: "issue_list", params: { status: null } })
           : Promise.resolve(null),
@@ -251,6 +259,12 @@ export default function IssuesAgentsTab({
               limit: 50,
             })
           : Promise.resolve({ ok: true, runs: [] } as AgentRunListResult),
+        showAgents && dirOrNull && !hideMountedExtensions
+          ? dispatch(dirOrNull, {
+              command: "installed_extensions_list",
+              params: { workspace_id: null },
+            }).catch(() => null)
+          : Promise.resolve(null),
       ]);
       if (seq !== reqSeqRef.current || activeProjectRef.current !== targetDir) {
         return;
@@ -263,6 +277,14 @@ export default function IssuesAgentsTab({
       }
       if (adpRes.ok && Array.isArray(adpRes.data)) {
         setAdapters(adpRes.data as AgentAdapterDto[]);
+      }
+      if (extRes?.ok && extRes.data && typeof extRes.data === "object") {
+        const rawItems = (extRes.data as { items?: InstalledExtensionRecord[] }).items;
+        setProjectMountedExtensions(
+          Array.isArray(rawItems) ? rawItems.filter((item) => item.scope === "project") : []
+        );
+      } else if (!dirOrNull) {
+        setProjectMountedExtensions([]);
       }
       setRunTargets(targetsList);
       if (runsSeq === runsSeqRef.current) {
@@ -299,6 +321,8 @@ export default function IssuesAgentsTab({
     setIssueActionMsg(null);
     setIssueActionIsError(false);
     setNewIssueTargetId("");
+    setProjectMountedExtensions([]);
+    setConfirmUninstallExtKey(null);
   }, [projectDir]);
 
   useEffect(() => {
@@ -618,6 +642,59 @@ export default function IssuesAgentsTab({
       setTimeout(() => setCopiedId((prev) => (prev === agentId ? null : prev)), 2000);
     } catch {
       setFeedbackMsg(t("agentsCopySnippetFailed"));
+    }
+  };
+
+  const navigateToMountCatalog = (target: "skills" | "plugins" | "mcp") => {
+    if (typeof window === "undefined") return;
+    if (target === "mcp") {
+      window.dispatchEvent(
+        new CustomEvent("wpmmcc:navigate-global", {
+          detail: { view: "mcp", subTab: "servers" },
+        })
+      );
+      window.setTimeout(() => {
+        const btn = document.querySelector<HTMLButtonElement>('[data-testid="mcp-subtab-servers"]');
+        if (btn && btn.getAttribute("aria-pressed") !== "true") btn.click();
+      }, 40);
+      return;
+    }
+    const subTestId = target === "skills" ? "agents-subtab-skills" : "agents-subtab-plugins";
+    window.dispatchEvent(
+      new CustomEvent("wpmmcc:navigate-global", {
+        detail: { view: "agents", subTab: target },
+      })
+    );
+    window.setTimeout(() => {
+      const btn = document.querySelector<HTMLButtonElement>(`[data-testid="${subTestId}"]`);
+      if (btn && btn.getAttribute("aria-pressed") !== "true") btn.click();
+    }, 40);
+  };
+
+  const handleUninstallProjectExtension = async (ext: InstalledExtensionRecord) => {
+    if (!hasProjectDir) return;
+    setUninstallingExt(true);
+    try {
+      const res = await dispatch(projectDir.trim(), {
+        command: "skill_uninstall",
+        params: {
+          extension_id_or_slug: ext.slug || ext.skill_id,
+          target_agents: ext.target_agents ?? [],
+          project_dir_override: projectDir.trim(),
+          scope: "project",
+        },
+      });
+      setConfirmUninstallExtKey(null);
+      if (res.ok) {
+        setFeedbackMsg(
+          t("installedExtUninstallOk", { name: ext.name || ext.slug || ext.skill_id })
+        );
+        await loadData(projectDir);
+      } else {
+        setFeedbackMsg(res.error?.message ?? t("issuesUnknownError"));
+      }
+    } finally {
+      setUninstallingExt(false);
     }
   };
 
@@ -1312,6 +1389,129 @@ export default function IssuesAgentsTab({
       </section>
       )}
 
+      {/* Project-Scoped Mounted Extensions Panel (only in Project Workspace, never duplicated in global AgentsView) */}
+      {showAgents && hasProjectDir && !hideMountedExtensions && (
+      <section
+        data-testid="agent-mounted-extensions-panel"
+        className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900">
+              {t("agentMountedExtTitle")}
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500">
+              {t("agentMountedExtDescForProject")}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <button
+              type="button"
+              data-testid="agent-mount-new-skill-btn"
+              onClick={() => navigateToMountCatalog("skills")}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>{t("agentMountNewSkillBtn")}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="agent-mount-new-plugin-btn"
+              onClick={() => navigateToMountCatalog("plugins")}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Puzzle className="h-3.5 w-3.5" />
+              <span>{t("agentMountNewPluginBtn")}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="agent-mount-new-mcp-btn"
+              onClick={() => navigateToMountCatalog("mcp")}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Server className="h-3.5 w-3.5" />
+              <span>{t("agentMountNewMcpBtn")}</span>
+            </button>
+          </div>
+        </div>
+
+        {projectMountedExtensions.length === 0 ? (
+          <p className="rounded-xl border border-dashed border-slate-200 bg-slate-50 px-3.5 py-3 text-xs text-slate-500">
+            {t("agentMountedExtEmptyForProject")}
+          </p>
+        ) : (
+          <div className="divide-y divide-slate-100 rounded-xl border border-slate-100">
+            {projectMountedExtensions.map((ext) => {
+              const rowKey = `${ext.skill_id}:${ext.scope || "project"}`;
+              const confirming = confirmUninstallExtKey === rowKey;
+              return (
+                <div
+                  key={rowKey}
+                  data-testid={`agent-mounted-ext-row-${ext.skill_id}`}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-slate-900">
+                        {ext.name || ext.slug || ext.skill_id}
+                      </span>
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-700">
+                        {ext.kind}
+                      </span>
+                      {ext.version && (
+                        <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] text-indigo-800">
+                          {`v${ext.version}`}
+                        </span>
+                      )}
+                      <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] text-emerald-800">
+                        {ext.scope || "project"}
+                      </span>
+                    </div>
+                    <div className="truncate font-mono text-[10px] text-slate-500">
+                      {`${(ext.target_agents ?? []).join(", ") || "-"}${ext.mounted_paths?.[0] ? ` · ${ext.mounted_paths[0]}` : ""}`}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {confirming ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={uninstallingExt}
+                          data-testid={`agent-mounted-ext-uninstall-confirm-${ext.skill_id}`}
+                          onClick={() => void handleUninstallProjectExtension(ext)}
+                          className="rounded-lg bg-rose-600 px-2.5 py-1 font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                        >
+                          {t("installedExtUninstallConfirmBtn")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmUninstallExtKey(null)}
+                          className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-slate-700 hover:bg-slate-50"
+                        >
+                          {t("cancelBtn")}
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={uninstallingExt}
+                        data-testid={`agent-mounted-ext-uninstall-${ext.skill_id}`}
+                        onClick={() => setConfirmUninstallExtKey(rowKey)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        <span>{t("installedExtUninstallBtn")}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+      )}
+
       {/* External-Agent Run Observability Panel (Separate from static adapter installation cards) */}
       {showRuns && (
       <section
@@ -1335,6 +1535,7 @@ export default function IssuesAgentsTab({
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <select
               data-testid="agent-runs-status-filter"
+              aria-label={t("agentRunsFilterAll")}
               value={runStatusFilter}
               onChange={(e) => {
                 const next = e.target.value as AgentRunStatus | "all";

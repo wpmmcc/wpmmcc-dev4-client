@@ -275,8 +275,9 @@ export function primaryCtaFor(
     case "projects":
       return { kind: "open_wizard", labelKey: "shellCtaNewProject" };
     case "templates":
-    case "solutions":
       return { kind: "open_wizard", labelKey: "shellCtaOpenWizard" };
+    case "solutions":
+      return null;
     default:
       return null;
   }

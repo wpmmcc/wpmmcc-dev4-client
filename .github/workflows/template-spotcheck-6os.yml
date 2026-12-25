@@ -1,0 +1,152 @@
+name: 6-OS Representative Template Spot-Check
+
+'on':
+  workflow_dispatch:
+    inputs:
+      round:
+        description: "Representative template spot-check round (round1, round2, round3)"
+        type: choice
+        required: true
+        default: "round1"
+        options:
+          - round1
+          - round2
+          - round3
+
+permissions:
+  contents: read
+
+jobs:
+  template-spotcheck-6os:
+    name: "Template Spot-Check (${{ inputs.round }} / ${{ matrix.label }})"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - label: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - label: macos-x64
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+          - label: windows-x64
+            os: windows-2022
+            target: x86_64-pc-windows-msvc
+          - label: windows-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+      WPMMCC_SECRET_BACKEND: file
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev librsvg2-dev patchelf pkg-config libdbus-1-dev zstd xvfb xauth
+          sudo apt-get install -y --no-install-recommends libayatana-appindicator3-dev || \
+            sudo apt-get install -y --no-install-recommends libappindicator3-dev
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build desktop frontend assets
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Verify native Rust host for ${{ matrix.label }}
+        shell: bash
+        run: |
+          info=$(rustc -vV)
+          echo "$info"
+          case "${{ matrix.label }}" in
+            *-arm64) arch=aarch64 ;;
+            *-x64) arch=x86_64 ;;
+          esac
+          [[ "$info" == *"host: ${arch}-"* ]]
+
+      - name: Build desktop, CLI, MCP, and workflow-runner binaries
+        run: cargo build --locked -p wpmmcc-desktop -p wpmmcc-app-cli -p wpmmcc-app-mcp -p wpmmcc-workflow-runner --bins
+
+      - name: Run 6-OS representative template spot-check (${{ inputs.round }} / ${{ matrix.label }})
+        shell: bash
+        env:
+          WPMMCC_LIVE_PORTAL_ORIGIN: ${{ secrets.WPMMCC_LIVE_PORTAL_ORIGIN }}
+          WPMMCC_LIVE_CHANNEL_ORIGIN: ${{ secrets.WPMMCC_LIVE_CHANNEL_ORIGIN }}
+          WPMMCC_LIVE_LAB_CA_PEM: ${{ secrets.WPMMCC_LIVE_LAB_CA_PEM }}
+          WPMMCC_LIVE_PORTAL_PUBKEY: ${{ secrets.WPMMCC_LIVE_PORTAL_PUBKEY }}
+          WPMMCC_LIVE_CHANNEL_MEMBER_JSON: ${{ secrets.WPMMCC_LIVE_CHANNEL_MEMBER_JSON }}
+        run: |
+          set -euo pipefail
+          PYTHON_CMD=()
+          for cand in python3 python py; do
+            if command -v "$cand" >/dev/null 2>&1; then
+              if [ "$cand" = "py" ]; then
+                if py -3 -c "import sys; assert sys.version_info >= (3, 9)" >/dev/null 2>&1; then
+                  PYTHON_CMD=(py -3)
+                  break
+                fi
+              elif "$cand" -c "import sys; assert sys.version_info >= (3, 9)" >/dev/null 2>&1; then
+                PYTHON_CMD=("$cand")
+                break
+              fi
+            fi
+          done
+          if [ "${#PYTHON_CMD[@]}" -eq 0 ]; then
+            echo "ERROR: No working Python 3.9+ interpreter found on PATH" >&2
+            exit 1
+          fi
+
+          EXTRA_ARGS=()
+          if [ -n "${WPMMCC_LIVE_PORTAL_ORIGIN:-}" ]; then
+            EXTRA_ARGS+=(--require-live)
+          fi
+
+          echo "[INFO] Launching template spot-check (${{ inputs.round }} / ${{ matrix.label }}) via ${PYTHON_CMD[*]}"
+          "${PYTHON_CMD[@]}" -B scripts/run-template-spotcheck-matrix.py \
+            --round "${{ inputs.round }}" \
+            --platform-label "${{ matrix.label }}" \
+            --report-path "spotcheck-report-${{ inputs.round }}-${{ matrix.label }}.json" \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Upload redacted spot-check report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spotcheck-report-${{ inputs.round }}-${{ matrix.label }}
+          path: spotcheck-report-${{ inputs.round }}-${{ matrix.label }}.json
+          if-no-files-found: warn
+          retention-days: 14

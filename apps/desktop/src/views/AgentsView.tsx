@@ -4,14 +4,18 @@ import {
   Bot,
   CheckCircle2,
   Plug,
+  Puzzle,
   RefreshCw,
   RotateCcw,
   Save,
   Search,
+  Server,
+  Sparkles,
   TerminalSquare,
+  Trash2,
   Wrench,
 } from "lucide-react";
-import type { HardwareReport_Serialize } from "../bindings";
+import type { HardwareReport_Serialize, InstalledExtensionRecord } from "../bindings";
 import IssuesAgentsTab from "../components/IssuesAgentsTab";
 import { RiskConfirmModal, type RiskConfirmImpactItem } from "../components/RiskConfirmModal";
 import { translate, useI18n } from "../i18n";
@@ -163,6 +167,19 @@ export default function AgentsView({
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [installedExtensions, setInstalledExtensions] = useState<InstalledExtensionRecord[]>([]);
+  const [confirmUninstallExtKey, setConfirmUninstallExtKey] = useState<string | null>(null);
+
+  const loadInstalledExtensions = useCallback(async () => {
+    const res = await dispatch(projectDir.trim() || null, {
+      command: "installed_extensions_list",
+      params: { workspace_id: null },
+    }).catch(() => null);
+    if (res?.ok && res.data && typeof res.data === "object") {
+      const items = (res.data as { items?: InstalledExtensionRecord[] }).items;
+      setInstalledExtensions(Array.isArray(items) ? items : []);
+    }
+  }, [projectDir]);
 
   const loadData = useCallback(async () => {
     setBusy(true);
@@ -170,6 +187,7 @@ export default function AgentsView({
       const [aRes, tRes] = await Promise.all([
         dispatch(null, { command: "agent_scan" }),
         dispatch(null, { command: "agent_tools_probe" }),
+        loadInstalledExtensions(),
       ]);
       if (aRes.ok && aRes.data) {
         const list = Array.isArray((aRes.data as Record<string, unknown>).adapters)
@@ -185,7 +203,7 @@ export default function AgentsView({
     } finally {
       setBusy(false);
     }
-  }, []);
+  }, [loadInstalledExtensions]);
 
   const loadAgentConfig = useCallback(
     async (agentId: string) => {
@@ -353,6 +371,71 @@ export default function AgentsView({
   });
 
   const allTargetAgentChoices = useMemo(() => mergeRegisteredAgents(adapters), [adapters]);
+
+  const mountedForSelectedAgent = useMemo(
+    () =>
+      installedExtensions.filter((ext) =>
+        Array.isArray(ext.target_agents) ? ext.target_agents.includes(selectedAgent) : false
+      ),
+    [installedExtensions, selectedAgent]
+  );
+
+  const navigateToMountCatalog = (target: "skills" | "plugins" | "mcp") => {
+    if (typeof window === "undefined") return;
+    if (target === "mcp") {
+      window.dispatchEvent(
+        new CustomEvent("wpmmcc:navigate-global", {
+          detail: { view: "mcp", subTab: "servers" },
+        })
+      );
+      window.setTimeout(() => {
+        const btn = document.querySelector<HTMLButtonElement>('[data-testid="mcp-subtab-servers"]');
+        if (btn && btn.getAttribute("aria-pressed") !== "true") btn.click();
+      }, 30);
+      return;
+    }
+    const subTestId = target === "skills" ? "agents-subtab-skills" : "agents-subtab-plugins";
+    window.dispatchEvent(
+      new CustomEvent("wpmmcc:navigate-global", {
+        detail: { view: "agents", subTab: target },
+      })
+    );
+    const existing = document.querySelector<HTMLButtonElement>(`[data-testid="${subTestId}"]`);
+    if (existing) {
+      existing.click();
+    } else {
+      window.setTimeout(() => {
+        const btn = document.querySelector<HTMLButtonElement>(`[data-testid="${subTestId}"]`);
+        if (btn && btn.getAttribute("aria-pressed") !== "true") btn.click();
+      }, 30);
+    }
+  };
+
+  const handleUninstallMountedExtension = async (ext: InstalledExtensionRecord) => {
+    setBusy(true);
+    setNotice(null);
+    setSaveError(null);
+    try {
+      const res = await dispatch(ext.scope === "project" ? projectDir.trim() || null : null, {
+        command: "skill_uninstall",
+        params: {
+          extension_id_or_slug: ext.slug || ext.skill_id,
+          target_agents: [selectedAgent],
+          project_dir_override: ext.scope === "project" ? projectDir.trim() || null : null,
+          scope: ext.scope || "global",
+        },
+      });
+      setConfirmUninstallExtKey(null);
+      if (!res.ok) {
+        setSaveError(formatHumanErrorText(res.error, lang));
+      } else {
+        setNotice(t("installedExtUninstallOk", { name: ext.name || ext.slug || ext.skill_id }));
+        await loadInstalledExtensions();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const canSave = !busy && !configLoading && configState !== "error";
 
@@ -651,6 +734,113 @@ export default function AgentsView({
         )}
       </Panel>
 
+      {/* Mounted Skills / Plugins / MCP Servers for the selected Agent */}
+      <Panel data-testid="agent-mounted-extensions-panel">
+        <PanelHeader
+          title={t("agentMountedExtTitle")}
+          desc={t("agentMountedExtDescForAgent", { agent: selectedAgent })}
+          action={
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="secondary"
+                data-testid="agent-mount-new-skill-btn"
+                onClick={() => navigateToMountCatalog("skills")}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>{t("agentMountNewSkillBtn")}</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                data-testid="agent-mount-new-plugin-btn"
+                onClick={() => navigateToMountCatalog("plugins")}
+              >
+                <Puzzle className="h-3.5 w-3.5" />
+                <span>{t("agentMountNewPluginBtn")}</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                data-testid="agent-mount-new-mcp-btn"
+                onClick={() => navigateToMountCatalog("mcp")}
+              >
+                <Server className="h-3.5 w-3.5" />
+                <span>{t("agentMountNewMcpBtn")}</span>
+              </Button>
+            </div>
+          }
+        />
+        <div className="divide-y divide-ink-100">
+          {mountedForSelectedAgent.length === 0 ? (
+            <div className="px-4 py-4 text-xs text-ink-500">
+              {t("agentMountedExtEmptyForAgent", { agent: selectedAgent })}
+            </div>
+          ) : (
+            mountedForSelectedAgent.map((ext) => {
+              const rowKey = `${ext.skill_id}:${ext.scope || "global"}`;
+              const confirming = confirmUninstallExtKey === rowKey;
+              return (
+                <div
+                  key={rowKey}
+                  data-testid={`agent-mounted-ext-row-${ext.skill_id}`}
+                  className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-semibold text-ink-900">
+                        {ext.name || ext.slug || ext.skill_id}
+                      </span>
+                      <Badge tone="neutral">{ext.kind}</Badge>
+                      {ext.version && <Badge tone="accent">{`v${ext.version}`}</Badge>}
+                      <Badge tone="good">{ext.scope || "global"}</Badge>
+                    </div>
+                    {ext.mounted_paths?.[0] && (
+                      <div className="truncate font-mono text-[10px] text-ink-500">
+                        {ext.mounted_paths[0]}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {confirming ? (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          data-testid={`agent-mounted-ext-uninstall-confirm-${ext.skill_id}`}
+                          disabled={busy}
+                          onClick={() => void handleUninstallMountedExtension(ext)}
+                        >
+                          <span>{t("installedExtUninstallConfirmBtn")}</span>
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => setConfirmUninstallExtKey(null)}
+                        >
+                          <span>{t("cancelBtn")}</span>
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        data-testid={`agent-mounted-ext-uninstall-${ext.skill_id}`}
+                        disabled={busy}
+                        onClick={() => setConfirmUninstallExtKey(rowKey)}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        <span>{t("installedExtUninstallBtn")}</span>
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </Panel>
+
       <Panel>
         <PanelHeader
           title={t("agentsToolsTitle")}
@@ -687,6 +877,7 @@ export default function AgentsView({
         projectDir={projectDir}
         refreshToken={refreshToken}
         sections={["agents", "runs"]}
+        hideMountedExtensions
       />
 
       <RiskConfirmModal

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  ArrowRight,
+  Bot,
   CheckCircle2,
   Cloud,
   Cpu,
@@ -13,12 +15,14 @@ import {
   Link2Off,
   Lock,
   Play,
+  Plug,
   RefreshCw,
   RotateCcw,
   Save,
   Server,
   ShieldCheck,
   Trash2,
+  Workflow,
 } from "lucide-react";
 import type { BackupProviderKind } from "../bindings";
 import ConfirmL3Modal from "../components/ConfirmL3Modal";
@@ -852,9 +856,60 @@ export default function IntegrationsView({
 
   const activeGitSaved = savedGitPlatforms.find((g) => g.platform === gitPlatform);
 
+  const navigateGlobal = (view: "mcp" | "agents" | "workflows") => {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("wpmmcc:navigate-global", { detail: { view } }));
+    }
+  };
+
   return (
     <div data-testid="integrations-view" className="mx-auto max-w-6xl space-y-4">
       <TipBanner id="integrations-hub">{t("integrationsDesc")}</TipBanner>
+
+      {/* Ecosystem Quick-Navigation Strip */}
+      <div
+        data-testid="integrations-ecosystem-nav"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-ink-200 bg-ink-50/70 px-3.5 py-2.5 text-xs"
+      >
+        <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-600">
+          {t("ux4IntEcoStripLabel")}
+        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-testid="integrations-eco-nav-mcp"
+            onClick={() => navigateGlobal("mcp")}
+            title={t("ux4IntEcoMcpDesc")}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-white px-2.5 py-1 text-xs font-medium text-ink-800 transition hover:border-accent hover:text-accent"
+          >
+            <Plug className="h-3.5 w-3.5 text-accent" />
+            <span>{t("shellGlobalMcp")}</span>
+            <ArrowRight className="h-3 w-3 text-ink-400" />
+          </button>
+          <button
+            type="button"
+            data-testid="integrations-eco-nav-agents"
+            onClick={() => navigateGlobal("agents")}
+            title={t("ux4IntEcoAgentsDesc")}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-white px-2.5 py-1 text-xs font-medium text-ink-800 transition hover:border-accent hover:text-accent"
+          >
+            <Bot className="h-3.5 w-3.5 text-accent" />
+            <span>{t("ux4IntEcoAgentsLabel")}</span>
+            <ArrowRight className="h-3 w-3 text-ink-400" />
+          </button>
+          <button
+            type="button"
+            data-testid="integrations-eco-nav-workflows"
+            onClick={() => navigateGlobal("workflows")}
+            title={t("ux4IntEcoWorkflowsDesc")}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-ink-200 bg-white px-2.5 py-1 text-xs font-medium text-ink-800 transition hover:border-accent hover:text-accent"
+          >
+            <Workflow className="h-3.5 w-3.5 text-accent" />
+            <span>{t("ux4IntEcoWorkflowsLabel")}</span>
+            <ArrowRight className="h-3 w-3 text-ink-400" />
+          </button>
+        </div>
+      </div>
 
       <div
         data-testid="integrations-subtabs"

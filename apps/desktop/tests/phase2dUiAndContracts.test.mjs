@@ -495,7 +495,7 @@ test("Desktop catalogs stay scoped by category and workspace in both languages",
           activeWorkspace === channel && ["skills", "mcp", "plugins"].includes(initialSubTab));
         assert.equal(
           html.includes('data-testid="skills-scope-official-section"'),
-          activeWorkspace === channel && initialSubTab === "skills"
+          false
         );
         assert.equal(html.includes('data-testid="mcp-transport-filter"'), initialSubTab === "mcp");
         assert.doesNotMatch(html, /data-testid="(?:skill-kind-filter|skills-org-submit-kind-select)"/);

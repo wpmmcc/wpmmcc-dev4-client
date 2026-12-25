@@ -167,12 +167,12 @@ function CloudTemplateWizardCard({
           </button>
           <button
             type="button"
-            disabled={blockedByRecipe}
+            disabled={blockedByRecipe || previewLoading}
             onClick={() => onInstall(tpl)}
             data-testid={`wizard-cloud-install-${tpl.id}`}
             className="rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
           >
-            {t("wizardInstallCloudBtn")}
+            {previewLoading ? t("wizardCloudPreviewing") : t("wizardInstallCloudBtn")}
           </button>
         </div>
       </div>
@@ -1575,7 +1575,9 @@ export default function OverviewTab({
     }
   };
 
-  const handlePreviewCloudTemplate = async (tpl: CloudTemplateItemDto) => {
+  const handlePreviewCloudTemplate = async (
+    tpl: CloudTemplateItemDto
+  ): Promise<{ preview: TemplatePreviewDto; answers: Record<string, string> } | null> => {
     setCloudPreviewLoadingId(tpl.id);
     setStatusMsg(null);
     try {
@@ -1588,15 +1590,18 @@ export default function OverviewTab({
       });
       if (res.ok && res.data) {
         const preview = res.data as TemplatePreviewDto;
+        const initialAnswers = buildInitialWizardAnswers(preview.wizard_fields);
         setCloudPreviewById((prev) => ({ ...prev, [tpl.id]: preview }));
         setCloudWizardAnswersById((prev) => ({
           ...prev,
-          [tpl.id]: buildInitialWizardAnswers(preview.wizard_fields),
+          [tpl.id]: initialAnswers,
         }));
+        return { preview, answers: initialAnswers };
       } else {
         setStatusMsg(
           t("wizardCloudPreviewFailed", { message: res.error?.message ?? "" })
         );
+        return null;
       }
     } catch (err) {
       setStatusMsg(
@@ -1604,6 +1609,7 @@ export default function OverviewTab({
           message: err instanceof Error ? err.message : String(err),
         })
       );
+      return null;
     } finally {
       setCloudPreviewLoadingId(null);
     }
@@ -1676,16 +1682,36 @@ export default function OverviewTab({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wizardPrefill]);
 
-  const handleInstallCloudTemplate = (tpl: CloudTemplateItemDto) => {
+  const handleInstallCloudTemplate = async (tpl: CloudTemplateItemDto) => {
     const dest = initDir.trim();
     const projName = initName.trim() || tpl.name;
     if (!dest) return;
-    const preview = cloudPreviewById[tpl.id] ?? null;
+    let preview = cloudPreviewById[tpl.id] ?? null;
+    let answers = cloudWizardAnswersById[tpl.id] ?? {};
+    if (preview === null) {
+      const loaded = await handlePreviewCloudTemplate(tpl);
+      if (!loaded) return;
+      preview = loaded.preview;
+      answers = loaded.answers;
+      if (preview.recipe_valid === false || !preview.safe_to_import) {
+        setStatusMsg(t("wizardRecipeInvalidBanner"));
+        return;
+      }
+      const loadedFields = Array.isArray(preview.wizard_fields) ? preview.wizard_fields : [];
+      const requiredFields = loadedFields.filter((f) => f.required);
+      if (requiredFields.length > 0) {
+        setStatusMsg(
+          t("wizardCloudFillRequiredParamsNotice", {
+            fields: requiredFields.map((f) => f.title || f.key).join(", "),
+          })
+        );
+        return;
+      }
+    }
     if (preview && (preview.recipe_valid === false || !preview.safe_to_import)) {
       setStatusMsg(t("wizardRecipeInvalidBanner"));
       return;
     }
-    const answers = cloudWizardAnswersById[tpl.id] ?? {};
     const fields = Array.isArray(preview?.wizard_fields) ? preview.wizard_fields : [];
     const missingRequired = fields
       .filter((f) => f.required && !(answers[f.key] ?? "").trim())
@@ -3747,7 +3773,7 @@ export default function OverviewTab({
                               }))
                             }
                             onPreview={(item) => void handlePreviewCloudTemplate(item)}
-                            onInstall={handleInstallCloudTemplate}
+                            onInstall={(item) => void handleInstallCloudTemplate(item)}
                           />
                         ));
                         const builtinCards = visibleBuiltinOfficial.map((tpl) => {
@@ -3800,7 +3826,7 @@ export default function OverviewTab({
                                     onClick={() => {
                                       setPinnedTemplateId(cloudNewer.id);
                                       if (cloudPreviewById[cloudNewer.id]) {
-                                        handleInstallCloudTemplate(cloudNewer);
+                                        void handleInstallCloudTemplate(cloudNewer);
                                       } else {
                                         void handlePreviewCloudTemplate(cloudNewer);
                                       }
@@ -3907,7 +3933,7 @@ export default function OverviewTab({
                             }))
                           }
                           onPreview={(item) => void handlePreviewCloudTemplate(item)}
-                          onInstall={handleInstallCloudTemplate}
+                          onInstall={(item) => void handleInstallCloudTemplate(item)}
                         />
                       ))}
                     </div>

@@ -1,11 +1,16 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   Archive,
   ArrowUpCircle,
+  BookOpen,
   Bot,
+  Check,
+  ChevronDown,
+  ChevronUp,
   Code2,
+  Copy,
   Database,
   ExternalLink,
   FolderOpen,
@@ -15,10 +20,12 @@ import {
   Link2,
   Pencil,
   Play,
+  Plug,
   Plus,
   Rocket,
   RotateCcw,
   Search,
+  ShieldCheck,
   Square,
   Trash2,
   Workflow,
@@ -52,6 +59,14 @@ export interface McpPlatformCatalogItemDto {
   oauth_client_id?: string | null;
   container_env_keys?: string[];
   status?: string;
+  title?: string;
+  title_en?: string;
+  summary?: string;
+  description_md?: string;
+  docs_url?: string;
+  tags?: string[];
+  env_specs?: CatalogEnvVarSpecDto[];
+  container_image_verified?: boolean;
 }
 
 interface McpPlatformCatalogListResponseDto {
@@ -84,22 +99,129 @@ import {
   type FadeRetainedAppDataDto,
   type FadeWorkspaceDto,
 } from "../controllers/fadeWorkspaceController";
-import { translate, useI18n, type MessageKey } from "../i18n";
+import { translate, useI18n, type MessageKey, type TranslateFn } from "../i18n";
 import {
+  dataConnectionGrantRevoke,
+  dataConnectionGrantsList,
   dispatch,
   hasUiBridge,
   isTauriRuntime,
   openExternalUrl,
   subscribeOAuthCallback,
+  type CatalogEnvVarSpecDto,
+  type DataConnectionGrantRecordDto,
+  type DataConnectionGrantsListPayloadDto,
   type IndexedProjectDto,
   type OAuthCallbackPayload,
 } from "../services/bridge";
+import { mergeRegisteredAgents } from "../utils/agentAdapters";
 import {
   CONNECTOR_BUSINESS_CATEGORIES,
   inferConnectorCategory,
   type ConnectorBusinessCategoryId,
 } from "../utils/templateTaxonomy";
 import { Badge, Button, Field, Panel, PanelHeader } from "../shell/primitives";
+
+const CJK_DETECT_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+const OAUTH_REDIRECT_URI_DISPLAY = "wpmmcc://oauth/callback";
+
+function resolvePlatformTitle(plat: McpPlatformCatalogItemDto, lang: "zh" | "en"): string {
+  if (lang === "en") {
+    if (plat.title_en?.trim()) return plat.title_en.trim();
+    if (plat.title?.trim() && !CJK_DETECT_RE.test(plat.title)) return plat.title.trim();
+    if (plat.display_name && !CJK_DETECT_RE.test(plat.display_name)) return plat.display_name;
+    const parenMatch = plat.display_name.match(/\(([^)]+)\)/);
+    if (parenMatch?.[1]?.trim()) return parenMatch[1].trim();
+    return plat.platform_id;
+  }
+  return plat.title?.trim() || plat.display_name;
+}
+
+function resolvePlatformSummary(
+  plat: McpPlatformCatalogItemDto,
+  lang: "zh" | "en",
+  t: TranslateFn
+): string {
+  const raw = plat.summary?.trim() ?? "";
+  if (raw && (lang === "zh" || !CJK_DETECT_RE.test(raw))) {
+    return raw;
+  }
+  const caps = (plat.capabilities ?? []).slice(0, 4).join(", ");
+  return t("ux4ConnCapabilitySummary", { caps: caps || plat.platform_id });
+}
+
+function resolvePlatformEnvSpecs(plat: McpPlatformCatalogItemDto): CatalogEnvVarSpecDto[] {
+  if (Array.isArray(plat.env_specs) && plat.env_specs.length > 0) {
+    return plat.env_specs;
+  }
+  if (Array.isArray(plat.container_env_keys) && plat.container_env_keys.length > 0) {
+    return plat.container_env_keys.map((key) => ({
+      name: key,
+      required: true,
+      secret: !/(URL|HOST|REGION|TEAM_ID|AGENT_ID|CORP_ID|APP_ID|APP_KEY|CLIENT_KEY)$/i.test(key),
+      description: "",
+    }));
+  }
+  return [];
+}
+
+function resolveConnectorCategoryLabelKey(plat: McpPlatformCatalogItemDto): MessageKey {
+  const rawCat =
+    plat.category && plat.category.trim()
+      ? plat.category.trim()
+      : inferConnectorCategory(plat.platform_id);
+  const found = CONNECTOR_BUSINESS_CATEGORIES.find((c) => c.id === rawCat);
+  return found?.labelKey ?? "dcCatCollabIm";
+}
+
+function openExternalDocsLink(url: string) {
+  const clean = url.trim();
+  if (!clean) return;
+  if (isTauriRuntime()) {
+    void openExternalUrl(clean).catch(() => {});
+  } else if (typeof window !== "undefined" && typeof window.open === "function") {
+    window.open(clean, "_blank", "noopener,noreferrer");
+  }
+}
+
+function renderSafeMarkdownLines(md: string, lang: "zh" | "en") {
+  const lines = md
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const filtered =
+    lang === "en" ? lines.filter((l) => !CJK_DETECT_RE.test(l)) : lines;
+  return filtered.map((line, idx) => {
+    if (line.startsWith("### ")) {
+      return (
+        <h5 key={`md-h3-${idx}`} className="pt-1 text-xs font-semibold text-ink-900">
+          {line.slice(4)}
+        </h5>
+      );
+    }
+    if (line.startsWith("## ")) {
+      return (
+        <h4 key={`md-h2-${idx}`} className="pt-1 text-xs font-bold text-ink-900">
+          {line.slice(3)}
+        </h4>
+      );
+    }
+    if (line.startsWith("- ")) {
+      const content = line.slice(2).replace(/\*\*/g, "").replace(/`/g, "");
+      return (
+        <div key={`md-li-${idx}`} className="flex items-start gap-1.5 pl-1 text-[11px] text-ink-700">
+          <span className="mt-1 h-1 w-1 shrink-0 rounded-full bg-ink-400" />
+          <span className="break-words">{content}</span>
+        </div>
+      );
+    }
+    return (
+      <p key={`md-p-${idx}`} className="text-[11px] leading-relaxed text-ink-700">
+        {line.replace(/\*\*/g, "").replace(/`/g, "")}
+      </p>
+    );
+  });
+}
 
 type TypedFadeApplicationDto = FadeApplicationDto & {
   app_type?: FadeAppType;
@@ -388,6 +510,8 @@ export default function FadeAppsCenterView({
   );
 
   // Connect Platform modal state (`data_connection_connect`)
+  const [detailModalPlatform, setDetailModalPlatform] =
+    useState<McpPlatformCatalogItemDto | null>(null);
   const [connectModalPlatform, setConnectModalPlatform] =
     useState<McpPlatformCatalogItemDto | null>(null);
   const [connectAppName, setConnectAppName] = useState("");
@@ -399,26 +523,35 @@ export default function FadeAppsCenterView({
   >("oauth2_pkce");
   const [connectEndpointUrl, setConnectEndpointUrl] = useState("");
   const [connectSecret, setConnectSecret] = useState("");
+  const [connectEnvValues, setConnectEnvValues] = useState<Record<string, string>>({});
   const [connectContainerImage, setConnectContainerImage] = useState("");
   const [connectTargetHost, setConnectTargetHost] = useState("local");
   const [connectOrgConnId, setConnectOrgConnId] = useState("");
   const [connectScope, setConnectScope] = useState<"read_only" | "read_write">("read_only");
   const [connectOAuthClientId, setConnectOAuthClientId] = useState("");
   const [connectOAuthAuthorizeUrl, setConnectOAuthAuthorizeUrl] = useState("");
+  const [oauthRedirectCopied, setOAuthRedirectCopied] = useState(false);
   const [oauthCallbackNotice, setOAuthCallbackNotice] = useState<string | null>(null);
   const [pkceStart, setPkceStart] = useState<OAuthPkceStartRespDto | null>(null);
   const [pkceCode, setPkceCode] = useState("");
   const [connectModalError, setConnectModalError] = useState<string | null>(null);
 
-  // Grant DataConnection modal state (`data_connection_grant`)
+  // Grant DataConnection modal state (`data_connection_grant` / `data_connection_grants_list` / `data_connection_grant_revoke`)
+  const [grantsByAppId, setGrantsByAppId] = useState<Record<string, DataConnectionGrantRecordDto[]>>({});
+  const [revokingGrantId, setRevokingGrantId] = useState<string | null>(null);
   const [grantModalApp, setGrantModalApp] = useState<TypedFadeApplicationDto | null>(null);
   const [grantSubjectType, setGrantSubjectType] = useState<"agent" | "project" | "workflow">(
     "agent"
   );
-  const [grantSubjectId, setGrantSubjectId] = useState("claude");
+  const [grantSubjectId, setGrantSubjectId] = useState("claude-code");
+  const [grantSubjectCustomMode, setGrantSubjectCustomMode] = useState(false);
   const [grantAccessMode, setGrantAccessMode] = useState<"read_only" | "read_write">("read_only");
+  const [grantSelectedTools, setGrantSelectedTools] = useState<string[]>([]);
   const [grantAllowedTools, setGrantAllowedTools] = useState("");
+  const [grantProjects, setGrantProjects] = useState<IndexedProjectDto[]>(() => [...projects]);
+  const [grantWorkflows, setGrantWorkflows] = useState<Array<{ workflow_id: string; name: string }>>([]);
   const [grantModalError, setGrantModalError] = useState<string | null>(null);
+  const [moreOpsOpenByApp, setMoreOpsOpenByApp] = useState<Record<string, boolean>>({});
 
   // Derive Dev Project modal state (`fade_app_convert_to_project`)
   const [deriveModalApp, setDeriveModalApp] = useState<TypedFadeApplicationDto | null>(null);
@@ -633,11 +766,35 @@ export default function FadeAppsCenterView({
     setSelectedOpsAgentId((prev) => (prev && found.some((a) => a.id === prev) ? prev : found[0]?.id ?? ""));
   }, []);
 
+  const loadDataConnectionGrants = useCallback(async () => {
+    if (!isTauriRuntime() && !hasUiBridge()) return;
+    const res = await dataConnectionGrantsList({
+      workspaceId: activeWorkspace.workspace_id,
+    }).catch(() => null);
+    if (res?.ok && res.data && typeof res.data === "object") {
+      const payload = res.data as Partial<DataConnectionGrantsListPayloadDto>;
+      const grouped: Record<string, DataConnectionGrantRecordDto[]> = {};
+      for (const g of Array.isArray(payload.grants) ? payload.grants : []) {
+        if (!g || !g.app_id) continue;
+        if (!grouped[g.app_id]) grouped[g.app_id] = [];
+        grouped[g.app_id].push(g);
+      }
+      setGrantsByAppId(grouped);
+    }
+  }, [activeWorkspace.workspace_id]);
+
+  useEffect(() => {
+    if (projects.length > 0) {
+      setGrantProjects([...projects]);
+    }
+  }, [projects]);
+
   useEffect(() => {
     void loadApps();
     void loadDetectedAgents();
+    void loadDataConnectionGrants();
     return () => { requestVersion.current += 1; };
-  }, [loadApps, loadDetectedAgents, refreshToken]);
+  }, [loadApps, loadDetectedAgents, loadDataConnectionGrants, refreshToken]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -1419,8 +1576,9 @@ export default function FadeAppsCenterView({
   };
 
   const openConnectPlatformModal = (platform: McpPlatformCatalogItemDto) => {
+    setDetailModalPlatform(null);
     setConnectModalPlatform(platform);
-    setConnectAppName(platform.display_name);
+    setConnectAppName(resolvePlatformTitle(platform, lang));
     const defaultTransport =
       platform.transport_priority === "self_hosted_container"
         ? "self_hosted_container"
@@ -1436,19 +1594,44 @@ export default function FadeAppsCenterView({
     setConnectEndpointUrl(platform.remote_mcp_url ?? "");
     setConnectContainerImage(platform.container_image ?? "");
     setConnectSecret("");
+    const envSpecs = resolvePlatformEnvSpecs(platform);
+    const initEnv: Record<string, string> = {};
+    for (const spec of envSpecs) {
+      initEnv[spec.name] = "";
+    }
+    setConnectEnvValues(initEnv);
     setConnectTargetHost("local");
     setConnectOrgConnId("");
     setConnectScope("read_only");
     setConnectOAuthClientId(platform.oauth_client_id ?? "");
     setConnectOAuthAuthorizeUrl(platform.oauth_authorize_url ?? "");
+    setOAuthRedirectCopied(false);
     setOAuthCallbackNotice(null);
     setPkceStart(null);
     setPkceCode("");
     setConnectModalError(null);
   };
 
+  const handleCopyOAuthRedirectUri = () => {
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(OAUTH_REDIRECT_URI_DISPLAY).catch(() => {});
+    }
+    setOAuthRedirectCopied(true);
+    if (typeof window !== "undefined") {
+      window.setTimeout(() => setOAuthRedirectCopied(false), 1800);
+    }
+  };
+
   const handleStartOAuthPkce = async () => {
     if (!connectModalPlatform) return;
+    const effectiveClientId =
+      connectOAuthClientId.trim() || connectModalPlatform.oauth_client_id?.trim() || "";
+    const effectiveAuthUrl =
+      connectOAuthAuthorizeUrl.trim() || connectModalPlatform.oauth_authorize_url?.trim() || "";
+    if (!effectiveClientId || !effectiveAuthUrl) {
+      setConnectModalError(t("ux4ConnOAuthMissingCredsErr"));
+      return;
+    }
     setBusy(true);
     setErrorBanner(null);
     setConnectModalError(null);
@@ -1459,7 +1642,7 @@ export default function FadeAppsCenterView({
           req: {
             workspace_id: activeWorkspace.workspace_id,
             platform_id: connectModalPlatform.platform_id,
-            app_name: connectAppName.trim() || connectModalPlatform.display_name,
+            app_name: connectAppName.trim() || resolvePlatformTitle(connectModalPlatform, lang),
             transport_kind: connectTransport,
             auth_mode: "oauth2_pkce",
             endpoint_url: connectEndpointUrl.trim() || null,
@@ -1471,6 +1654,8 @@ export default function FadeAppsCenterView({
             container_image: connectContainerImage.trim() || null,
             org_connection_id: null,
             granted_scopes: connectScope,
+            oauth_client_id: connectOAuthClientId.trim() || null,
+            oauth_authorize_url: connectOAuthAuthorizeUrl.trim() || null,
           },
         },
       });
@@ -1513,7 +1698,36 @@ export default function FadeAppsCenterView({
 
   const handleSubmitConnectPlatform = async () => {
     if (!connectModalPlatform) return;
-    const cleanName = connectAppName.trim() || connectModalPlatform.display_name;
+    const cleanName = connectAppName.trim() || resolvePlatformTitle(connectModalPlatform, lang);
+    const envSpecs = resolvePlatformEnvSpecs(connectModalPlatform);
+    const useMultiKeyForm =
+      connectTransport !== "org_mcp_gateway" &&
+      connectAuthMode === "api_key" &&
+      envSpecs.length > 1;
+
+    let serializedSecret: string | null = connectSecret.trim() || null;
+    if (useMultiKeyForm) {
+      const missingKeys: string[] = [];
+      const keyValuesMap: Record<string, string> = {};
+      for (const spec of envSpecs) {
+        const val = (connectEnvValues[spec.name] ?? "").trim();
+        if (spec.required !== false && !val) {
+          missingKeys.push(spec.name);
+        }
+        if (val) {
+          keyValuesMap[spec.name] = val;
+        }
+      }
+      if (missingKeys.length > 0) {
+        setConnectModalError(
+          t("ux4ConnMissingRequiredKeysErr", { keys: missingKeys.join(", ") })
+        );
+        return;
+      }
+      serializedSecret =
+        Object.keys(keyValuesMap).length > 0 ? JSON.stringify(keyValuesMap) : null;
+    }
+
     setBusy(true);
     setErrorBanner(null);
     setConnectModalError(null);
@@ -1529,7 +1743,7 @@ export default function FadeAppsCenterView({
             transport_kind: connectTransport,
             auth_mode: connectAuthMode,
             endpoint_url: connectEndpointUrl.trim() || null,
-            token_or_secret: connectSecret.trim() || null,
+            token_or_secret: serializedSecret,
             oauth_code: connectAuthMode === "oauth2_pkce" ? pkceCode.trim() || null : null,
             oauth_state: connectAuthMode === "oauth2_pkce" ? pkceStart?.state ?? null : null,
             oauth_code_verifier: null,
@@ -1544,6 +1758,8 @@ export default function FadeAppsCenterView({
                 ? connectOrgConnId.trim() || null
                 : null,
             granted_scopes: connectScope,
+            oauth_client_id: connectOAuthClientId.trim() || null,
+            oauth_authorize_url: connectOAuthAuthorizeUrl.trim() || null,
           },
         },
       });
@@ -1554,28 +1770,125 @@ export default function FadeAppsCenterView({
         setErrorBanner(msg);
         return;
       }
-      const d = (res.data ?? {}) as { pkce_start?: OAuthPkceStartRespDto; status?: string };
+      const d = (res.data ?? {}) as {
+        pkce_start?: OAuthPkceStartRespDto;
+        status?: string;
+        application?: { app_id?: string };
+        app_id?: string;
+      };
       if (d.status === "awaiting_oauth_callback" && d.pkce_start) {
         setPkceStart(d.pkce_start);
         return;
       }
+      const createdAppId = d.application?.app_id ?? d.app_id ?? null;
       setConnectModalError(null);
       setConnectModalPlatform(null);
-      setNoticeBanner({ summary: t("dataConnConnectOk", { name: cleanName }) });
-      await loadApps();
+      setNoticeBanner({
+        summary: t("dataConnConnectOk", { name: cleanName }),
+        appId: createdAppId,
+      });
+      if (createdAppId) {
+        setHighlightedAppId(createdAppId);
+      }
+      await Promise.all([loadApps(), loadDataConnectionGrants()]);
+      if (createdAppId && typeof window !== "undefined" && typeof document !== "undefined") {
+        window.setTimeout(() => {
+          document
+            .querySelector(`[data-testid="fade-app-card-${createdAppId}"]`)
+            ?.scrollIntoView({ behavior: "smooth", block: "center" });
+        }, 80);
+      }
     } finally {
       setBusy(false);
     }
   };
 
+  const grantAgentChoices = useMemo(
+    () =>
+      mergeRegisteredAgents(
+        detectedAgents.map((a) => ({ id: a.id, name: a.label, detected: true }))
+      ),
+    [detectedAgents]
+  );
+
+  const loadGrantSubjectInventories = useCallback(async () => {
+    if (!isTauriRuntime() && !hasUiBridge()) return;
+    const [projRes, wfRes] = await Promise.all([
+      projects.length > 0
+        ? Promise.resolve(null)
+        : dispatch(null, { command: "project_list" }).catch(() => null),
+      dispatch(null, {
+        command: "workflow_list",
+        params: { workspace_id: activeWorkspace.workspace_id },
+      } as unknown as Parameters<typeof dispatch>[1]).catch(() => null),
+    ]);
+    if (projRes?.ok && projRes.data && typeof projRes.data === "object") {
+      const list = (projRes.data as { projects?: IndexedProjectDto[] }).projects;
+      if (Array.isArray(list)) {
+        setGrantProjects(list);
+      }
+    }
+    if (wfRes?.ok && wfRes.data && typeof wfRes.data === "object") {
+      const wfs = (
+        wfRes.data as { workflows?: Array<{ workflow_id?: string; name?: string }> }
+      ).workflows;
+      if (Array.isArray(wfs)) {
+        setGrantWorkflows(
+          wfs
+            .filter((w) => typeof w.workflow_id === "string" && w.workflow_id.trim())
+            .map((w) => ({
+              workflow_id: w.workflow_id!.trim(),
+              name: (w.name ?? w.workflow_id!).trim(),
+            }))
+        );
+      }
+    }
+  }, [activeWorkspace.workspace_id, projects.length]);
+
   const openGrantModal = (app: TypedFadeApplicationDto) => {
     setGrantModalApp(app);
     setGrantSubjectType("agent");
-    setGrantSubjectId("claude");
-    const appScope = app.data_connection_spec?.granted_scopes === "read_write" ? "read_write" : "read_only";
+    setGrantSubjectId("claude-code");
+    setGrantSubjectCustomMode(false);
+    const appScope =
+      app.data_connection_spec?.granted_scopes === "read_write" ? "read_write" : "read_only";
     setGrantAccessMode(appScope === "read_only" ? "read_only" : "read_only");
+    setGrantSelectedTools([]);
     setGrantAllowedTools("");
     setGrantModalError(null);
+    void loadDataConnectionGrants();
+    void loadGrantSubjectInventories();
+  };
+
+  const handleGrantSubjectTypeChange = (nextType: "agent" | "project" | "workflow") => {
+    setGrantSubjectType(nextType);
+    if (nextType === "agent") {
+      setGrantSubjectCustomMode(false);
+      setGrantSubjectId(
+        grantAgentChoices.some((a) => a.id === "claude-code")
+          ? "claude-code"
+          : grantAgentChoices[0]?.id ?? "claude-code"
+      );
+      return;
+    }
+    if (nextType === "project") {
+      const avail = grantProjects.length > 0 ? grantProjects : projects;
+      if (avail.length > 0) {
+        setGrantSubjectCustomMode(false);
+        setGrantSubjectId(avail[0].project_id);
+      } else {
+        setGrantSubjectCustomMode(true);
+        setGrantSubjectId("");
+      }
+      return;
+    }
+    if (grantWorkflows.length > 0) {
+      setGrantSubjectCustomMode(false);
+      setGrantSubjectId(grantWorkflows[0].workflow_id);
+    } else {
+      setGrantSubjectCustomMode(true);
+      setGrantSubjectId("");
+    }
   };
 
   const handleSubmitDataConnectionGrant = async () => {
@@ -1592,10 +1905,11 @@ export default function FadeAppsCenterView({
     setGrantModalError(null);
     setNoticeBanner(null);
     try {
-      const allowedTools = grantAllowedTools
+      const manualTools = grantAllowedTools
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
+      const allowedTools = Array.from(new Set([...grantSelectedTools, ...manualTools]));
       const res = await dispatch(null, {
         command: "data_connection_grant",
         params: {
@@ -1624,10 +1938,75 @@ export default function FadeAppsCenterView({
         }),
         appId: grantModalApp.app_id,
       });
+      await loadDataConnectionGrants();
       setGrantModalApp(null);
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleRevokeDataConnectionGrant = async (grant: DataConnectionGrantRecordDto) => {
+    setRevokingGrantId(grant.grant_id);
+    setGrantModalError(null);
+    setErrorBanner(null);
+    try {
+      const res = await dataConnectionGrantRevoke({
+        workspaceId: activeWorkspace.workspace_id,
+        grantId: grant.grant_id,
+      });
+      if (!res.ok) {
+        const msg = formatHumanErrorText(res.error, lang);
+        setGrantModalError(msg);
+        setErrorBanner(msg);
+        return;
+      }
+      setNoticeBanner({
+        summary: t("ux4ConnGrantRevokedOkMsg", { subjectId: grant.subject_id }),
+        appId: grant.app_id,
+      });
+      await loadDataConnectionGrants();
+    } finally {
+      setRevokingGrantId(null);
+    }
+  };
+
+  const connectedAppsByPlatform = useMemo(() => {
+    const map: Record<string, TypedFadeApplicationDto[]> = {};
+    for (const app of apps) {
+      if (resolveAppType(app) !== "data_connection") continue;
+      const pid = (app.data_connection_spec?.platform_id ?? "").trim().toLowerCase();
+      if (!pid) continue;
+      if (!map[pid]) map[pid] = [];
+      map[pid].push(app);
+    }
+    return map;
+  }, [apps]);
+
+  const scrollToConnectedAppCard = (appId: string) => {
+    setHighlightedAppId(appId);
+    if (typeof document !== "undefined") {
+      document
+        .querySelector(`[data-testid="fade-app-card-${appId}"]`)
+        ?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  };
+
+  const handleRequestDisconnectDataConnection = (app: TypedFadeApplicationDto) => {
+    const label = app.name || app.envelope.display_name || app.app_id;
+    setPendingRisk({
+      risk: "medium",
+      title: t("ux4ConnDisconnectTitle"),
+      summary: t("ux4ConnDisconnectSummary", { name: label }),
+      impacts: [
+        { label: t("fadeAppImpactAppLabel"), value: `${label} (${app.app_id})` },
+        {
+          label: t("fadeAppDataPlatformLabel"),
+          value: app.data_connection_spec?.platform_id ?? "-",
+        },
+      ],
+      confirmLabel: t("ux4ConnDisconnectBtn"),
+      run: () => executeDeployAction("uninstall", app.app_id, undefined, undefined, undefined),
+    });
   };
 
   const filteredMcpPlatforms = mcpPlatforms.filter((p) => {
@@ -1640,7 +2019,11 @@ export default function FadeAppsCenterView({
     return (
       p.platform_id.toLowerCase().includes(kw) ||
       p.display_name.toLowerCase().includes(kw) ||
+      (p.title ?? "").toLowerCase().includes(kw) ||
+      (p.title_en ?? "").toLowerCase().includes(kw) ||
+      (p.summary ?? "").toLowerCase().includes(kw) ||
       platCat.toLowerCase().includes(kw) ||
+      (p.tags ?? []).some((tag) => tag.toLowerCase().includes(kw)) ||
       p.capabilities.some((c) => c.toLowerCase().includes(kw))
     );
   });
@@ -2211,6 +2594,7 @@ export default function FadeAppsCenterView({
                   <input
                     type="text"
                     data-testid="dc-platform-search-input"
+                    aria-label={t("v2SearchPlaceholder")}
                     value={mcpSearch}
                     onChange={(e) => setMcpSearch(e.target.value)}
                     placeholder={t("v2SearchPlaceholder")}
@@ -2220,6 +2604,29 @@ export default function FadeAppsCenterView({
               </div>
             }
           />
+          <div
+            data-testid="mcp-vs-connector-guide"
+            className="flex flex-wrap items-center justify-between gap-2.5 border-b border-indigo-100 bg-indigo-50/70 px-4 py-2.5 text-xs text-indigo-950"
+          >
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="flex items-center gap-1.5 font-semibold text-indigo-950">
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-indigo-700" />
+                <span>{t("ux4ConnBannerTitle")}</span>
+              </div>
+              <p className="text-[11px] leading-relaxed text-indigo-900/90">
+                {t("ux4ConnBannerBody")}
+              </p>
+            </div>
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="mcp-vs-connector-goto-mcp-btn"
+              onClick={() => navigateGlobalView("mcp")}
+            >
+              <Plug className="h-3.5 w-3.5" />
+              <span>{t("ux4ConnBannerGotoMcpBtn")}</span>
+            </Button>
+          </div>
           <div
             data-testid="dc-category-filter-bar"
             className="flex flex-wrap items-center gap-1.5 border-b border-ink-100 bg-ink-50/50 px-4 py-2.5 text-xs"
@@ -2254,30 +2661,53 @@ export default function FadeAppsCenterView({
               </button>
             ))}
           </div>
-          <div className="grid gap-2.5 px-4 py-4 md:grid-cols-2 lg:grid-cols-3">
+          <div className="grid gap-3 px-4 py-4 md:grid-cols-2 lg:grid-cols-3">
             {filteredMcpPlatforms.map((plat) => {
               const isRemoteHttp = plat.transport_priority === "official_remote_http";
+              const platTitle = resolvePlatformTitle(plat, lang);
+              const platSummary = resolvePlatformSummary(plat, lang, t);
+              const catLabelKey = resolveConnectorCategoryLabelKey(plat);
+              const connectedList =
+                connectedAppsByPlatform[plat.platform_id.toLowerCase()] ?? [];
+              const connectedCount = connectedList.length;
+              const isUnverifiedContainer =
+                plat.transport_priority === "self_hosted_container" &&
+                plat.container_image_verified === false;
               return (
                 <div
                   key={plat.platform_id}
                   data-testid={`dc-platform-card-${plat.platform_id}`}
-                  className="flex flex-col justify-between gap-2 rounded-xl border border-ink-200 bg-white p-3 text-xs"
+                  className="flex flex-col justify-between gap-3 rounded-xl border border-ink-200 bg-white p-3.5 text-xs transition hover:border-ink-300"
                 >
-                  <div className="space-y-1.5">
+                  <div className="space-y-2">
                     <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <div className="font-semibold text-ink-900">{plat.display_name}</div>
+                      <div className="min-w-0">
+                        <div className="truncate font-semibold text-ink-900">{platTitle}</div>
                         <div className="font-mono text-[10px] text-ink-500">
                           {`${plat.platform_id} · ${plat.region.toUpperCase()}`}
                         </div>
                       </div>
+                      {connectedCount > 0 && (
+                        <span
+                          data-testid={`dc-platform-connected-badge-${plat.platform_id}`}
+                          className="shrink-0"
+                        >
+                          <Badge tone="good">
+                            {t("ux4ConnConnectedBadge", { count: connectedCount })}
+                          </Badge>
+                        </span>
+                      )}
+                    </div>
+                    <p className="line-clamp-2 text-[11px] leading-relaxed text-ink-600">
+                      {platSummary}
+                    </p>
+                    <div className="flex flex-wrap gap-1">
+                      <Badge tone="neutral">{t(catLabelKey)}</Badge>
                       <Badge tone={isRemoteHttp ? "good" : "neutral"}>
                         {isRemoteHttp
                           ? t("dataConnTransportRemoteHttp")
                           : t("dataConnTransportContainer")}
                       </Badge>
-                    </div>
-                    <div className="flex flex-wrap gap-1">
                       <Badge tone="accent">
                         {plat.auth_kind === "oauth2_pkce"
                           ? t("dataConnAuthOAuthPkce")
@@ -2285,26 +2715,74 @@ export default function FadeAppsCenterView({
                             ? t("dataConnAuthBearerToken")
                             : t("dataConnAuthApiKey")}
                       </Badge>
-                      {plat.capabilities.slice(0, 4).map((cap) => (
-                        <span
-                          key={cap}
-                          className="rounded bg-ink-100 px-1.5 py-0.5 font-mono text-[10px] text-ink-600"
-                        >
-                          {cap}
+                      {isUnverifiedContainer && (
+                        <span data-testid={`dc-platform-unverified-img-badge-${plat.platform_id}`}>
+                          <Badge tone="warn">{t("ux4ConnUnverifiedImageBadge")}</Badge>
                         </span>
-                      ))}
+                      )}
                     </div>
+                    {plat.capabilities.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {plat.capabilities.slice(0, 4).map((cap) => (
+                          <span
+                            key={cap}
+                            className="rounded bg-ink-100 px-1.5 py-0.5 font-mono text-[10px] text-ink-600"
+                          >
+                            {cap}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    data-testid={`dc-platform-connect-${plat.platform_id}`}
-                    disabled={busy}
-                    onClick={() => openConnectPlatformModal(plat)}
-                  >
-                    <Database className="h-3.5 w-3.5" />
-                    <span>{t("dataConnConnectBtn")}</span>
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-1.5 border-t border-ink-100 pt-2.5">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      data-testid={`dc-platform-detail-btn-${plat.platform_id}`}
+                      onClick={() => setDetailModalPlatform(plat)}
+                      className="flex-1 justify-center"
+                    >
+                      <BookOpen className="h-3.5 w-3.5" />
+                      <span>{t("ux4ConnViewGuideBtn")}</span>
+                    </Button>
+                    {connectedCount > 0 ? (
+                      <>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          data-testid={`dc-platform-manage-${plat.platform_id}`}
+                          onClick={() => scrollToConnectedAppCard(connectedList[0].app_id)}
+                          className="flex-1 justify-center"
+                        >
+                          <KeyRound className="h-3.5 w-3.5" />
+                          <span>{t("ux4ConnManageBtn", { count: connectedCount })}</span>
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          data-testid={`dc-platform-connect-${plat.platform_id}`}
+                          disabled={busy}
+                          title={t("ux4ConnAddAnotherBtn")}
+                          onClick={() => openConnectPlatformModal(plat)}
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          <span>{t("ux4ConnAddAnotherBtn")}</span>
+                        </Button>
+                      </>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        data-testid={`dc-platform-connect-${plat.platform_id}`}
+                        disabled={busy}
+                        onClick={() => openConnectPlatformModal(plat)}
+                        className="flex-1 justify-center"
+                      >
+                        <Database className="h-3.5 w-3.5" />
+                        <span>{t("ux4ConnConfigureBtn")}</span>
+                      </Button>
+                    )}
+                  </div>
                 </div>
               );
             })}
@@ -2349,6 +2827,7 @@ export default function FadeAppsCenterView({
           <input
             type="text"
             data-testid="fade-apps-search-input"
+            aria-label={t("fadeAppSearchInstalledPlaceholder")}
             value={appSearch}
             onChange={(e) => setAppSearch(e.target.value)}
             placeholder={t("fadeAppSearchInstalledPlaceholder")}
@@ -2370,6 +2849,7 @@ export default function FadeAppsCenterView({
           {detectedAgents.length > 0 ? (
             <select
               data-testid="fade-apps-ops-agent-select"
+              aria-label={t("fadeAppOpsAgentLabel")}
               value={opsTodoOnly ? "__todo_only__" : selectedOpsAgentId}
               onChange={(e) => {
                 if (e.target.value === "__todo_only__") {
@@ -2545,6 +3025,21 @@ export default function FadeAppsCenterView({
             const selectedDepId =
               selectedDepByApp[app.app_id] ?? (appDeployments.length === 1 ? appDeployments[0].deployment_id : "");
             const needsDepPick = caps.requires_deployment_selection && !selectedDepId;
+            const appGrants = grantsByAppId[app.app_id] ?? [];
+            const moreOpsExpanded = Boolean(moreOpsOpenByApp[app.app_id]);
+            const keepSourceActionsPrimary =
+              appType === "project_output" && appDeployments.length === 0;
+            const hasMoreOpsItems =
+              appType !== "shortcut" &&
+              appType !== "data_connection" &&
+              Boolean(
+                caps.can_backup ||
+                  latestBak ||
+                  (!keepSourceActionsPrimary &&
+                    (caps.can_open_source_project || caps.can_derive_project)) ||
+                  appDeployments.length > 0 ||
+                  true
+              );
             return (
               <Panel
                 key={app.app_id}
@@ -2626,13 +3121,36 @@ export default function FadeAppsCenterView({
                         </div>
                       )}
                       {appType === "data_connection" && app.data_connection_spec && (
-                        <div className="font-mono text-[11px] text-ink-700">
-                          {`platform=${app.data_connection_spec.platform_id} · transport=${app.data_connection_spec.transport_kind} · auth=${app.data_connection_spec.auth_mode} · scope=${app.data_connection_spec.granted_scopes}${
-                            app.data_connection_spec.credential_ref
-                              ? ` · ref=${app.data_connection_spec.credential_ref}`
-                              : ""
-                          }`}
-                        </div>
+                        <>
+                          <div className="font-mono text-[11px] text-ink-700">
+                            {`platform=${app.data_connection_spec.platform_id} · transport=${app.data_connection_spec.transport_kind} · auth=${app.data_connection_spec.auth_mode} · scope=${app.data_connection_spec.granted_scopes}${
+                              app.data_connection_spec.credential_ref
+                                ? ` · ref=${app.data_connection_spec.credential_ref}`
+                                : ""
+                            }`}
+                          </div>
+                          <div
+                            data-testid={`fade-app-dc-grants-summary-${app.app_id}`}
+                            className="flex flex-wrap items-center gap-1 pt-0.5 text-[11px]"
+                          >
+                            <span className="text-ink-500">
+                              {t("ux4ConnActiveGrantsSummaryLabel")}
+                            </span>
+                            {appGrants.length === 0 ? (
+                              <span className="text-ink-400">{t("ux4ConnNoGrantsYetHint")}</span>
+                            ) : (
+                              appGrants.map((g) => (
+                                <span
+                                  key={g.grant_id}
+                                  className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[10px] text-emerald-900"
+                                >
+                                  <span>{`${g.subject_type}:${g.subject_id}`}</span>
+                                  <span className="text-emerald-700">{`(${g.access_mode})`}</span>
+                                </span>
+                              ))
+                            )}
+                          </div>
+                        </>
                       )}
                       {caps.requires_deployment_selection && appDeployments.length > 1 && (
                         <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -2722,22 +3240,34 @@ export default function FadeAppsCenterView({
                           <Button
                             size="sm"
                             variant="secondary"
-                            data-testid={`fade-app-dc-grant-btn-${app.app_id}`}
-                            disabled={busy}
-                            onClick={() => openGrantModal(app)}
-                          >
-                            <KeyRound className="h-3.5 w-3.5" />
-                            <span>{t("dataConnGrantBtn")}</span>
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="secondary"
                             data-testid={`fade-app-dc-test-btn-${app.app_id}`}
                             disabled={busy}
                             onClick={() => void handleTestDataConnection(app)}
                           >
                             <Activity className="h-3.5 w-3.5" />
                             <span>{t("fadeAppDcTestBtn")}</span>
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant={appGrants.length === 0 ? "primary" : "secondary"}
+                            data-testid={`fade-app-dc-grant-btn-${app.app_id}`}
+                            disabled={busy}
+                            onClick={() => openGrantModal(app)}
+                          >
+                            <KeyRound className="h-3.5 w-3.5" />
+                            <span>
+                              {t("ux4ConnGrantBtnWithCount", { count: appGrants.length })}
+                            </span>
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            data-testid={`fade-app-uninstall-preview-btn-${app.app_id}`}
+                            disabled={busy}
+                            onClick={() => handleRequestDisconnectDataConnection(app)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>{t("ux4ConnDisconnectBtn")}</span>
                           </Button>
                         </>
                       )}
@@ -2807,43 +3337,7 @@ export default function FadeAppsCenterView({
                             <Globe className="h-3.5 w-3.5" />
                             <span>{t("extTunnelBtn")}</span>
                           </Button>
-                          {caps.can_backup && (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              data-testid={`fade-app-backup-btn-${app.app_id}`}
-                              disabled={busy || needsDepPick}
-                              title={
-                                needsDepPick
-                                  ? t("fadeAppBackupPickDepTitle")
-                                  : undefined
-                              }
-                              onClick={() =>
-                                void handleDeployAction("backup", app.app_id, {
-                                  deploymentId: selectedDepId || null,
-                                })
-                              }
-                            >
-                              <Archive className="h-3.5 w-3.5" />
-                              <span>{t("fadeAppsBackupBtn")}</span>
-                            </Button>
-                          )}
-                          {latestBak && (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              disabled={busy}
-                              onClick={() =>
-                                void handleDeployAction("restore", app.app_id, {
-                                  backupId: latestBak.backup_id,
-                                })
-                              }
-                            >
-                              <RotateCcw className="h-3.5 w-3.5" />
-                              <span>{t("fadeAppsRestoreBtn")}</span>
-                            </Button>
-                          )}
-                          {caps.can_open_source_project && (
+                          {keepSourceActionsPrimary && caps.can_open_source_project && (
                             <Button
                               size="sm"
                               variant="secondary"
@@ -2855,7 +3349,7 @@ export default function FadeAppsCenterView({
                               <span>{t("fadeAppOpenSourceBtn")}</span>
                             </Button>
                           )}
-                          {caps.can_derive_project && (
+                          {keepSourceActionsPrimary && caps.can_derive_project && (
                             <Button
                               size="sm"
                               variant="secondary"
@@ -2867,21 +3361,124 @@ export default function FadeAppsCenterView({
                               <span>{t("fadeAppsConvertDevBtn")}</span>
                             </Button>
                           )}
+                          {hasMoreOpsItems && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              data-testid={`fade-app-more-ops-toggle-${app.app_id}`}
+                              aria-expanded={moreOpsExpanded}
+                              onClick={() =>
+                                setMoreOpsOpenByApp((prev) => ({
+                                  ...prev,
+                                  [app.app_id]: !prev[app.app_id],
+                                }))
+                              }
+                            >
+                              {moreOpsExpanded ? (
+                                <ChevronUp className="h-3.5 w-3.5" />
+                              ) : (
+                                <ChevronDown className="h-3.5 w-3.5" />
+                              )}
+                              <span>
+                                {moreOpsExpanded
+                                  ? t("ux4AppMoreOpsCollapse")
+                                  : t("ux4AppMoreOpsToggle")}
+                              </span>
+                            </Button>
+                          )}
                         </>
                       )}
 
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        data-testid={`fade-app-uninstall-preview-btn-${app.app_id}`}
-                        disabled={busy}
-                        onClick={() => void handleDeployAction("uninstall_preview", app.app_id)}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                        <span>{t("fadeAppsUninstallPreviewBtn")}</span>
-                      </Button>
+                      {appType === "shortcut" && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          data-testid={`fade-app-uninstall-preview-btn-${app.app_id}`}
+                          disabled={busy}
+                          onClick={() => void handleDeployAction("uninstall_preview", app.app_id)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>{t("fadeAppsUninstallPreviewBtn")}</span>
+                        </Button>
+                      )}
                     </div>
                   </div>
+
+                  {appType !== "shortcut" &&
+                    appType !== "data_connection" &&
+                    moreOpsExpanded && (
+                      <div
+                        data-testid={`fade-app-more-ops-panel-${app.app_id}`}
+                        className="flex flex-wrap items-center gap-1.5 rounded-xl border border-ink-200/80 bg-ink-50/70 px-3 py-2"
+                      >
+                        {caps.can_backup && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            data-testid={`fade-app-backup-btn-${app.app_id}`}
+                            disabled={busy || needsDepPick}
+                            title={needsDepPick ? t("fadeAppBackupPickDepTitle") : undefined}
+                            onClick={() =>
+                              void handleDeployAction("backup", app.app_id, {
+                                deploymentId: selectedDepId || null,
+                              })
+                            }
+                          >
+                            <Archive className="h-3.5 w-3.5" />
+                            <span>{t("fadeAppsBackupBtn")}</span>
+                          </Button>
+                        )}
+                        {latestBak && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={busy}
+                            onClick={() =>
+                              void handleDeployAction("restore", app.app_id, {
+                                backupId: latestBak.backup_id,
+                              })
+                            }
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            <span>{t("fadeAppsRestoreBtn")}</span>
+                          </Button>
+                        )}
+                        {!keepSourceActionsPrimary && caps.can_open_source_project && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            data-testid={`fade-app-open-source-btn-${app.app_id}`}
+                            disabled={busy}
+                            onClick={() => void handleOpenSourceProject(app)}
+                          >
+                            <FolderOpen className="h-3.5 w-3.5" />
+                            <span>{t("fadeAppOpenSourceBtn")}</span>
+                          </Button>
+                        )}
+                        {!keepSourceActionsPrimary && caps.can_derive_project && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            data-testid={`fade-app-convert-btn-${app.app_id}`}
+                            disabled={busy}
+                            onClick={() => openDeriveModal(app)}
+                          >
+                            <Code2 className="h-3.5 w-3.5" />
+                            <span>{t("fadeAppsConvertDevBtn")}</span>
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          data-testid={`fade-app-uninstall-preview-btn-${app.app_id}`}
+                          disabled={busy}
+                          onClick={() => void handleDeployAction("uninstall_preview", app.app_id)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>{t("fadeAppsUninstallPreviewBtn")}</span>
+                        </Button>
+                      </div>
+                    )}
 
                   {appDeployments.length > 0 && (
                     <div className="divide-y divide-ink-100 rounded-xl border border-ink-200 bg-ink-50/50">
@@ -2936,7 +3533,7 @@ export default function FadeAppsCenterView({
                                 className="inline-flex items-center gap-1 rounded-lg border border-ink-200 bg-white px-2 py-1 font-mono text-[11px] text-ink-700 hover:bg-ink-100"
                               >
                                 <ExternalLink className="h-3 w-3" />
-                                <span>HTTP</span>
+                                <span>{t("ux4AppOpenHttpBtn")}</span>
                               </a>
                               <Button
                                 size="sm"
@@ -2972,70 +3569,81 @@ export default function FadeAppsCenterView({
                                 <Activity className="h-3 w-3" />
                                 <span>{t("fadeAppsProbeBtn")}</span>
                               </Button>
-                              <Button
-                                size="sm"
-                                variant="secondary"
-                                data-testid={`fade-app-agent-followup-btn-${dep.deployment_id}`}
-                                disabled={busy}
-                                onClick={() => void handleStatelessAgentFollowup(app, dep)}
-                              >
-                                <Activity className="h-3 w-3" />
-                                <span>{t("fadeAppsAgentFollowupBtn")}</span>
-                              </Button>
-                              {dep.target_host_id === "local" && runtimeUp && targets.length > 0 && (
+                              {moreOpsExpanded && (
                                 <>
-                                  <select
-                                    data-testid={`fade-move-host-${dep.deployment_id}`}
-                                    aria-label={t("fadeAppsMigrateBtn")}
-                                    value={targets.some((target) => target.target_id === moveHost) ? moveHost : ""}
-                                    onChange={(event) => setMoveHost(event.target.value)}
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    data-testid={`fade-app-agent-followup-btn-${dep.deployment_id}`}
                                     disabled={busy}
-                                    className="rounded-lg border border-ink-200 bg-white px-2 py-1 text-xs"
+                                    onClick={() => void handleStatelessAgentFollowup(app, dep)}
                                   >
-                                    <option value="">{t("fadeAppsTarget")}</option>
-                                    {targets.map((target) => (
-                                      <option key={target.target_id} value={target.target_id}>
-                                        {target.target_id} ({target.env_tier})
-                                      </option>
-                                    ))}
-                                  </select>
-                                  <Button size="sm" variant="secondary"
-                                    disabled={busy || !healthy || !moveHost || !available(moveHost)}
-                                    onClick={() => void handleDeployAction("migrate", app.app_id, { deploymentId: dep.deployment_id })}>
-                                    {t("fadeAppsMigrateBtn")}
+                                    <Activity className="h-3 w-3" />
+                                    <span>{t("fadeAppsAgentFollowupBtn")}</span>
                                   </Button>
+                                  {dep.target_host_id === "local" && runtimeUp && targets.length > 0 && (
+                                    <>
+                                      <select
+                                        data-testid={`fade-move-host-${dep.deployment_id}`}
+                                        aria-label={t("fadeAppsMigrateBtn")}
+                                        value={targets.some((target) => target.target_id === moveHost) ? moveHost : ""}
+                                        onChange={(event) => setMoveHost(event.target.value)}
+                                        disabled={busy}
+                                        className="rounded-lg border border-ink-200 bg-white px-2 py-1 text-xs"
+                                      >
+                                        <option value="">{t("fadeAppsTarget")}</option>
+                                        {targets.map((target) => (
+                                          <option key={target.target_id} value={target.target_id}>
+                                            {target.target_id} ({target.env_tier})
+                                          </option>
+                                        ))}
+                                      </select>
+                                      <Button
+                                        size="sm"
+                                        variant="secondary"
+                                        disabled={busy || !healthy || !moveHost || !available(moveHost)}
+                                        onClick={() =>
+                                          void handleDeployAction("migrate", app.app_id, {
+                                            deploymentId: dep.deployment_id,
+                                          })
+                                        }
+                                      >
+                                        {t("fadeAppsMigrateBtn")}
+                                      </Button>
+                                    </>
+                                  )}
+                                  {canUpgrade && latestRel && (
+                                    <Button
+                                      size="sm"
+                                      variant="secondary"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        void handleDeployAction("upgrade", app.app_id, {
+                                          deploymentId: dep.deployment_id,
+                                          releaseId: latestRel.release_id,
+                                        })
+                                      }
+                                    >
+                                      <ArrowUpCircle className="h-3 w-3" />
+                                      <span>{t("fadeAppsUpgradeBtn")}</span>
+                                    </Button>
+                                  )}
+                                  {dep.previous_release_id && (
+                                    <Button
+                                      size="sm"
+                                      variant="secondary"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        void handleDeployAction("rollback", app.app_id, {
+                                          deploymentId: dep.deployment_id,
+                                        })
+                                      }
+                                    >
+                                      <RotateCcw className="h-3 w-3" />
+                                      <span>{t("fadeAppsRollbackBtn")}</span>
+                                    </Button>
+                                  )}
                                 </>
-                              )}
-                              {canUpgrade && latestRel && (
-                                <Button
-                                  size="sm"
-                                  variant="secondary"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    void handleDeployAction("upgrade", app.app_id, {
-                                      deploymentId: dep.deployment_id,
-                                      releaseId: latestRel.release_id,
-                                    })
-                                  }
-                                >
-                                  <ArrowUpCircle className="h-3 w-3" />
-                                  <span>{t("fadeAppsUpgradeBtn")}</span>
-                                </Button>
-                              )}
-                              {dep.previous_release_id && (
-                                <Button
-                                  size="sm"
-                                  variant="secondary"
-                                  disabled={busy}
-                                  onClick={() =>
-                                    void handleDeployAction("rollback", app.app_id, {
-                                      deploymentId: dep.deployment_id,
-                                    })
-                                  }
-                                >
-                                  <RotateCcw className="h-3 w-3" />
-                                  <span>{t("fadeAppsRollbackBtn")}</span>
-                                </Button>
                               )}
                             </div>
                           </div>
@@ -3080,405 +3688,1053 @@ export default function FadeAppsCenterView({
         onChanged={() => void loadApps()}
       />
 
-      {/* Connect 39-Platform MCP Data Connection Modal */}
-      {connectModalPlatform && (
-        <div
-          data-testid="data-connection-connect-modal"
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-ink-950/55 p-4 backdrop-blur-[1px]"
-        >
-          <div className="w-full max-w-lg space-y-3.5 rounded-2xl border border-ink-200 bg-white p-5 text-xs shadow-2xl">
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-bold text-ink-900">
-                  {t("dataConnConnectModalTitle", {
-                    platform: connectModalPlatform.display_name,
+      {/* Connector Setup Guide / Detail Modal */}
+      {detailModalPlatform && (() => {
+        const detailTitle = resolvePlatformTitle(detailModalPlatform, lang);
+        const detailSummary = resolvePlatformSummary(detailModalPlatform, lang, t);
+        const detailEnvSpecs = resolvePlatformEnvSpecs(detailModalPlatform);
+        const detailIsRemote =
+          detailModalPlatform.transport_priority === "official_remote_http";
+        const detailUnverifiedImage =
+          detailModalPlatform.transport_priority === "self_hosted_container" &&
+          detailModalPlatform.container_image_verified === false;
+        const detailMdNodes = detailModalPlatform.description_md?.trim()
+          ? renderSafeMarkdownLines(detailModalPlatform.description_md, lang)
+          : [];
+        return (
+          <div
+            data-testid="data-connection-detail-modal"
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-ink-950/55 p-4 backdrop-blur-[1px]"
+          >
+            <div className="max-h-[88vh] w-full max-w-xl space-y-4 overflow-y-auto rounded-2xl border border-ink-200 bg-white p-5 text-xs shadow-2xl">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-ink-900">
+                    {t("ux4ConnDetailTitle", { platform: detailTitle })}
+                  </h3>
+                  <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono text-[10px] text-ink-500">
+                      {`${detailModalPlatform.platform_id} · ${detailModalPlatform.region.toUpperCase()}`}
+                    </span>
+                    <Badge tone="neutral">
+                      {t(resolveConnectorCategoryLabelKey(detailModalPlatform))}
+                    </Badge>
+                    <Badge tone={detailIsRemote ? "good" : "neutral"}>
+                      {detailIsRemote
+                        ? t("dataConnTransportRemoteHttp")
+                        : t("dataConnTransportContainer")}
+                    </Badge>
+                    <Badge tone="accent">
+                      {detailModalPlatform.auth_kind === "oauth2_pkce"
+                        ? t("dataConnAuthOAuthPkce")
+                        : detailModalPlatform.auth_kind === "bearer_token"
+                          ? t("dataConnAuthBearerToken")
+                          : t("dataConnAuthApiKey")}
+                    </Badge>
+                    {detailUnverifiedImage && (
+                      <Badge tone="warn">{t("ux4ConnUnverifiedImageBadge")}</Badge>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label={t("close")}
+                  onClick={() => setDetailModalPlatform(null)}
+                  className="rounded-lg p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {detailUnverifiedImage && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950">
+                  <div className="font-semibold">{t("ux4ConnUnverifiedImageTitle")}</div>
+                  <p className="mt-0.5 leading-relaxed">
+                    {t("ux4ConnUnverifiedImageDesc", {
+                      image: detailModalPlatform.container_image ?? "-",
+                    })}
+                  </p>
+                </div>
+              )}
+
+              <div className="space-y-1.5 rounded-xl border border-ink-100 bg-ink-50/60 p-3">
+                {detailMdNodes.length > 0 ? (
+                  detailMdNodes
+                ) : (
+                  <p className="text-[11px] leading-relaxed text-ink-700">{detailSummary}</p>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold text-ink-800">
+                  {t("ux4ConnDetailCapabilitiesTitle", {
+                    count: detailModalPlatform.capabilities.length,
                   })}
-                </h3>
-                <div className="mt-0.5 font-mono text-[10px] text-ink-500">
-                  {`${connectModalPlatform.platform_id} · ${connectModalPlatform.region.toUpperCase()}`}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {detailModalPlatform.capabilities.map((cap) => (
+                    <span
+                      key={cap}
+                      className="rounded-md border border-ink-200 bg-ink-50 px-2 py-0.5 font-mono text-[10px] text-ink-700"
+                    >
+                      {cap}
+                    </span>
+                  ))}
                 </div>
               </div>
-              <button
-                type="button"
-                aria-label={t("close")}
-                onClick={() => {
-                  setConnectModalError(null);
-                  setConnectModalPlatform(null);
-                }}
-                className="rounded-lg p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
 
-            {connectModalError && (
-              <div
-                role="alert"
-                data-testid="dc-connect-modal-error"
-                className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 break-words"
-              >
-                {connectModalError}
-              </div>
-            )}
-
-            <div className="grid gap-3 md:grid-cols-2">
-              <Field label={t("fadeAppsNamePlaceholder")}>
-                <input
-                  type="text"
-                  data-testid="dc-connect-app-name-input"
-                  value={connectAppName}
-                  onChange={(e) => setConnectAppName(e.target.value)}
-                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 text-xs"
-                />
-              </Field>
-
-              <Field label={t("fadeAppDataTransportLabel")}>
-                <select
-                  data-testid="dc-connect-transport-select"
-                  value={connectTransport}
-                  onChange={(e) => {
-                    const next = e.target.value as
-                      | "official_remote_http"
-                      | "self_hosted_container"
-                      | "org_mcp_gateway";
-                    setConnectTransport(next);
-                    if (next === "org_mcp_gateway") {
-                      setConnectAuthMode("org_gateway");
-                    }
-                  }}
-                  className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
-                >
-                  <option value="official_remote_http">
-                    {t("dataConnTransportRemoteHttp")}
-                  </option>
-                  <option value="self_hosted_container">
-                    {t("dataConnTransportContainer")}
-                  </option>
-                  {activeWorkspace.workspace_type === "organization" && (
-                    <option value="org_mcp_gateway">
-                      {t("dataConnTransportOrgGateway")}
-                    </option>
-                  )}
-                </select>
-              </Field>
-
-              <Field label={t("fadeAppDataAuthModeLabel")}>
-                <select
-                  data-testid="dc-connect-auth-select"
-                  value={connectAuthMode}
-                  onChange={(e) =>
-                    setConnectAuthMode(
-                      e.target.value as
-                        | "oauth2_pkce"
-                        | "bearer_token"
-                        | "api_key"
-                        | "org_gateway"
-                    )
-                  }
-                  className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
-                >
-                  <option value="oauth2_pkce">{t("dataConnAuthOAuthPkce")}</option>
-                  <option value="bearer_token">{t("dataConnAuthBearerToken")}</option>
-                  <option value="api_key">{t("dataConnAuthApiKey")}</option>
-                  {activeWorkspace.workspace_type === "organization" && (
-                    <option value="org_gateway">{t("dataConnAuthOrgGateway")}</option>
-                  )}
-                </select>
-              </Field>
-
-              <Field label={t("dataConnGrantAccessModeLabel")}>
-                <select
-                  data-testid="dc-connect-scope-select"
-                  value={connectScope}
-                  onChange={(e) =>
-                    setConnectScope(e.target.value as "read_only" | "read_write")
-                  }
-                  className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
-                >
-                  <option value="read_only">{t("fadeAppDataScopeReadOnly")}</option>
-                  <option value="read_write">{t("fadeAppDataScopeReadWrite")}</option>
-                </select>
-              </Field>
-            </div>
-
-            {connectTransport !== "org_mcp_gateway" && (
-              <Field label={t("dataConnEndpointLabel")}>
-                <input
-                  type="text"
-                  data-testid="dc-connect-endpoint-input"
-                  value={connectEndpointUrl}
-                  onChange={(e) => setConnectEndpointUrl(e.target.value)}
-                  placeholder="https://mcp.example.com/mcp"
-                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
-                />
-              </Field>
-            )}
-
-            {connectTransport === "self_hosted_container" && (
-              <div className="grid gap-3 md:grid-cols-2">
-                <Field label={t("fadeAppsTarget")}>
-                  <select
-                    data-testid="dc-connect-host-select"
-                    value={connectTargetHost}
-                    onChange={(e) => setConnectTargetHost(e.target.value)}
-                    className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 font-mono text-xs"
-                  >
-                    {hostOptions(connectTargetHost)}
-                  </select>
-                </Field>
-                <Field label="Container Image">
-                  <input
-                    type="text"
-                    data-testid="dc-connect-image-input"
-                    value={connectContainerImage}
-                    onChange={(e) => setConnectContainerImage(e.target.value)}
-                    placeholder="ghcr.io/wpmmcc-mcp/...:1.0.0"
-                    className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
-                  />
-                </Field>
-              </div>
-            )}
-
-            {connectTransport === "org_mcp_gateway" || connectAuthMode === "org_gateway" ? (
-              <Field label={t("channelConnectionId")}>
-                <input
-                  type="text"
-                  data-testid="dc-connect-org-conn-input"
-                  value={connectOrgConnId}
-                  onChange={(e) => setConnectOrgConnId(e.target.value)}
-                  placeholder="omcp_..."
-                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
-                />
-              </Field>
-            ) : connectAuthMode === "oauth2_pkce" ? (
-              <div className="space-y-2.5 rounded-xl border border-ink-200 bg-ink-50 p-3">
-                <div className="grid gap-2 md:grid-cols-2">
-                  <Field label={t("dcOAuthClientIdLabel")}>
-                    <input
-                      type="text"
-                      data-testid="dc-connect-oauth-client-id-input"
-                      value={connectOAuthClientId}
-                      onChange={(e) => setConnectOAuthClientId(e.target.value)}
-                      placeholder="cli_xxx / client_id"
-                      className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
-                    />
-                  </Field>
-                  <Field label={t("dcOAuthAuthorizeUrlLabel")}>
-                    <input
-                      type="url"
-                      data-testid="dc-connect-oauth-authorize-url-input"
-                      value={connectOAuthAuthorizeUrl}
-                      onChange={(e) => setConnectOAuthAuthorizeUrl(e.target.value)}
-                      placeholder="https://provider.example.com/oauth/authorize"
-                      className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
-                    />
-                  </Field>
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold text-ink-800">
+                  {t("ux4ConnDetailEnvSpecsTitle")}
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                {detailEnvSpecs.length === 0 ? (
+                  <p className="text-[11px] text-ink-500">{t("ux4ConnDetailNoEnvHint")}</p>
+                ) : (
+                  <div className="divide-y divide-ink-100 rounded-xl border border-ink-200 bg-white">
+                    {detailEnvSpecs.map((spec) => (
+                      <div key={spec.name} className="space-y-0.5 px-3 py-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <code className="font-mono text-[11px] font-semibold text-ink-900">
+                            {spec.name}
+                          </code>
+                          <Badge tone={spec.required !== false ? "warn" : "neutral"}>
+                            {spec.required !== false
+                              ? t("ux4ConnDetailRequiredBadge")
+                              : t("ux4ConnDetailOptionalBadge")}
+                          </Badge>
+                          {spec.secret !== false && (
+                            <Badge tone="good">{t("ux4ConnDetailSecretBadge")}</Badge>
+                          )}
+                        </div>
+                        {spec.description && (lang === "zh" || !CJK_DETECT_RE.test(spec.description)) && (
+                          <div className="text-[11px] text-ink-600">{spec.description}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-ink-100 pt-3">
+                {detailModalPlatform.docs_url?.trim() ? (
                   <Button
                     size="sm"
                     variant="secondary"
-                    data-testid="dc-connect-pkce-start-btn"
-                    disabled={busy}
-                    onClick={() => void handleStartOAuthPkce()}
+                    data-testid="dc-detail-docs-link"
+                    onClick={() => openExternalDocsLink(detailModalPlatform.docs_url!)}
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
-                    <span>{t("dataConnOAuthPkceStartBtn")}</span>
+                    <span>{t("ux4ConnDetailDocsBtn")}</span>
                   </Button>
-                  {pkceStart && (
-                    <span className="font-mono text-[10px] text-emerald-700">
-                      {`state=${pkceStart.state}`}
-                    </span>
-                  )}
-                </div>
-                {oauthCallbackNotice && (
-                  <div
-                    role="status"
-                    data-testid="dc-connect-oauth-callback-notice"
-                    className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] text-emerald-800"
+                ) : (
+                  <span />
+                )}
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => setDetailModalPlatform(null)}
                   >
-                    {oauthCallbackNotice}
+                    <span>{t("close")}</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    data-testid="dc-detail-open-connect-btn"
+                    onClick={() => openConnectPlatformModal(detailModalPlatform)}
+                  >
+                    <Database className="h-3.5 w-3.5" />
+                    <span>{t("ux4ConnConfigureBtn")}</span>
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Connect 39-Platform MCP Data Connection Modal */}
+      {connectModalPlatform && (() => {
+        const connectPlatformTitle = resolvePlatformTitle(connectModalPlatform, lang);
+        const connectEnvSpecs = resolvePlatformEnvSpecs(connectModalPlatform);
+        const showUnverifiedContainerWarn =
+          connectTransport === "self_hosted_container" &&
+          connectModalPlatform.container_image_verified === false;
+        const showMultiKeyForm =
+          connectTransport !== "org_mcp_gateway" &&
+          connectAuthMode === "api_key" &&
+          connectEnvSpecs.length > 1;
+        const singleSpec =
+          connectAuthMode === "api_key" && connectEnvSpecs.length === 1
+            ? connectEnvSpecs[0]
+            : null;
+        const oauthNeedsUserCreds = !connectModalPlatform.oauth_client_id?.trim();
+        const docsUrl = connectModalPlatform.docs_url?.trim() ?? "";
+        return (
+          <div
+            data-testid="data-connection-connect-modal"
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-ink-950/55 p-4 backdrop-blur-[1px]"
+          >
+            <div className="max-h-[90vh] w-full max-w-xl space-y-3.5 overflow-y-auto rounded-2xl border border-ink-200 bg-white p-5 text-xs shadow-2xl">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-ink-900">
+                    {t("dataConnConnectModalTitle", {
+                      platform: connectPlatformTitle,
+                    })}
+                  </h3>
+                  <div className="mt-0.5 font-mono text-[10px] text-ink-500">
+                    {`${connectModalPlatform.platform_id} · ${connectModalPlatform.region.toUpperCase()}`}
                   </div>
-                )}
-                {pkceStart && (
-                  <div className="break-all rounded bg-white p-2 font-mono text-[10px] text-ink-600">
-                    {pkceStart.authorize_url}
-                  </div>
-                )}
-                <Field label={t("dataConnOAuthPkceCodeLabel")}>
+                </div>
+                <button
+                  type="button"
+                  aria-label={t("close")}
+                  onClick={() => {
+                    setConnectModalError(null);
+                    setConnectModalPlatform(null);
+                  }}
+                  className="rounded-lg p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {connectModalError && (
+                <div
+                  role="alert"
+                  data-testid="dc-connect-modal-error"
+                  className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 break-words"
+                >
+                  {connectModalError}
+                </div>
+              )}
+
+              <div className="grid gap-3 md:grid-cols-2">
+                <Field label={t("fadeAppsNamePlaceholder")}>
                   <input
                     type="text"
-                    data-testid="dc-connect-pkce-code-input"
-                    value={pkceCode}
-                    onChange={(e) => setPkceCode(e.target.value)}
-                    placeholder="auth_code_..."
-                    className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 font-mono text-xs"
+                    data-testid="dc-connect-app-name-input"
+                    value={connectAppName}
+                    onChange={(e) => setConnectAppName(e.target.value)}
+                    className="w-full rounded-lg border border-ink-200 px-3 py-1.5 text-xs"
                   />
                 </Field>
+
+                <Field label={t("fadeAppDataTransportLabel")}>
+                  <select
+                    data-testid="dc-connect-transport-select"
+                    value={connectTransport}
+                    onChange={(e) => {
+                      const next = e.target.value as
+                        | "official_remote_http"
+                        | "self_hosted_container"
+                        | "org_mcp_gateway";
+                      setConnectTransport(next);
+                      if (next === "org_mcp_gateway") {
+                        setConnectAuthMode("org_gateway");
+                      }
+                    }}
+                    className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
+                  >
+                    <option value="official_remote_http">
+                      {t("dataConnTransportRemoteHttp")}
+                    </option>
+                    <option value="self_hosted_container">
+                      {t("dataConnTransportContainer")}
+                    </option>
+                    {activeWorkspace.workspace_type === "organization" && (
+                      <option value="org_mcp_gateway">
+                        {t("dataConnTransportOrgGateway")}
+                      </option>
+                    )}
+                  </select>
+                </Field>
+
+                <Field label={t("fadeAppDataAuthModeLabel")}>
+                  <select
+                    data-testid="dc-connect-auth-select"
+                    value={connectAuthMode}
+                    onChange={(e) =>
+                      setConnectAuthMode(
+                        e.target.value as
+                          | "oauth2_pkce"
+                          | "bearer_token"
+                          | "api_key"
+                          | "org_gateway"
+                      )
+                    }
+                    className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
+                  >
+                    <option value="oauth2_pkce">{t("dataConnAuthOAuthPkce")}</option>
+                    <option value="bearer_token">{t("dataConnAuthBearerToken")}</option>
+                    <option value="api_key">{t("dataConnAuthApiKey")}</option>
+                    {activeWorkspace.workspace_type === "organization" && (
+                      <option value="org_gateway">{t("dataConnAuthOrgGateway")}</option>
+                    )}
+                  </select>
+                </Field>
+
+                <Field label={t("dataConnGrantAccessModeLabel")}>
+                  <select
+                    data-testid="dc-connect-scope-select"
+                    value={connectScope}
+                    onChange={(e) =>
+                      setConnectScope(e.target.value as "read_only" | "read_write")
+                    }
+                    className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
+                  >
+                    <option value="read_only">{t("fadeAppDataScopeReadOnly")}</option>
+                    <option value="read_write">{t("fadeAppDataScopeReadWrite")}</option>
+                  </select>
+                </Field>
               </div>
-            ) : (
-              <Field label={t("dataConnSecretLabel")}>
+
+              {connectTransport !== "org_mcp_gateway" && (
+                <Field label={t("dataConnEndpointLabel")}>
+                  <input
+                    type="text"
+                    data-testid="dc-connect-endpoint-input"
+                    value={connectEndpointUrl}
+                    onChange={(e) => setConnectEndpointUrl(e.target.value)}
+                    placeholder="https://mcp.example.com/mcp"
+                    className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                  />
+                </Field>
+              )}
+
+              {connectTransport === "self_hosted_container" && (
+                <div className="space-y-2.5">
+                  {showUnverifiedContainerWarn && (
+                    <div
+                      data-testid="dc-connect-unverified-image-warning"
+                      className="space-y-2 rounded-xl border border-amber-300 bg-amber-50 p-3 text-[11px] text-amber-950"
+                    >
+                      <div className="flex items-center gap-1.5 font-semibold">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-700" />
+                        <span>{t("ux4ConnUnverifiedImageTitle")}</span>
+                      </div>
+                      <p className="leading-relaxed">
+                        {t("ux4ConnUnverifiedImageDesc", {
+                          image: connectContainerImage || connectModalPlatform.container_image || "-",
+                        })}
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          data-testid="dc-connect-switch-remote-btn"
+                          onClick={() => setConnectTransport("official_remote_http")}
+                        >
+                          <span>{t("ux4ConnSwitchToRemoteHttpBtn")}</span>
+                        </Button>
+                        {activeWorkspace.workspace_type === "organization" && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            data-testid="dc-connect-switch-org-gw-btn"
+                            onClick={() => {
+                              setConnectTransport("org_mcp_gateway");
+                              setConnectAuthMode("org_gateway");
+                            }}
+                          >
+                            <span>{t("ux4ConnSwitchToOrgGatewayBtn")}</span>
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                  <div className="grid gap-3 md:grid-cols-2">
+                    <Field label={t("fadeAppsTarget")}>
+                      <select
+                        data-testid="dc-connect-host-select"
+                        value={connectTargetHost}
+                        onChange={(e) => setConnectTargetHost(e.target.value)}
+                        className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 font-mono text-xs"
+                      >
+                        {hostOptions(connectTargetHost)}
+                      </select>
+                    </Field>
+                    <Field label="Container Image">
+                      <input
+                        type="text"
+                        data-testid="dc-connect-image-input"
+                        value={connectContainerImage}
+                        onChange={(e) => setConnectContainerImage(e.target.value)}
+                        placeholder="ghcr.io/wpmmcc-mcp/...:1.0.0"
+                        className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                      />
+                    </Field>
+                  </div>
+                </div>
+              )}
+
+              {connectTransport === "org_mcp_gateway" || connectAuthMode === "org_gateway" ? (
+                <Field label={t("channelConnectionId")}>
+                  <input
+                    type="text"
+                    data-testid="dc-connect-org-conn-input"
+                    value={connectOrgConnId}
+                    onChange={(e) => setConnectOrgConnId(e.target.value)}
+                    placeholder="omcp_..."
+                    className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                  />
+                </Field>
+              ) : connectAuthMode === "oauth2_pkce" ? (
+                <div className="space-y-3 rounded-xl border border-ink-200 bg-ink-50 p-3">
+                  {/* Callback Redirect URI + 1-click Copy */}
+                  <div className="space-y-1">
+                    <div className="text-[11px] font-medium text-ink-700">
+                      {t("ux4ConnOAuthRedirectLabel")}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        readOnly
+                        data-testid="dc-connect-oauth-redirect-uri"
+                        aria-label={t("ux4ConnOAuthRedirectLabel")}
+                        value={OAUTH_REDIRECT_URI_DISPLAY}
+                        className="min-w-0 flex-1 rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-ink-800"
+                      />
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        data-testid="dc-connect-copy-redirect-btn"
+                        onClick={handleCopyOAuthRedirectUri}
+                      >
+                        {oauthRedirectCopied ? (
+                          <Check className="h-3.5 w-3.5 text-emerald-600" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {oauthRedirectCopied
+                            ? t("ux4ConnCopiedBtn")
+                            : t("ux4ConnCopyRedirectBtn")}
+                        </span>
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* OAuth Scopes Chips */}
+                  {Array.isArray(connectModalPlatform.oauth_scopes) &&
+                    connectModalPlatform.oauth_scopes.length > 0 && (
+                      <div data-testid="dc-connect-oauth-scopes" className="space-y-1">
+                        <div className="text-[11px] font-medium text-ink-700">
+                          {t("ux4ConnOAuthScopesLabel")}
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {connectModalPlatform.oauth_scopes.map((sc) => (
+                            <span
+                              key={sc}
+                              className="rounded border border-ink-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-ink-700"
+                            >
+                              {sc}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                  {/* Guidance callout when platform has no pre-registered Client ID */}
+                  {oauthNeedsUserCreds && (
+                    <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50/90 px-2.5 py-2 text-[11px] text-amber-950">
+                      <p className="leading-relaxed">{t("ux4ConnOAuthSetupHint")}</p>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          data-testid="dc-connect-switch-bearer-btn"
+                          onClick={() => {
+                            setConnectAuthMode("bearer_token");
+                            setConnectModalError(null);
+                          }}
+                        >
+                          <span>{t("ux4ConnSwitchToBearerBtn")}</span>
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          data-testid="dc-connect-switch-apikey-btn"
+                          onClick={() => {
+                            setConnectAuthMode("api_key");
+                            setConnectModalError(null);
+                          }}
+                        >
+                          <span>{t("ux4ConnSwitchToApiKeyBtn")}</span>
+                        </Button>
+                        {docsUrl && (
+                          <button
+                            type="button"
+                            data-testid="dc-connect-oauth-docs-link"
+                            onClick={() => openExternalDocsLink(docsUrl)}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline"
+                          >
+                            <span>{t("ux4ConnGetKeysLink")}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid gap-2 md:grid-cols-2">
+                    <Field
+                      label={`${t("dcOAuthClientIdLabel")}${oauthNeedsUserCreds ? " *" : ""}`}
+                    >
+                      <input
+                        type="text"
+                        required={oauthNeedsUserCreds}
+                        data-testid="dc-connect-oauth-client-id-input"
+                        value={connectOAuthClientId}
+                        onChange={(e) => setConnectOAuthClientId(e.target.value)}
+                        placeholder="cli_xxx / client_id"
+                        className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                      />
+                    </Field>
+                    <Field
+                      label={`${t("dcOAuthAuthorizeUrlLabel")}${oauthNeedsUserCreds ? " *" : ""}`}
+                    >
+                      <input
+                        type="url"
+                        required={oauthNeedsUserCreds}
+                        data-testid="dc-connect-oauth-authorize-url-input"
+                        value={connectOAuthAuthorizeUrl}
+                        onChange={(e) => setConnectOAuthAuthorizeUrl(e.target.value)}
+                        placeholder="https://provider.example.com/oauth/authorize"
+                        className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                      />
+                    </Field>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      data-testid="dc-connect-pkce-start-btn"
+                      disabled={busy}
+                      onClick={() => void handleStartOAuthPkce()}
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>{t("dataConnOAuthPkceStartBtn")}</span>
+                    </Button>
+                    {pkceStart && (
+                      <span className="font-mono text-[10px] text-emerald-700">
+                        {`state=${pkceStart.state}`}
+                      </span>
+                    )}
+                  </div>
+                  {oauthCallbackNotice && (
+                    <div
+                      role="status"
+                      data-testid="dc-connect-oauth-callback-notice"
+                      className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] text-emerald-800"
+                    >
+                      {oauthCallbackNotice}
+                    </div>
+                  )}
+                  {pkceStart && (
+                    <div className="break-all rounded bg-white p-2 font-mono text-[10px] text-ink-600">
+                      {pkceStart.authorize_url}
+                    </div>
+                  )}
+                  <Field label={t("dataConnOAuthPkceCodeLabel")}>
+                    <input
+                      type="text"
+                      data-testid="dc-connect-pkce-code-input"
+                      value={pkceCode}
+                      onChange={(e) => setPkceCode(e.target.value)}
+                      placeholder="auth_code_..."
+                      className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 font-mono text-xs"
+                    />
+                  </Field>
+                </div>
+              ) : showMultiKeyForm ? (
+                <div
+                  data-testid="dc-connect-multikey-section"
+                  className="space-y-2.5 rounded-xl border border-ink-200 bg-ink-50/70 p-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-ink-800">
+                      {t("ux4ConnMultiKeySectionTitle")}
+                    </span>
+                    {docsUrl && (
+                      <button
+                        type="button"
+                        data-testid="dc-connect-docs-link"
+                        onClick={() => openExternalDocsLink(docsUrl)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline"
+                      >
+                        <span>{t("ux4ConnGetKeysLink")}</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="space-y-2.5">
+                    {connectEnvSpecs.map((spec) => {
+                      const isReq = spec.required !== false;
+                      const isSec = spec.secret !== false;
+                      return (
+                        <div key={spec.name} className="space-y-1">
+                          <label className="block text-[11px] font-medium text-ink-800">
+                            <span className="font-mono">{spec.name}</span>
+                            {isReq && <span className="ml-0.5 text-rose-600">*</span>}
+                          </label>
+                          <input
+                            type={isSec ? "password" : "text"}
+                            required={isReq}
+                            data-testid={`dc-connect-env-input-${spec.name}`}
+                            aria-label={spec.name}
+                            value={connectEnvValues[spec.name] ?? ""}
+                            onChange={(e) =>
+                              setConnectEnvValues((prev) => ({
+                                ...prev,
+                                [spec.name]: e.target.value,
+                              }))
+                            }
+                            placeholder={spec.name}
+                            className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 font-mono text-xs"
+                          />
+                          {spec.description &&
+                            (lang === "zh" || !CJK_DETECT_RE.test(spec.description)) && (
+                              <div className="text-[10px] text-ink-500">{spec.description}</div>
+                            )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-xs font-medium text-ink-700">
+                      {singleSpec ? (
+                        <>
+                          <span className="font-mono">{singleSpec.name}</span>
+                          {singleSpec.required !== false && (
+                            <span className="ml-0.5 text-rose-600">*</span>
+                          )}
+                        </>
+                      ) : (
+                        t("dataConnSecretLabel")
+                      )}
+                    </label>
+                    {docsUrl && (
+                      <button
+                        type="button"
+                        data-testid="dc-connect-docs-link"
+                        onClick={() => openExternalDocsLink(docsUrl)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-accent hover:underline"
+                      >
+                        <span>{t("ux4ConnGetKeysLink")}</span>
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    type={singleSpec && singleSpec.secret === false ? "text" : "password"}
+                    data-testid="dc-connect-secret-input"
+                    aria-label={singleSpec?.name ?? t("dataConnSecretLabel")}
+                    value={connectSecret}
+                    onChange={(e) => setConnectSecret(e.target.value)}
+                    placeholder={singleSpec ? singleSpec.name : "sk-... / token..."}
+                    className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                  />
+                  {singleSpec?.description &&
+                    (lang === "zh" || !CJK_DETECT_RE.test(singleSpec.description)) && (
+                      <div className="text-[10px] text-ink-500">{singleSpec.description}</div>
+                    )}
+                  {connectAuthMode === "bearer_token" && connectEnvSpecs.length > 1 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ink-200 bg-ink-50/70 px-2.5 py-1.5 text-[11px] text-ink-600">
+                      <span>
+                        {t("ux4ConnSwitchToApiKeyHint", {
+                          keys: connectEnvSpecs.map((s) => s.name).join(", "),
+                        })}
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        data-testid="dc-connect-switch-multikey-btn"
+                        onClick={() => setConnectAuthMode("api_key")}
+                      >
+                        <span>{t("ux4ConnSwitchToApiKeyBtn")}</span>
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setConnectModalError(null);
+                    setConnectModalPlatform(null);
+                  }}
+                >
+                  <span>{t("cancelBtn")}</span>
+                </Button>
+                <Button
+                  size="sm"
+                  data-testid="dc-connect-submit-btn"
+                  disabled={busy}
+                  onClick={() => void handleSubmitConnectPlatform()}
+                >
+                  <Database className="h-3.5 w-3.5" />
+                  <span>{t("dataConnConnectBtn")}</span>
+                </Button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Grant Data Connection to Agent / Project / Workflow Modal */}
+      {grantModalApp && (() => {
+        const matchedPlatform = mcpPlatforms.find(
+          (p) =>
+            p.platform_id.toLowerCase() ===
+            (grantModalApp.data_connection_spec?.platform_id ?? "").toLowerCase()
+        );
+        const platformCaps = matchedPlatform?.capabilities ?? [];
+        const activeAppGrants = grantsByAppId[grantModalApp.app_id] ?? [];
+        const effectiveProjects = grantProjects.length > 0 ? grantProjects : projects;
+        const subjectChoices: Array<{ id: string; label: string }> =
+          grantSubjectType === "agent"
+            ? grantAgentChoices.map((a) => ({ id: a.id, label: `${a.name} (${a.id})` }))
+            : grantSubjectType === "project"
+              ? effectiveProjects.map((p) => ({
+                  id: p.project_id,
+                  label: `${p.name || p.slug} (${p.project_id})`,
+                }))
+              : grantWorkflows.map((w) => ({
+                  id: w.workflow_id,
+                  label: `${w.name} (${w.workflow_id})`,
+                }));
+        const showSubjectSelect = !grantSubjectCustomMode && subjectChoices.length > 0;
+        const subjectTypeLabel =
+          grantSubjectType === "agent"
+            ? t("dataConnGrantSubjectAgent")
+            : grantSubjectType === "project"
+              ? t("dataConnGrantSubjectProject")
+              : t("dataConnGrantSubjectWorkflow");
+        return (
+          <div
+            data-testid="data-connection-grant-modal"
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-ink-950/55 p-4 backdrop-blur-[1px]"
+          >
+            <div className="max-h-[90vh] w-full max-w-lg space-y-3.5 overflow-y-auto rounded-2xl border border-ink-200 bg-white p-5 text-xs shadow-2xl">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-ink-900">
+                    {t("dataConnGrantModalTitle", {
+                      name: grantModalApp.name || grantModalApp.envelope.display_name,
+                    })}
+                  </h3>
+                  <div className="mt-0.5 font-mono text-[10px] text-ink-500">
+                    {grantModalApp.app_id}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label={t("close")}
+                  onClick={() => {
+                    setGrantModalError(null);
+                    setGrantModalApp(null);
+                  }}
+                  className="rounded-lg p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {grantModalError && (
+                <div
+                  role="alert"
+                  data-testid="dc-grant-modal-error"
+                  className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 break-words"
+                >
+                  {grantModalError}
+                </div>
+              )}
+
+              <div className="grid gap-3 md:grid-cols-2">
+                <Field label={t("dataConnGrantSubjectTypeLabel")}>
+                  <select
+                    data-testid="dc-grant-subject-type-select"
+                    value={grantSubjectType}
+                    onChange={(e) =>
+                      handleGrantSubjectTypeChange(
+                        e.target.value as "agent" | "project" | "workflow"
+                      )
+                    }
+                    className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
+                  >
+                    <option value="agent">{t("dataConnGrantSubjectAgent")}</option>
+                    <option value="project">{t("dataConnGrantSubjectProject")}</option>
+                    <option value="workflow">{t("dataConnGrantSubjectWorkflow")}</option>
+                  </select>
+                </Field>
+
+                <Field label={t("dataConnGrantAccessModeLabel")}>
+                  <select
+                    data-testid="dc-grant-access-mode-select"
+                    value={grantAccessMode}
+                    onChange={(e) =>
+                      setGrantAccessMode(e.target.value as "read_only" | "read_write")
+                    }
+                    className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
+                  >
+                    <option value="read_only">{t("fadeAppDataScopeReadOnly")}</option>
+                    <option
+                      value="read_write"
+                      disabled={grantModalApp.data_connection_spec?.granted_scopes === "read_only"}
+                    >
+                      {t("fadeAppDataScopeReadWrite")}
+                    </option>
+                  </select>
+                </Field>
+              </div>
+
+              <Field label={t("dataConnGrantSubjectIdLabel")}>
+                {showSubjectSelect ? (
+                  <select
+                    data-testid="dc-grant-subject-id-input"
+                    aria-label={t("dataConnGrantSubjectIdLabel")}
+                    value={
+                      subjectChoices.some((c) => c.id === grantSubjectId)
+                        ? grantSubjectId
+                        : subjectChoices[0]?.id ?? ""
+                    }
+                    onChange={(e) => {
+                      if (e.target.value === "__custom__") {
+                        setGrantSubjectCustomMode(true);
+                        setGrantSubjectId("");
+                      } else {
+                        setGrantSubjectId(e.target.value);
+                      }
+                    }}
+                    className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 font-mono text-xs"
+                  >
+                    {subjectChoices.map((choice) => (
+                      <option key={choice.id} value={choice.id}>
+                        {choice.label}
+                      </option>
+                    ))}
+                    <option value="__custom__">{t("ux4ConnGrantCustomSubjectOpt")}</option>
+                  </select>
+                ) : (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        data-testid="dc-grant-subject-id-input"
+                        aria-label={t("dataConnGrantSubjectIdLabel")}
+                        value={grantSubjectId}
+                        onChange={(e) => setGrantSubjectId(e.target.value)}
+                        placeholder={
+                          grantSubjectType === "agent"
+                            ? "claude-code"
+                            : grantSubjectType === "project"
+                              ? "proj_..."
+                              : "wf_..."
+                        }
+                        className="min-w-0 flex-1 rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                      />
+                      {subjectChoices.length > 0 && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => {
+                            setGrantSubjectCustomMode(false);
+                            setGrantSubjectId(subjectChoices[0].id);
+                          }}
+                        >
+                          <span>{t("ux4ConnGrantBackToSelectBtn")}</span>
+                        </Button>
+                      )}
+                    </div>
+                    {subjectChoices.length === 0 && (
+                      <div className="text-[10px] text-ink-500">
+                        {t("ux4ConnGrantNoSubjectsHint", { subjectType: subjectTypeLabel })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </Field>
+
+              {platformCaps.length > 0 && (
+                <div
+                  data-testid="dc-grant-capabilities-picker"
+                  className="space-y-2 rounded-xl border border-ink-200 bg-ink-50/60 p-3"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-ink-800">
+                      {t("dataConnGrantAllowedToolsLabel")}
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        data-testid="dc-grant-tools-select-all"
+                        onClick={() => setGrantSelectedTools([...platformCaps])}
+                      >
+                        <span>{t("ux4ConnGrantSelectAllToolsBtn")}</span>
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        data-testid="dc-grant-tools-clear"
+                        onClick={() => setGrantSelectedTools([])}
+                      >
+                        <span>{t("ux4ConnGrantClearToolsBtn")}</span>
+                      </Button>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {platformCaps.map((cap) => {
+                      const checked = grantSelectedTools.includes(cap);
+                      return (
+                        <label
+                          key={cap}
+                          className={`flex cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1 font-mono text-[11px] transition ${
+                            checked
+                              ? "border-accent bg-accent-soft/40 text-ink-900"
+                              : "border-ink-200 bg-white text-ink-700 hover:bg-ink-50"
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            data-testid={`dc-grant-tool-cb-${cap}`}
+                            checked={checked}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setGrantSelectedTools((prev) =>
+                                  prev.includes(cap) ? prev : [...prev, cap]
+                                );
+                              } else {
+                                setGrantSelectedTools((prev) => prev.filter((x) => x !== cap));
+                              }
+                            }}
+                          />
+                          <span className="truncate">{cap}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <Field
+                label={
+                  platformCaps.length > 0
+                    ? t("ux4ConnGrantCustomToolsLabel")
+                    : t("dataConnGrantAllowedToolsLabel")
+                }
+              >
                 <input
-                  type="password"
-                  data-testid="dc-connect-secret-input"
-                  value={connectSecret}
-                  onChange={(e) => setConnectSecret(e.target.value)}
-                  placeholder="sk-... / token..."
+                  type="text"
+                  data-testid="dc-grant-allowed-tools-input"
+                  value={grantAllowedTools}
+                  onChange={(e) => setGrantAllowedTools(e.target.value)}
+                  placeholder="issues_list, repos_get"
                   className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
                 />
               </Field>
-            )}
 
-            <div className="flex justify-end gap-2 pt-1">
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => {
-                  setConnectModalError(null);
-                  setConnectModalPlatform(null);
-                }}
-              >
-                <span>{t("cancelBtn")}</span>
-              </Button>
-              <Button
-                size="sm"
-                data-testid="dc-connect-submit-btn"
-                disabled={busy}
-                onClick={() => void handleSubmitConnectPlatform()}
-              >
-                <Database className="h-3.5 w-3.5" />
-                <span>{t("dataConnConnectBtn")}</span>
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Grant Data Connection to Agent / Project / Workflow Modal */}
-      {grantModalApp && (
-        <div
-          data-testid="data-connection-grant-modal"
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-ink-950/55 p-4 backdrop-blur-[1px]"
-        >
-          <div className="w-full max-w-md space-y-3.5 rounded-2xl border border-ink-200 bg-white p-5 text-xs shadow-2xl">
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-bold text-ink-900">
-                  {t("dataConnGrantModalTitle", {
-                    name: grantModalApp.name || grantModalApp.envelope.display_name,
-                  })}
-                </h3>
-                <div className="mt-0.5 font-mono text-[10px] text-ink-500">
-                  {grantModalApp.app_id}
-                </div>
-              </div>
-              <button
-                type="button"
-                aria-label={t("close")}
-                onClick={() => {
-                  setGrantModalError(null);
-                  setGrantModalApp(null);
-                }}
-                className="rounded-lg p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            {grantModalError && (
-              <div
-                role="alert"
-                data-testid="dc-grant-modal-error"
-                className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 break-words"
-              >
-                {grantModalError}
-              </div>
-            )}
-
-            <Field label={t("dataConnGrantSubjectTypeLabel")}>
-              <select
-                data-testid="dc-grant-subject-type-select"
-                value={grantSubjectType}
-                onChange={(e) =>
-                  setGrantSubjectType(e.target.value as "agent" | "project" | "workflow")
-                }
-                className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
-              >
-                <option value="agent">{t("dataConnGrantSubjectAgent")}</option>
-                <option value="project">{t("dataConnGrantSubjectProject")}</option>
-                <option value="workflow">{t("dataConnGrantSubjectWorkflow")}</option>
-              </select>
-            </Field>
-
-            <Field label={t("dataConnGrantSubjectIdLabel")}>
-              <input
-                type="text"
-                data-testid="dc-grant-subject-id-input"
-                value={grantSubjectId}
-                onChange={(e) => setGrantSubjectId(e.target.value)}
-                placeholder="claude / proj_123 / wf_123"
-                className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
-              />
-            </Field>
-
-            <Field label={t("dataConnGrantAccessModeLabel")}>
-              <select
-                data-testid="dc-grant-access-mode-select"
-                value={grantAccessMode}
-                onChange={(e) =>
-                  setGrantAccessMode(e.target.value as "read_only" | "read_write")
-                }
-                className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
-              >
-                <option value="read_only">{t("fadeAppDataScopeReadOnly")}</option>
-                <option
-                  value="read_write"
-                  disabled={grantModalApp.data_connection_spec?.granted_scopes === "read_only"}
+              <div className="flex justify-end gap-2 pt-1">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setGrantModalError(null);
+                    setGrantModalApp(null);
+                  }}
                 >
-                  {t("fadeAppDataScopeReadWrite")}
-                </option>
-              </select>
-            </Field>
+                  <span>{t("cancelBtn")}</span>
+                </Button>
+                <Button
+                  size="sm"
+                  data-testid="dc-grant-submit-btn"
+                  disabled={busy || !grantSubjectId.trim()}
+                  onClick={() => void handleSubmitDataConnectionGrant()}
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  <span>{t("dataConnGrantSaveBtn")}</span>
+                </Button>
+              </div>
 
-            <Field label={t("dataConnGrantAllowedToolsLabel")}>
-              <input
-                type="text"
-                data-testid="dc-grant-allowed-tools-input"
-                value={grantAllowedTools}
-                onChange={(e) => setGrantAllowedTools(e.target.value)}
-                placeholder="issues_list, repos_get"
-                className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
-              />
-            </Field>
-
-            <div className="flex justify-end gap-2 pt-1">
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => {
-                  setGrantModalError(null);
-                  setGrantModalApp(null);
-                }}
+              {/* Active Grants List with Revoke */}
+              <div
+                data-testid="dc-grant-active-list"
+                className="space-y-2 border-t border-ink-200 pt-3"
               >
-                <span>{t("cancelBtn")}</span>
-              </Button>
-              <Button
-                size="sm"
-                data-testid="dc-grant-submit-btn"
-                disabled={busy || !grantSubjectId.trim()}
-                onClick={() => void handleSubmitDataConnectionGrant()}
-              >
-                <KeyRound className="h-3.5 w-3.5" />
-                <span>{t("dataConnGrantSaveBtn")}</span>
-              </Button>
+                <div className="text-[11px] font-semibold text-ink-800">
+                  {t("ux4ConnGrantActiveListTitle", { count: activeAppGrants.length })}
+                </div>
+                {activeAppGrants.length === 0 ? (
+                  <p className="text-[11px] text-ink-500">
+                    {t("ux4ConnGrantActiveListEmpty")}
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {activeAppGrants.map((grant) => (
+                      <div
+                        key={grant.grant_id}
+                        data-testid={`dc-grant-row-${grant.grant_id}`}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-ink-200 bg-ink-50/70 px-3 py-2"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge tone="neutral">{grant.subject_type}</Badge>
+                            <span className="font-mono font-semibold text-ink-900">
+                              {grant.subject_id}
+                            </span>
+                            <Badge tone={grant.access_mode === "read_write" ? "warn" : "good"}>
+                              {grant.access_mode === "read_write"
+                                ? t("fadeAppDataScopeReadWrite")
+                                : t("fadeAppDataScopeReadOnly")}
+                            </Badge>
+                          </div>
+                          <div className="flex flex-wrap gap-1">
+                            {Array.isArray(grant.allowed_tools) &&
+                            grant.allowed_tools.length > 0 ? (
+                              grant.allowed_tools.map((tool) => (
+                                <span
+                                  key={tool}
+                                  className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] text-ink-600"
+                                >
+                                  {tool}
+                                </span>
+                              ))
+                            ) : (
+                              <span className="text-[10px] text-ink-500">
+                                {t("ux4ConnGrantAllToolsBadge")}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          data-testid={`dc-grant-revoke-btn-${grant.grant_id}`}
+                          disabled={busy || revokingGrantId === grant.grant_id}
+                          onClick={() => void handleRevokeDataConnectionGrant(grant)}
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          <span>{t("ux4ConnGrantRevokeBtn")}</span>
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Derive Dev Project Modal (`fade_app_convert_to_project`) */}
       {deriveModalApp && (

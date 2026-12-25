@@ -29,6 +29,7 @@ interface Props {
   refreshToken: number;
   activeWorkspace?: FadeWorkspaceDto | null;
   resourceKind?: "skill" | "mcp" | "plugin";
+  channelOnly?: boolean;
 }
 
 interface OrgTemplateSkillDraft {
@@ -48,7 +49,13 @@ interface OrgTemplateSkillDraft {
  * - Independent organization skills are fetched strictly from the connected `org-server` via
  *   `fade_template_catalog_query`; legacy cloud org skill endpoints are NEVER called.
  */
-export default function SkillsView({ projectDir, refreshToken, activeWorkspace, resourceKind = "skill" }: Props) {
+export default function SkillsView({
+  projectDir,
+  refreshToken,
+  activeWorkspace,
+  resourceKind = "skill",
+  channelOnly = false,
+}: Props) {
   const { locale, t } = useI18n();
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [skillsLoading, setSkillsLoading] = useState(true);
@@ -167,7 +174,7 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace, 
   }, [activeWorkspace, locale, resourceKind, t]);
 
   useEffect(() => {
-    if (resourceKind === "skill") void load();
+    if (resourceKind === "skill" && !channelOnly) void load();
     void loadOrgSkills();
     void dispatch(null, { command: "agent_scan" })
       .then((agRes) => {
@@ -197,7 +204,7 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace, 
         }
       })
       .catch(() => {});
-  }, [resourceKind, load, loadOrgSkills, refreshToken]);
+  }, [resourceKind, channelOnly, load, loadOrgSkills, refreshToken]);
 
   const toggleTargetAgent = (agentId: string) => {
     setSelectedTargetAgents((prev) =>
@@ -367,7 +374,7 @@ export default function SkillsView({ projectDir, refreshToken, activeWorkspace, 
           {t("orgSkillsNotConnectedHint")}
         </p>
       )}
-      {resourceKind === "skill" && (
+      {resourceKind === "skill" && !channelOnly && (
         <>
       <TipBanner id="skills-workbench">{t("tipSkillsWorkbench")}</TipBanner>
 

@@ -2,10 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  CloudDownload,
   Cpu,
   KeyRound,
   Layers,
+  Link2,
   Play,
   Plus,
   RefreshCw,
@@ -19,7 +24,10 @@ import {
   X,
 } from "lucide-react";
 import type { WorkflowTemplateItem } from "../bindings";
-import { TEMPLATE_CATEGORY_TAXONOMY } from "../utils/templateTaxonomy";
+import {
+  TEMPLATE_CATEGORY_TAXONOMY,
+  resolveCategoryLabelKeys,
+} from "../utils/templateTaxonomy";
 import ConfirmL3Modal from "../components/ConfirmL3Modal";
 import WorkflowCanvas, {
   WORKFLOW_NODE_PALETTE_GROUPS,
@@ -38,10 +46,117 @@ import {
   type FadeApplicationDto,
   type FadeWorkspaceDto,
 } from "../controllers/fadeWorkspaceController";
-import { useI18n } from "../i18n";
-import { dispatch, hasUiBridge, isTauriRuntime } from "../services/bridge";
+import { useI18n, type MessageKey } from "../i18n";
+import {
+  dispatch,
+  hasUiBridge,
+  isTauriRuntime,
+  type WorkflowTemplateItemDto,
+} from "../services/bridge";
 import { Badge, Button, EmptyHint, Field, Panel, PanelHeader } from "../shell/primitives";
 import { formatHumanErrorText } from "../utils/errorHumanizer";
+
+const CJK_DETECT_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+
+type WorkflowTemplateRecord = WorkflowTemplateItem & Partial<WorkflowTemplateItemDto>;
+
+interface ParsedWorkflowPreview {
+  triggerKind: WorkflowNodeKind;
+  steps: Array<{ node_id: string; kind: WorkflowNodeKind; label: string }>;
+  inferredBindings: string[];
+}
+
+function parseWorkflowTemplatePreview(workflowJson?: string | null): ParsedWorkflowPreview {
+  const fallback: ParsedWorkflowPreview = {
+    triggerKind: "trigger_manual",
+    steps: [],
+    inferredBindings: [],
+  };
+  if (!workflowJson || !workflowJson.trim()) return fallback;
+  try {
+    const parsed = JSON.parse(workflowJson) as {
+      triggers?: Array<{ kind?: string }>;
+      nodes?: Array<{
+        node_id?: string;
+        kind?: string;
+        label?: string;
+        position_x?: number;
+        position_y?: number;
+        config?: Record<string, unknown>;
+      }>;
+    };
+    const rawNodes = Array.isArray(parsed?.nodes) ? parsed.nodes : [];
+    const sorted = [...rawNodes].sort((a, b) => {
+      const dx = (a.position_x ?? 0) - (b.position_x ?? 0);
+      if (dx !== 0) return dx;
+      return (a.position_y ?? 0) - (b.position_y ?? 0);
+    });
+    const firstTrigger =
+      (Array.isArray(parsed?.triggers) && parsed.triggers[0]?.kind) ||
+      sorted.find((n) => typeof n.kind === "string" && n.kind.startsWith("trigger_"))?.kind ||
+      "trigger_manual";
+    const steps = sorted
+      .filter((n) => typeof n.kind === "string" && n.kind.trim())
+      .map((n, idx) => ({
+        node_id: n.node_id?.trim() || `step_${idx + 1}`,
+        kind: n.kind as WorkflowNodeKind,
+        label: n.label?.trim() || n.kind!,
+      }));
+    const bindings: string[] = [];
+    const seen = new Set<string>();
+    const addBinding = (b: string) => {
+      if (b && !seen.has(b)) {
+        seen.add(b);
+        bindings.push(b);
+      }
+    };
+    for (const n of sorted) {
+      const cfg = n.config && typeof n.config === "object" ? n.config : {};
+      if (n.kind === "app_data_connection") {
+        const pid = String(cfg.platform_id ?? cfg.connection_id ?? "").trim();
+        addBinding(pid ? `data_connection:${pid}` : "data_connection");
+      } else if (n.kind === "app_container" || n.kind === "container_action") {
+        const cid = String(cfg.container_id ?? "").trim();
+        addBinding(cid ? `container:${cid}` : "container");
+      } else if (n.kind === "byo_model_decision") {
+        const bid = String(cfg.byo_model_config_id ?? "").trim();
+        addBinding(bid ? `byo_model:${bid}` : "byo_model");
+      } else if (n.kind === "agent" || n.kind === "agent_decision") {
+        const aid = String(cfg.agent_id ?? "").trim();
+        addBinding(aid ? `agent:${aid}` : "agent");
+      } else if (n.kind === "skill") {
+        const sid = String(cfg.skill_id ?? "").trim();
+        if (sid) addBinding(`skill:${sid}`);
+      }
+    }
+    return {
+      triggerKind: firstTrigger as WorkflowNodeKind,
+      steps,
+      inferredBindings: bindings,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function resolveTemplateSyncSourceBadge(
+  syncSource: string | null
+): { tone: "good" | "accent" | "neutral"; labelKey: MessageKey } {
+  const clean = (syncSource ?? "").trim().toLowerCase();
+  if (clean.includes("cloud") || clean.includes("live") || clean.includes("remote") || clean.includes("portal")) {
+    return { tone: "good", labelKey: "ux4WfTemplatesSourceCloud" };
+  }
+  if (clean.includes("cache")) {
+    return { tone: "accent", labelKey: "ux4WfTemplatesSourceCache" };
+  }
+  return { tone: "neutral", labelKey: "ux4WfTemplatesSourceOffline" };
+}
+
+function navigateGlobalFromWorkflows(view: "integrations" | "mcp" | "apps") {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("wpmmcc:navigate-global", { detail: { view } }));
+  }
+}
 
 type TypedFadeApp = FadeApplicationDto & {
   app_type?: string;
@@ -313,8 +428,13 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
   const [byoConfirmDeleteId, setByoConfirmDeleteId] = useState<string | null>(null);
 
   const [templatesModalOpen, setTemplatesModalOpen] = useState(false);
-  const [wfTemplates, setWfTemplates] = useState<WorkflowTemplateItem[]>([]);
+  const [wfTemplates, setWfTemplates] = useState<WorkflowTemplateRecord[]>([]);
   const [wfTemplatesLoading, setWfTemplatesLoading] = useState(false);
+  const [wfTemplatesSyncing, setWfTemplatesSyncing] = useState(false);
+  const [wfTemplatesSyncSource, setWfTemplatesSyncSource] = useState<string | null>(null);
+  const [expandedTemplatePreview, setExpandedTemplatePreview] = useState<Record<string, boolean>>(
+    {}
+  );
   const [wfTemplatesQuery, setWfTemplatesQuery] = useState("");
   const [wfTemplatesCat, setWfTemplatesCat] = useState("all");
   const [instantiatingTemplateId, setInstantiatingTemplateId] = useState<string | null>(null);
@@ -839,7 +959,7 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
       await triggerPublishedWorkflowById(draft.workflow_id);
       return;
     }
-    // If dirty or brand-new unsaved draft, ask explicitly: "保存并运行" vs "仅运行已保存版本"
+    // If dirty or brand-new unsaved draft, ask explicitly: "Save & Run" vs "Run Saved Version Only"
     setRunUnsavedPromptOpen(true);
   }, [draft, isDirty, isSavedWorkflow, lang, t, triggerPublishedWorkflowById]);
 
@@ -1097,10 +1217,29 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
   );
 
   const loadWorkflowTemplates = useCallback(
-    async (queryStr = wfTemplatesQuery, primaryCat = wfTemplatesCat) => {
+    async (queryStr = wfTemplatesQuery, primaryCat = wfTemplatesCat, forceSync = false) => {
       setWfTemplatesLoading(true);
+      if (forceSync) setWfTemplatesSyncing(true);
       setWfTemplatesError(null);
       try {
+        if (forceSync) {
+          await Promise.all([
+            dispatchWorkflowCmd("skill_catalog_search", {
+              query: null,
+              category_id: null,
+              kind: null,
+              api_base_url: null,
+              force_sync: true,
+              page: 1,
+              page_size: 1,
+            }).catch(() => null),
+            dispatchWorkflowCmd("catalog_industry_solutions_list", {
+              api_base_url: null,
+              industry_key: null,
+              force_sync: true,
+            }).catch(() => null),
+          ]);
+        }
         const res = await dispatchWorkflowCmd("workflow_templates_list", {
           query: queryStr.trim() || null,
           primary_category: primaryCat === "all" ? null : primaryCat,
@@ -1110,20 +1249,26 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
           setWfTemplates([]);
           return;
         }
-        const items =
-          res.data && typeof res.data === "object" && Array.isArray((res.data as { items?: unknown[] }).items)
-            ? ((res.data as { items: WorkflowTemplateItem[] }).items)
-            : [];
-        setWfTemplates(items);
+        const payload = (res.data ?? {}) as {
+          items?: WorkflowTemplateRecord[];
+          sync_source?: string;
+        };
+        setWfTemplates(Array.isArray(payload.items) ? payload.items : []);
+        setWfTemplatesSyncSource(
+          typeof payload.sync_source === "string" && payload.sync_source.trim()
+            ? payload.sync_source.trim()
+            : "builtin_seed"
+        );
       } finally {
         setWfTemplatesLoading(false);
+        if (forceSync) setWfTemplatesSyncing(false);
       }
     },
     [lang, wfTemplatesCat, wfTemplatesQuery]
   );
 
   const handleInstantiateWorkflowTemplate = useCallback(
-    async (tpl: WorkflowTemplateItem) => {
+    async (tpl: WorkflowTemplateRecord) => {
       setInstantiatingTemplateId(tpl.template_id);
       setWfTemplatesError(null);
       setErrorMsg(null);
@@ -1235,6 +1380,112 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
     return Array.from(byId.entries()).map(([id, label]) => ({ id, label }));
   }, [agentOptions]);
 
+  const validConnectionIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const a of dataConnApps) set.add(a.app_id);
+    for (const c of dataConnections) set.add(c.app_id);
+    return set;
+  }, [dataConnApps, dataConnections]);
+
+  const validContainerIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const a of containerApps) {
+      set.add(a.app_id);
+      if (a.bound_container_id) set.add(a.bound_container_id);
+      if (boundContainerByAppId[a.app_id]) set.add(boundContainerByAppId[a.app_id]);
+    }
+    for (const cid of Object.values(boundContainerByAppId)) {
+      if (cid) set.add(cid);
+    }
+    return set;
+  }, [containerApps, boundContainerByAppId]);
+
+  const validByoIdSet = useMemo(
+    () => new Set<string>(byoConfigs.map((c) => c.config_id)),
+    [byoConfigs]
+  );
+
+  const unboundNodes = useMemo(() => {
+    if (!draft) return [];
+    const items: Array<{
+      node: WorkflowNodeDto;
+      reason: string;
+      missingKind: "connection" | "container" | "byo" | "agent";
+    }> = [];
+    for (const node of draft.nodes) {
+      const cfg = node.config ?? {};
+      if (node.kind === "app_data_connection") {
+        const cid = String(cfg.connection_id ?? "").trim();
+        const platHint = String(cfg.platform_id ?? "").trim();
+        if (!cid || !validConnectionIdSet.has(cid)) {
+          const hint = platHint || (cid && !cid.startsWith("fapp_") ? cid : "");
+          items.push({
+            node,
+            reason: hint
+              ? t("ux4WfUnboundNeedConnHint", { platform: hint })
+              : t("ux4WfUnboundNeedConn"),
+            missingKind: "connection",
+          });
+        }
+      } else if (node.kind === "app_container" || node.kind === "container_action") {
+        const cid = String(cfg.container_id ?? "").trim();
+        const isSymbolicPlaceholder =
+          validContainerIdSet.size === 0 &&
+          /^(postgres|ragflow|redis|mysql|nginx|n8n|grafana)$/i.test(cid);
+        if (
+          !cid ||
+          (validContainerIdSet.size > 0 && !validContainerIdSet.has(cid)) ||
+          isSymbolicPlaceholder
+        ) {
+          items.push({
+            node,
+            reason: t("ux4WfUnboundNeedContainer"),
+            missingKind: "container",
+          });
+        }
+      } else if (node.kind === "byo_model_decision") {
+        const byoId = String(cfg.byo_model_config_id ?? "").trim();
+        if (!byoId || !validByoIdSet.has(byoId)) {
+          items.push({
+            node,
+            reason: t("ux4WfUnboundNeedByo"),
+            missingKind: "byo",
+          });
+        }
+      } else if (node.kind === "agent" || node.kind === "agent_decision") {
+        const agentId = String(cfg.agent_id ?? "").trim();
+        const prompt = String(cfg.prompt ?? "").trim();
+        if (!agentId || !prompt) {
+          items.push({
+            node,
+            reason: t("ux4WfUnboundNeedAgent"),
+            missingKind: "agent",
+          });
+        }
+      }
+    }
+    return items;
+  }, [draft, t, validByoIdSet, validConnectionIdSet, validContainerIdSet]);
+
+  const handleCreateBlankWorkflow = () => {
+    const fresh = createDraftWorkflow(
+      activeWorkspace.workspace_id,
+      t("wfNodeTriggerManual"),
+      workflows.length
+    );
+    setDraft(fresh);
+    setSelectedNodeId(fresh.nodes[0]?.node_id ?? null);
+    setSelectedEdgeId(null);
+    setActiveRun(null);
+    setErrorMsg(null);
+    setNotice(null);
+  };
+
+  const handleOpenTemplatesModal = () => {
+    setTemplatesModalOpen(true);
+    void loadWorkflowTemplates(wfTemplatesQuery, wfTemplatesCat, false);
+  };
+
   return (
     <div className="mx-auto max-w-[1440px] space-y-4" data-testid="workflows-workbench">
       {/* Top Header & Workflow Actions Toolbar */}
@@ -1249,105 +1500,114 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
           desc={t("wfSubtitle")}
           action={
             <div className="flex flex-wrap items-center gap-2">
-              <Button
-                size="sm"
-                variant="secondary"
-                data-testid="wf-templates-open-btn"
-                onClick={() => {
-                  setTemplatesModalOpen(true);
-                  void loadWorkflowTemplates(wfTemplatesQuery, wfTemplatesCat);
-                }}
+              {/* Group 1: Templates & Workspace */}
+              <div
+                data-testid="wf-toolbar-group-workspace"
+                className="flex flex-wrap items-center gap-1.5"
               >
-                <Layers className="h-3.5 w-3.5" />
-                <span>{t("wfTemplatesOpenBtn")}</span>
-              </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                data-testid="wf-byo-open-btn"
-                onClick={() => {
-                  setByoModalError(null);
-                  setByoModalOpen(true);
-                }}
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  data-testid="wf-templates-open-btn"
+                  onClick={handleOpenTemplatesModal}
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  <span>{t("wfTemplatesOpenBtn")}</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  data-testid="wf-create-btn"
+                  onClick={handleCreateBlankWorkflow}
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>{t("wfCreateBtn")}</span>
+                </Button>
+              </div>
+
+              <span className="hidden h-5 w-px bg-ink-200 sm:inline-block" aria-hidden="true" />
+
+              {/* Group 2: Active Workflow Validation / Save / Run */}
+              <div
+                data-testid="wf-toolbar-group-execution"
+                className="flex flex-wrap items-center gap-1.5"
               >
-                <KeyRound className="h-3.5 w-3.5" />
-                <span>{t("wfByoOpenBtn")}</span>
-              </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                data-testid="wf-runner-deploy-open-btn"
-                onClick={() => {
-                  setRunnerModalError(null);
-                  setRunnerModalOpen(true);
-                }}
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  data-testid="wf-validate-btn"
+                  onClick={handleValidateDag}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  <span>{t("wfValidateBtn")}</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  data-testid="wf-save-btn"
+                  disabled={busy || !draft}
+                  onClick={() => void handleSaveWorkflow()}
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  <span>{t("wfSaveBtn")}</span>
+                </Button>
+                <Button
+                  size="sm"
+                  data-testid="wf-run-btn"
+                  disabled={busy || !draft}
+                  onClick={() => void handleTriggerRun()}
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  <span>
+                    {isSavedWorkflow && !isDirty
+                      ? t("wfRunPublishedBtn")
+                      : t("wfRunBtn")}
+                  </span>
+                </Button>
+              </div>
+
+              <span className="hidden h-5 w-px bg-ink-200 sm:inline-block" aria-hidden="true" />
+
+              {/* Group 3: Secondary Tools */}
+              <div
+                data-testid="wf-toolbar-group-tools"
+                className="flex flex-wrap items-center gap-1.5"
               >
-                <Rocket className="h-3.5 w-3.5" />
-                <span>{t("wfRunnerDeployOpenBtn")}</span>
-              </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                data-testid="wf-create-btn"
-                onClick={() => {
-                  const fresh = createDraftWorkflow(
-                    activeWorkspace.workspace_id,
-                    t("wfNodeTriggerManual"),
-                    workflows.length
-                  );
-                  setDraft(fresh);
-                  setSelectedNodeId(fresh.nodes[0]?.node_id ?? null);
-                  setSelectedEdgeId(null);
-                  setActiveRun(null);
-                  setErrorMsg(null);
-                  setNotice(null);
-                }}
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>{t("wfCreateBtn")}</span>
-              </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                data-testid="wf-validate-btn"
-                onClick={handleValidateDag}
-              >
-                <ShieldCheck className="h-3.5 w-3.5" />
-                <span>{t("wfValidateBtn")}</span>
-              </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                data-testid="wf-save-btn"
-                disabled={busy || !draft}
-                onClick={() => void handleSaveWorkflow()}
-              >
-                <Save className="h-3.5 w-3.5" />
-                <span>{t("wfSaveBtn")}</span>
-              </Button>
-              <Button
-                size="sm"
-                data-testid="wf-run-btn"
-                disabled={busy || !draft}
-                onClick={() => void handleTriggerRun()}
-              >
-                <Play className="h-3.5 w-3.5" />
-                <span>
-                  {isSavedWorkflow && !isDirty
-                    ? t("wfRunPublishedBtn")
-                    : t("wfRunBtn")}
-                </span>
-              </Button>
-              <Button
-                size="sm"
-                variant="danger"
-                data-testid="wf-delete-btn"
-                disabled={busy || !draft || !isSavedWorkflow}
-                onClick={() => setDeleteModalOpen(true)}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>{t("wfDeleteBtn")}</span>
-              </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  data-testid="wf-byo-open-btn"
+                  onClick={() => {
+                    setByoModalError(null);
+                    setByoModalOpen(true);
+                  }}
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  <span>{t("wfByoOpenBtn")}</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  data-testid="wf-runner-deploy-open-btn"
+                  onClick={() => {
+                    setRunnerModalError(null);
+                    setRunnerModalOpen(true);
+                  }}
+                >
+                  <Rocket className="h-3.5 w-3.5" />
+                  <span>{t("wfRunnerDeployOpenBtn")}</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  data-testid="wf-delete-btn"
+                  disabled={busy || !draft || !isSavedWorkflow}
+                  onClick={() => setDeleteModalOpen(true)}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>{t("wfDeleteBtn")}</span>
+                </Button>
+              </div>
             </div>
           }
         />
@@ -1452,9 +1712,34 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
           </Field>
         </div>
 
-        {workflows.length === 0 && !draft && (
-          <div data-testid="wf-empty-workspace-hint" className="px-4 pb-3">
-            <EmptyHint>{t("wfEmptyHint")}</EmptyHint>
+        {!draft && (
+          <div
+            data-testid="wf-empty-workspace-hint"
+            className="flex flex-wrap items-center justify-between gap-3 px-4 pb-3.5"
+          >
+            <div className="min-w-0 flex-1">
+              <EmptyHint>{t("wfEmptyHint")}</EmptyHint>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="primary"
+                data-testid="wf-empty-open-templates-btn"
+                onClick={handleOpenTemplatesModal}
+              >
+                <Layers className="h-3.5 w-3.5" />
+                <span>{t("ux4WfEmptyFromTemplatesBtn")}</span>
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                data-testid="wf-empty-create-blank-btn"
+                onClick={handleCreateBlankWorkflow}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>{t("ux4WfEmptyCreateBlankBtn")}</span>
+              </Button>
+            </div>
           </div>
         )}
 
@@ -1573,6 +1858,81 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
 
         {/* Center Interactive React Flow Canvas (6 cols) */}
         <div className="space-y-4 lg:col-span-6">
+          {unboundNodes.length > 0 && (
+            <div
+              data-testid="wf-unbound-checklist"
+              className="space-y-2.5 rounded-xl border border-amber-300 bg-amber-50/90 p-3.5 text-xs text-amber-950"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold text-amber-950">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
+                  <span>{t("ux4WfUnboundTitle", { count: unboundNodes.length })}</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {unboundNodes.some((u) => u.missingKind === "connection") &&
+                    validConnectionIdSet.size === 0 && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        data-testid="wf-unbound-open-connectors-btn"
+                        onClick={() => navigateGlobalFromWorkflows("integrations")}
+                      >
+                        <Link2 className="h-3.5 w-3.5" />
+                        <span>{t("ux4WfUnboundOpenConnectorsBtn")}</span>
+                      </Button>
+                    )}
+                  {unboundNodes.some((u) => u.missingKind === "byo") &&
+                    validByoIdSet.size === 0 && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        data-testid="wf-unbound-open-byo-btn"
+                        onClick={() => {
+                          setByoModalError(null);
+                          setByoModalOpen(true);
+                        }}
+                      >
+                        <KeyRound className="h-3.5 w-3.5" />
+                        <span>{t("ux4WfUnboundOpenByoBtn")}</span>
+                      </Button>
+                    )}
+                </div>
+              </div>
+              <p className="text-[11px] leading-relaxed text-amber-900">
+                {t("ux4WfUnboundDesc")}
+              </p>
+              <div className="space-y-1.5">
+                {unboundNodes.map((item) => {
+                  const isFocused = selectedNodeId === item.node.node_id;
+                  return (
+                    <button
+                      key={item.node.node_id}
+                      type="button"
+                      data-testid={`wf-unbound-item-${item.node.node_id}`}
+                      onClick={() => {
+                        setSelectedNodeId(item.node.node_id);
+                        setSelectedEdgeId(null);
+                      }}
+                      className={`flex w-full flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[11px] transition ${
+                        isFocused
+                          ? "border-amber-600 bg-white ring-1 ring-amber-500"
+                          : "border-amber-200 bg-white/90 hover:border-amber-400 hover:bg-white"
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <span className="font-semibold text-ink-900">{item.node.label}</span>
+                        <span className="ml-2 text-amber-800">{item.reason}</span>
+                      </div>
+                      <span className="shrink-0 font-semibold text-amber-900">
+                        {t("ux4WfUnboundGotoBind")}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           <Panel className="p-3">
             <WorkflowCanvas
               nodes={activeNodes}
@@ -2579,144 +2939,306 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
       )}
 
       {/* Official Workflow Templates Library Modal */}
-      {templatesModalOpen && (
-        <div
-          data-testid="wf-templates-modal"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-sm"
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
-            <div className="flex items-start justify-between gap-3 border-b border-ink-100 px-5 py-4">
-              <div className="space-y-0.5">
-                <div className="flex items-center gap-2">
-                  <Layers className="h-4 w-4 text-accent" />
-                  <h3 className="text-sm font-bold text-ink-900">
-                    {t("wfTemplatesModalTitle")}
-                  </h3>
+      {templatesModalOpen && (() => {
+        const syncBadge = resolveTemplateSyncSourceBadge(wfTemplatesSyncSource);
+        return (
+          <div
+            data-testid="wf-templates-modal"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-sm"
+            role="dialog"
+            aria-modal="true"
+          >
+            <div className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
+              <div className="flex items-start justify-between gap-3 border-b border-ink-100 px-5 py-4">
+                <div className="space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Layers className="h-4 w-4 text-accent" />
+                    <h3 className="text-sm font-bold text-ink-900">
+                      {t("wfTemplatesModalTitle")}
+                    </h3>
+                    {wfTemplatesSyncSource && (
+                      <span data-testid="wf-templates-sync-source-badge">
+                        <Badge tone={syncBadge.tone}>{t(syncBadge.labelKey)}</Badge>
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-ink-500">{t("wfTemplatesModalDesc")}</p>
                 </div>
-                <p className="text-xs text-ink-500">{t("wfTemplatesModalDesc")}</p>
-              </div>
-              <button
-                type="button"
-                aria-label={t("close")}
-                onClick={() => setTemplatesModalOpen(false)}
-                className="rounded-lg p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 border-b border-ink-100 bg-ink-50/50 px-5 py-3 text-xs">
-              <div className="relative min-w-[200px] flex-1">
-                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-ink-400" />
-                <input
-                  type="text"
-                  data-testid="wf-templates-search-input"
-                  value={wfTemplatesQuery}
-                  onChange={(e) => setWfTemplatesQuery(e.target.value)}
-                  placeholder={t("wfTemplatesSearchPlaceholder")}
-                  className="w-full rounded-lg border border-ink-200 bg-white py-1.5 pl-8 pr-3 text-xs"
-                />
-              </div>
-              <select
-                data-testid="wf-templates-category-select"
-                aria-label={t("wfTemplatesAllCats")}
-                value={wfTemplatesCat}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setWfTemplatesCat(next);
-                  void loadWorkflowTemplates(wfTemplatesQuery, next);
-                }}
-                className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
-              >
-                <option value="all">{t("wfTemplatesAllCats")}</option>
-                {TEMPLATE_CATEGORY_TAXONOMY.map((g) => (
-                  <option key={g.id} value={g.id}>
-                    {t(g.labelKey)}
-                  </option>
-                ))}
-              </select>
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={wfTemplatesLoading}
-                onClick={() => void loadWorkflowTemplates(wfTemplatesQuery, wfTemplatesCat)}
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${wfTemplatesLoading ? "animate-spin" : ""}`} />
-                <span>{t("v2RefreshBtn")}</span>
-              </Button>
-            </div>
-
-            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-5 text-xs">
-              {wfTemplatesError && (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800"
+                <button
+                  type="button"
+                  aria-label={t("close")}
+                  onClick={() => setTemplatesModalOpen(false)}
+                  className="rounded-lg p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
                 >
-                  {wfTemplatesError}
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 border-b border-ink-100 bg-ink-50/50 px-5 py-3 text-xs">
+                <div className="relative min-w-[200px] flex-1">
+                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-ink-400" />
+                  <input
+                    type="text"
+                    data-testid="wf-templates-search-input"
+                    aria-label={t("wfTemplatesSearchPlaceholder")}
+                    value={wfTemplatesQuery}
+                    onChange={(e) => setWfTemplatesQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        void loadWorkflowTemplates(wfTemplatesQuery, wfTemplatesCat, false);
+                      }
+                    }}
+                    placeholder={t("wfTemplatesSearchPlaceholder")}
+                    className="w-full rounded-lg border border-ink-200 bg-white py-1.5 pl-8 pr-3 text-xs"
+                  />
                 </div>
-              )}
-              {wfTemplates.length === 0 ? (
-                <EmptyHint>{t("wfTemplatesEmpty")}</EmptyHint>
-              ) : (
-                <div className="grid gap-3 md:grid-cols-2">
-                  {wfTemplates.map((tpl) => {
-                    const isBusy = instantiatingTemplateId === tpl.template_id;
-                    return (
-                      <div
-                        key={tpl.template_id}
-                        data-testid={`wf-template-card-${tpl.template_id}`}
-                        className="flex flex-col justify-between gap-2.5 rounded-xl border border-ink-200 bg-white p-3.5"
-                      >
-                        <div className="space-y-1.5">
-                          <div className="flex items-start justify-between gap-2">
-                            <span className="font-semibold text-ink-900">{tpl.name}</span>
-                            <div className="flex shrink-0 items-center gap-1">
-                              <Badge tone="accent">{tpl.primary_category}</Badge>
-                              {tpl.version && <Badge tone="neutral">{`v${tpl.version}`}</Badge>}
-                            </div>
-                          </div>
-                          {tpl.description && (
-                            <p className="line-clamp-2 text-[11px] text-ink-600">
-                              {tpl.description}
-                            </p>
-                          )}
-                          {Array.isArray(tpl.tags) && tpl.tags.length > 0 && (
-                            <div className="flex flex-wrap gap-1">
-                              {tpl.tags.slice(0, 5).map((tag) => (
-                                <span
-                                  key={tag}
-                                  className="rounded bg-ink-100 px-1.5 py-0.5 font-mono text-[10px] text-ink-600"
-                                >
-                                  {tag}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                        <Button
-                          size="sm"
-                          data-testid={`wf-template-use-btn-${tpl.template_id}`}
-                          disabled={isBusy}
-                          onClick={() => void handleInstantiateWorkflowTemplate(tpl)}
+                <select
+                  data-testid="wf-templates-category-select"
+                  aria-label={t("wfTemplatesAllCats")}
+                  value={wfTemplatesCat}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setWfTemplatesCat(next);
+                    void loadWorkflowTemplates(wfTemplatesQuery, next, false);
+                  }}
+                  className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
+                >
+                  <option value="all">{t("wfTemplatesAllCats")}</option>
+                  {TEMPLATE_CATEGORY_TAXONOMY.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {t(g.labelKey)}
+                    </option>
+                  ))}
+                </select>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  data-testid="wf-templates-sync-btn"
+                  disabled={wfTemplatesLoading || wfTemplatesSyncing}
+                  onClick={() => void loadWorkflowTemplates(wfTemplatesQuery, wfTemplatesCat, true)}
+                >
+                  <CloudDownload
+                    className={`h-3.5 w-3.5 ${wfTemplatesSyncing ? "animate-pulse" : ""}`}
+                  />
+                  <span>
+                    {wfTemplatesSyncing
+                      ? t("ux4WfTemplatesSyncingBtn")
+                      : t("ux4WfTemplatesSyncBtn")}
+                  </span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={wfTemplatesLoading}
+                  onClick={() => void loadWorkflowTemplates(wfTemplatesQuery, wfTemplatesCat, false)}
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${wfTemplatesLoading ? "animate-spin" : ""}`} />
+                  <span>{t("v2RefreshBtn")}</span>
+                </Button>
+              </div>
+
+              <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-5 text-xs">
+                {wfTemplatesError && (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800"
+                  >
+                    {wfTemplatesError}
+                  </div>
+                )}
+                {wfTemplates.length === 0 ? (
+                  <EmptyHint>{t("wfTemplatesEmpty")}</EmptyHint>
+                ) : (
+                  <div className="grid gap-3 md:grid-cols-2">
+                    {wfTemplates.map((tpl) => {
+                      const isBusy = instantiatingTemplateId === tpl.template_id;
+                      const catKeys = resolveCategoryLabelKeys(
+                        tpl.primary_category,
+                        tpl.subcategory
+                      );
+                      const displayTitle =
+                        lang === "en" && tpl.title_en?.trim() ? tpl.title_en.trim() : tpl.name;
+                      const rawDesc = tpl.description?.trim() ?? "";
+                      const safeDesc =
+                        rawDesc && (lang === "zh" || !CJK_DETECT_RE.test(rawDesc)) ? rawDesc : "";
+                      const isPreviewOpen = Boolean(expandedTemplatePreview[tpl.template_id]);
+                      const preview = isPreviewOpen
+                        ? parseWorkflowTemplatePreview(tpl.workflow_json)
+                        : null;
+                      const bindings =
+                        Array.isArray(tpl.required_bindings) && tpl.required_bindings.length > 0
+                          ? tpl.required_bindings
+                          : preview?.inferredBindings ?? [];
+                      const rawMd = tpl.description_md?.trim() ?? "";
+                      const mdLines = rawMd
+                        ? rawMd
+                            .split(/\r?\n/)
+                            .map((l) => l.trim())
+                            .filter((l) => Boolean(l) && (lang === "zh" || !CJK_DETECT_RE.test(l)))
+                        : [];
+                      return (
+                        <div
+                          key={tpl.template_id}
+                          data-testid={`wf-template-card-${tpl.template_id}`}
+                          className="flex flex-col justify-between gap-3 rounded-xl border border-ink-200 bg-white p-3.5"
                         >
-                          <Plus className="h-3.5 w-3.5" />
-                          <span>
-                            {isBusy
-                              ? t("wfTemplatesInstantiatingBtn")
-                              : t("wfTemplatesInstantiateBtn")}
-                          </span>
-                        </Button>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
+                          <div className="space-y-2">
+                            <div className="flex items-start justify-between gap-2">
+                              <span className="font-semibold text-ink-900">{displayTitle}</span>
+                              <div className="flex shrink-0 flex-wrap items-center gap-1">
+                                <Badge tone="accent">{t(catKeys.primaryKey)}</Badge>
+                                {tpl.version && <Badge tone="neutral">{`v${tpl.version}`}</Badge>}
+                              </div>
+                            </div>
+                            {safeDesc && (
+                              <p className="line-clamp-2 text-[11px] leading-relaxed text-ink-600">
+                                {safeDesc}
+                              </p>
+                            )}
+                            {Array.isArray(tpl.tags) && tpl.tags.length > 0 && (
+                              <div className="flex flex-wrap gap-1">
+                                {tpl.tags.slice(0, 5).map((tag) => (
+                                  <span
+                                    key={tag}
+                                    className="rounded-full bg-ink-100 px-2 py-0.5 font-mono text-[10px] text-ink-600"
+                                  >
+                                    {tag}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+
+                            {isPreviewOpen && preview && (
+                              <div
+                                data-testid={`wf-template-preview-panel-${tpl.template_id}`}
+                                className="space-y-2.5 rounded-xl border border-ink-200 bg-ink-50/70 p-3 text-[11px]"
+                              >
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-semibold text-ink-700">
+                                    {`${t("ux4WfTemplatesTriggerLabel")}:`}
+                                  </span>
+                                  <Badge tone="accent">
+                                    {t(getNodeMeta(preview.triggerKind).labelKey)}
+                                  </Badge>
+                                </div>
+
+                                {preview.steps.length > 0 && (
+                                  <div className="space-y-1">
+                                    <div className="font-semibold text-ink-700">
+                                      {t("ux4WfTemplatesStepsLabel", {
+                                        count: preview.steps.length,
+                                      })}
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-1">
+                                      {preview.steps.map((step, sIdx) => {
+                                        const stepTitle =
+                                          lang === "en" && CJK_DETECT_RE.test(step.label)
+                                            ? t(getNodeMeta(step.kind).labelKey)
+                                            : step.label;
+                                        return (
+                                          <div
+                                            key={`${tpl.template_id}-${step.node_id}`}
+                                            className="inline-flex items-center gap-1"
+                                          >
+                                            <span className="rounded-md border border-ink-200 bg-white px-2 py-0.5 text-[10px] font-medium text-ink-800">
+                                              {`${sIdx + 1}. ${stepTitle}`}
+                                            </span>
+                                            {sIdx < preview.steps.length - 1 && (
+                                              <ArrowRight className="h-3 w-3 text-ink-400" />
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+
+                                {mdLines.length > 0 && (
+                                  <div className="space-y-1 border-t border-ink-200/70 pt-2 text-[11px] text-ink-600">
+                                    {mdLines.map((line, idx) => (
+                                      <p key={`tpl-md-${idx}`} className="leading-relaxed">
+                                        {line.replace(/^#+\s*/, "").replace(/\*\*/g, "").replace(/`/g, "")}
+                                      </p>
+                                    ))}
+                                  </div>
+                                )}
+
+                                <div className="space-y-1 border-t border-ink-200/70 pt-2">
+                                  <div className="font-semibold text-ink-700">
+                                    {t("ux4WfTemplatesBindingsLabel")}
+                                  </div>
+                                  {bindings.length > 0 ? (
+                                    <div className="flex flex-wrap gap-1">
+                                      {bindings.map((b) => (
+                                        <span
+                                          key={b}
+                                          className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 font-mono text-[10px] text-amber-900"
+                                        >
+                                          {b}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  ) : (
+                                    <p className="text-[10px] text-ink-500">
+                                      {t("ux4WfTemplatesNoBindingsHint")}
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 border-t border-ink-100 pt-2.5">
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              data-testid={`wf-template-preview-btn-${tpl.template_id}`}
+                              aria-expanded={isPreviewOpen}
+                              onClick={() =>
+                                setExpandedTemplatePreview((prev) => ({
+                                  ...prev,
+                                  [tpl.template_id]: !prev[tpl.template_id],
+                                }))
+                              }
+                              className="flex-1 justify-center"
+                            >
+                              {isPreviewOpen ? (
+                                <ChevronUp className="h-3.5 w-3.5" />
+                              ) : (
+                                <ChevronDown className="h-3.5 w-3.5" />
+                              )}
+                              <span>
+                                {isPreviewOpen
+                                  ? t("ux4WfTemplatesHidePreviewBtn")
+                                  : t("ux4WfTemplatesPreviewBtn")}
+                              </span>
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              data-testid={`wf-template-use-btn-${tpl.template_id}`}
+                              disabled={isBusy}
+                              onClick={() => void handleInstantiateWorkflowTemplate(tpl)}
+                              className="flex-1 justify-center"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              <span>
+                                {isBusy
+                                  ? t("wfTemplatesInstantiatingBtn")
+                                  : t("wfTemplatesInstantiateBtn")}
+                              </span>
+                            </Button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Deploy workflow-runner Modal */}
       {runnerModalOpen && (
