@@ -204,6 +204,41 @@ pub struct TemplateInstallTask {
     pub updated_at: String,
 }
 
+/// Flexible deserializer accepting `Vec<String>`, JSON-encoded array strings (`"[\"a\"]"`),
+/// comma-separated strings (`"a, b"` / `""`), or `null`/missing keys as `Vec<String>`.
+fn deserialize_string_or_vec_string<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrVec {
+        Vec(Vec<String>),
+        Str(String),
+        Null,
+    }
+    match Option::<StringOrVec>::deserialize(deserializer)? {
+        None | Some(StringOrVec::Null) => Ok(Vec::new()),
+        Some(StringOrVec::Vec(v)) => Ok(v),
+        Some(StringOrVec::Str(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(Vec::new());
+            }
+            if trimmed.starts_with('[')
+                && let Ok(parsed) = serde_json::from_str::<Vec<String>>(trimmed)
+            {
+                return Ok(parsed);
+            }
+            Ok(trimmed
+                .split(',')
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect())
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct SkillCatalogItem {
     pub id: String,
@@ -223,7 +258,7 @@ pub struct SkillCatalogItem {
     pub install_cmd: String,
     #[serde(default)]
     pub skill_markdown: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
     pub compatible_agents: Vec<String>,
     #[serde(default)]
     pub content_sha256: String,
@@ -231,15 +266,15 @@ pub struct SkillCatalogItem {
     pub lifecycle_state: String,
     #[serde(default)]
     pub can_publish: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
     pub tags: Vec<String>,
     #[serde(default)]
     pub license: String,
     #[serde(default)]
     pub version: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
     pub required_env_keys: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
     pub default_args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_manifest_json: Option<String>,
@@ -913,7 +948,7 @@ pub struct McpPlatformCatalogItem {
     pub container_image: Option<String>,
     /// `"oauth2_pkce"` | `"bearer_token"` | `"api_key"` | `"app_credentials"`
     pub auth_kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub category: String,
@@ -921,11 +956,11 @@ pub struct McpPlatformCatalogItem {
     pub oauth_authorize_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_token_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
     pub oauth_scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_client_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
     pub container_env_keys: Vec<String>,
     #[serde(default)]
     pub status: String,
@@ -1858,7 +1893,7 @@ pub struct TaxonomySubcategorySpec {
 pub struct TaxonomyTagSpec {
     pub id: String,
     pub label_zh: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
     pub synonyms: Vec<String>,
     #[serde(default = "default_true_bool")]
     pub enabled: bool,
@@ -1886,7 +1921,7 @@ pub struct WorkflowTemplateItem {
     pub subcategory: String,
     #[serde(default)]
     pub description: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
     pub tags: Vec<String>,
     #[serde(default)]
     pub version: String,
@@ -2425,5 +2460,50 @@ mod tests {
         let rb_round: SkillRollbackReq =
             serde_json::from_str(&serde_json::to_string(&rb_req).unwrap()).unwrap();
         assert_eq!(rb_round, rb_req);
+    }
+
+    #[test]
+    fn skill_catalog_item_accepts_string_csv_json_array_or_null_for_vec_fields() {
+        let base = serde_json::json!({
+            "id": "sk_live_csv",
+            "slug": "live-csv",
+            "name": "Live CSV Tags",
+            "kind": "skill_md",
+            "source_tier": "official_curated",
+            "category_id": "ai-agents",
+            "category_name": "AI",
+            "publisher": "wpmmcc",
+            "url": "https://wpmmcc.dev",
+            "description": "test",
+            "install_cmd": "",
+            "tags": "",
+            "compatible_agents": "claude-code, cursor",
+            "required_env_keys": "[\"GITHUB_TOKEN\"]",
+            "default_args": null
+        });
+        let parsed: SkillCatalogItem = serde_json::from_value(base).unwrap();
+        assert!(parsed.tags.is_empty());
+        assert_eq!(parsed.compatible_agents, vec!["claude-code", "cursor"]);
+        assert_eq!(parsed.required_env_keys, vec!["GITHUB_TOKEN"]);
+        assert!(parsed.default_args.is_empty());
+
+        let with_csv: SkillCatalogItem = serde_json::from_value(serde_json::json!({
+            "id": "sk_live_csv2",
+            "slug": "live-csv2",
+            "name": "Live CSV Tags 2",
+            "kind": "mcp_stdio",
+            "source_tier": "official_curated",
+            "category_id": "ai-agents",
+            "category_name": "AI",
+            "publisher": "wpmmcc",
+            "url": "https://wpmmcc.dev",
+            "description": "test",
+            "install_cmd": "npx server",
+            "tags": "mcp, git, devops",
+            "required_env_keys": ["API_KEY"]
+        }))
+        .unwrap();
+        assert_eq!(with_csv.tags, vec!["mcp", "git", "devops"]);
+        assert_eq!(with_csv.required_env_keys, vec!["API_KEY"]);
     }
 }
