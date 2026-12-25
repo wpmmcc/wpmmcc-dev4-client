@@ -274,6 +274,7 @@ fn env_setting(env: &BTreeMap<String, String>, key: &str) -> Option<String> {
     env.get(key)
         .cloned()
         .or_else(|| std::env::var(key).ok())
+        .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
 }
 
@@ -289,15 +290,29 @@ async fn run_engine_lines(
     seconds: u64,
 ) -> Result<Vec<String>, EnvError> {
     let mut cmd = tokio::process::Command::new(bin);
-    for key in super::process_mgr::inherited_internal_env_keys_to_strip() {
-        cmd.env_remove(key);
+    if engine == "docker" {
+        // Fail closed when DOCKER_HOST is explicitly set to a non-local endpoint (e.g. tcp://),
+        // and preserve/re-inject verified local unix:/// or npipe:// endpoints (e.g. Colima under
+        // isolated HOME) while stripping unverified DOCKER_CONTEXT / TLS override variables.
+        if env_setting(env, "DOCKER_HOST").is_some()
+            && super::process_mgr::resolve_verified_local_docker_host(env).is_none()
+        {
+            return Err(EnvError::Exec(
+                "docker: 无法确认是本机引擎，拒绝非本地 DOCKER_HOST".to_string(),
+            ));
+        }
+        super::process_mgr::sanitize_local_docker_child_env(&mut cmd, env);
+    } else {
+        for key in super::process_mgr::inherited_internal_env_keys_to_strip() {
+            cmd.env_remove(key);
+        }
+        cmd.envs(env);
     }
     let op = args.first().copied().unwrap_or("");
     let sub = args.get(1).copied().unwrap_or("");
     let out = tokio::time::timeout(
         Duration::from_secs(seconds),
         cmd.args(args)
-            .envs(env)
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .output(),
@@ -325,25 +340,26 @@ pub(crate) async fn verify_local_docker_endpoint(
     bin: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<(), EnvError> {
-    let local = if let (None, Some(host)) = (
-        env_setting(env, "DOCKER_CONTEXT"),
-        env_setting(env, "DOCKER_HOST"),
-    ) {
-        is_local_socket_uri(&host)
-    } else {
-        let context = env_setting(env, "DOCKER_CONTEXT");
-        let mut args = vec![
-            "context",
-            "inspect",
-            "--format",
-            "{{.Endpoints.docker.Host}}",
-        ];
-        if let Some(name) = context.as_deref() {
-            args.extend(["--", name]);
+    if let Some(host) = env_setting(env, "DOCKER_HOST") {
+        if is_local_socket_uri(&host) && !host.chars().any(char::is_control) {
+            return Ok(());
         }
-        let endpoints = run_engine_lines("docker", bin, env, &args, 10).await?;
-        matches!(endpoints.as_slice(), [uri] if is_local_socket_uri(uri))
-    };
+        return Err(EnvError::Exec(
+            "docker: 无法确认是本机引擎，拒绝清理".to_string(),
+        ));
+    }
+    let context = env_setting(env, "DOCKER_CONTEXT");
+    let mut args = vec![
+        "context",
+        "inspect",
+        "--format",
+        "{{.Endpoints.docker.Host}}",
+    ];
+    if let Some(name) = context.as_deref() {
+        args.extend(["--", name]);
+    }
+    let endpoints = run_engine_lines("docker", bin, env, &args, 10).await?;
+    let local = matches!(endpoints.as_slice(), [uri] if is_local_socket_uri(uri));
     if !local {
         return Err(EnvError::Exec(
             "docker: 无法确认是本机引擎，拒绝清理".to_string(),
@@ -761,6 +777,105 @@ exit 0
             .await
             .expect_err("remote DOCKER_HOST prune must fail closed");
         assert!(remote_err.to_string().contains("本机引擎"), "err={remote_err}");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn run_engine_lines_preserves_verified_local_docker_host_and_rejects_remote_tcp() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-cleanup-local-dh-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let env_log = dir.join("docker-env.log");
+
+        let docker_bin = bin.join("docker");
+        fs::write(
+            &docker_bin,
+            format!(
+                r#"#!/bin/sh
+echo "DH=${{DOCKER_HOST:-UNSET}}|DC=${{DOCKER_CONTEXT:-UNSET}}|ARGS=$*" >> "{}"
+if [ "$1" = "version" ]; then
+  echo "DH=${{DOCKER_HOST:-UNSET}}|DC=${{DOCKER_CONTEXT:-UNSET}}"
+  exit 0
+fi
+if [ "$1" = "image" ] && [ "$2" = "ls" ]; then
+  if [ "$DOCKER_HOST" != "unix:///tmp/colima-b03.sock" ]; then
+    echo "missing local DOCKER_HOST" >&2
+    exit 1
+  fi
+  echo '{{"Repository":"nginx","Tag":"alpine","ID":"sha256:aaaa","Size":"40MB","CreatedSince":"1 day ago"}}'
+  exit 0
+fi
+if [ "$1" = "container" ] || [ "$1" = "volume" ]; then
+  if [ "$DOCKER_HOST" != "unix:///tmp/colima-b03.sock" ]; then
+    echo "missing local DOCKER_HOST" >&2
+    exit 1
+  fi
+  exit 0
+fi
+exit 0
+"#,
+                env_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&docker_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut local_env = BTreeMap::new();
+        local_env.insert("PATH".to_string(), bin.to_string_lossy().to_string());
+        local_env.insert(
+            "DOCKER_HOST".to_string(),
+            "unix:///tmp/colima-b03.sock".to_string(),
+        );
+        local_env.insert("DOCKER_CONTEXT".to_string(), "remote-unverified".to_string());
+
+        let lines = run_engine_lines("docker", &docker_bin, &local_env, &["version"], 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            lines,
+            vec!["DH=unix:///tmp/colima-b03.sock|DC=UNSET".to_string()]
+        );
+
+        let listed = list_docker_images_with_env(&[], &local_env).await;
+        assert!(listed.engine_reachable, "summary={}", listed.summary);
+        assert_eq!(listed.images.len(), 1);
+
+        let ctx = EnvContext {
+            project_id: "proj_colima".into(),
+            project_root: dir.clone(),
+            scoped_env: local_env.clone(),
+            allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
+        };
+        let plans = ComposeCleanup::plan(&ctx, false).await.unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].engine, "docker");
+
+        let before_remote = fs::read_to_string(&env_log).unwrap();
+        let mut remote_env = local_env;
+        remote_env.insert(
+            "DOCKER_HOST".to_string(),
+            "tcp://10.0.0.5:2376".to_string(),
+        );
+        let remote_err = run_engine_lines("docker", &docker_bin, &remote_env, &["version"], 10)
+            .await
+            .expect_err("remote tcp:// DOCKER_HOST must be rejected fail-closed");
+        assert!(remote_err.to_string().contains("本机引擎"), "err={remote_err}");
+        assert_eq!(
+            fs::read_to_string(&env_log).unwrap(),
+            before_remote,
+            "docker binary must not even be spawned for rejected remote DOCKER_HOST"
+        );
+
+        let remote_listed = list_docker_images_with_env(&[], &remote_env).await;
+        assert!(!remote_listed.engine_reachable);
 
         let _ = fs::remove_dir_all(dir);
     }

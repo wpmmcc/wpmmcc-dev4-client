@@ -33,6 +33,7 @@ export interface PendingL3Action {
   danger?: boolean;
   targetProjectDir: string | null;
   sessionSeq: number;
+  requestId?: string;
   onConfirm: () => Promise<void>;
 }
 
@@ -645,7 +646,15 @@ export function createWorkspaceSafetyController(
     try {
       const items = await bridge.listPendingL3CliRequests();
       if (!mounted || seq !== cliL3Seq) return;
-      updateState({ pendingCliL3Reqs: items });
+      updateState((prev) => ({
+        ...prev,
+        pendingCliL3Reqs: items,
+        pendingL3:
+          prev.pendingL3?.requestId &&
+          !items.some((item) => item.request_id === prev.pendingL3?.requestId)
+            ? null
+            : prev.pendingL3,
+      }));
     } catch (err) {
       if (!mounted || seq !== cliL3Seq) return;
       updateState({
@@ -774,6 +783,7 @@ export function createWorkspaceSafetyController(
         danger: true,
         targetProjectDir: null,
         sessionSeq: sessSeq,
+        requestId: req.request_id,
         onConfirm: async () => {
           if (!mounted || sessSeq !== projectSessionSeq) return;
           updateState({ pendingCliL3Error: null });

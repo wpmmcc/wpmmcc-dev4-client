@@ -119,7 +119,7 @@ export default function CliView({ projectDir = "" }: { projectDir?: string }) {
         <PanelHeader
           title={t("v2CliRunnerTitle")}
           desc={t("v2CliRunnerDesc")}
-          action={<Badge tone="good">MCP v2.1 · 11 stdio tools · 0 L3</Badge>}
+          action={<Badge tone="good">MCP v2.2 · 20 stdio tools · 0 L3</Badge>}
         />
         <div className="space-y-3 px-4 py-4">
           <div className="flex flex-wrap gap-2">

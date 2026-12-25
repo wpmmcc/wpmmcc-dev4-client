@@ -2069,6 +2069,12 @@ impl CommandBus {
                 .map(|plans| plans.into_iter().map(|p| p.plan_id).collect())
                 .unwrap_or_default();
             let mut store = self.load_workspace_partition(&id)?;
+            let revoked_project_ids: BTreeSet<String> = store
+                .projects
+                .iter()
+                .map(|p| p.envelope.asset_id.clone())
+                .filter(|pid| !pid.trim().is_empty())
+                .collect();
             let key = reg.org_pubkeys.get(&id).cloned();
             let mut failed = if scope_valid(&store, &order, &reg.device_id) {
                 let mut errs = self.prepare_compose_handoff(&root, &mut store, &order, &reg.device_id, key.as_deref()).await;
@@ -2144,6 +2150,21 @@ impl CommandBus {
                 }
             }
             if failed.is_empty() {
+                for pid in &revoked_project_ids {
+                    let _ = self.index.remove_project(pid);
+                }
+                let ws_projects_root = root.join("projects");
+                let canon_ws_projects =
+                    fs::canonicalize(&ws_projects_root).unwrap_or(ws_projects_root);
+                if let Ok(indexed) = self.index.list_projects() {
+                    for proj in indexed {
+                        let p_path = PathBuf::from(&proj.root_path);
+                        let canon_p = fs::canonicalize(&p_path).unwrap_or(p_path);
+                        if canon_p.starts_with(&canon_ws_projects) {
+                            let _ = self.index.remove_project(&proj.project_id);
+                        }
+                    }
+                }
                 let secrets = self.effective_secrets();
                 let mut vault_purge_failed = false;
                 for ns in [
@@ -2285,12 +2306,20 @@ async fn upload_handoff_and_store_receipt(
         files_b64.insert(rel_path.clone(), B64.encode(&bytes));
     }
 
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    else {
+    let lower = org_url.trim().to_ascii_lowercase();
+    let is_loopback = lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("https://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://[::1]");
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .redirect(reqwest::redirect::Policy::none());
+    if is_loopback {
+        builder = builder.no_proxy();
+    }
+    let Ok(client) = builder.build() else {
         return false;
     };
     let endpoint = format!(
@@ -2350,7 +2379,9 @@ async fn send_receipt(url: &str, device: &str, order: &FadeRevocationOrder) -> b
     let is_loopback = lower.starts_with("http://127.0.0.1")
         || lower.starts_with("https://127.0.0.1")
         || lower.starts_with("http://localhost")
-        || lower.starts_with("https://localhost");
+        || lower.starts_with("https://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://[::1]");
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .redirect(reqwest::redirect::Policy::none());

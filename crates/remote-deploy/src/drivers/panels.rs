@@ -154,7 +154,7 @@ fn attach_panel_auth(
     })
 }
 
-async fn send_panel_request(
+async fn send_panel_request_inner(
     kind: PanelKind,
     client: &Client,
     method: Method,
@@ -162,7 +162,8 @@ async fn send_panel_request(
     body: Option<Value>,
     token: &str,
     auth: &ResolvedTargetAuth,
-) -> Result<Value, RemoteDeployError> {
+    allow_not_found: bool,
+) -> Result<Option<Value>, RemoteDeployError> {
     let mut rb = client.request(method, url);
     rb = attach_panel_auth(kind, rb, token)?;
     if kind == PanelKind::BtAaPanel {
@@ -208,6 +209,9 @@ async fn send_panel_request(
             status
         )));
     }
+    if allow_not_found && status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     if !status.is_success() {
         return Err(RemoteDeployError::ExecutionFailed(format!(
             "{} HTTP {}: {scrubbed}",
@@ -216,9 +220,229 @@ async fn send_panel_request(
         )));
     }
     if scrubbed.trim().is_empty() {
-        return Ok(json!({ "ok": true }));
+        return Ok(Some(json!({ "ok": true })));
     }
-    Ok(serde_json::from_str(&scrubbed).unwrap_or_else(|_| json!({ "raw": scrubbed })))
+    Ok(Some(
+        serde_json::from_str(&scrubbed).unwrap_or_else(|_| json!({ "raw": scrubbed })),
+    ))
+}
+
+async fn send_panel_request(
+    kind: PanelKind,
+    client: &Client,
+    method: Method,
+    url: &str,
+    body: Option<Value>,
+    token: &str,
+    auth: &ResolvedTargetAuth,
+) -> Result<Value, RemoteDeployError> {
+    send_panel_request_inner(kind, client, method, url, body, token, auth, false)
+        .await?
+        .ok_or_else(|| {
+            RemoteDeployError::ExecutionFailed(format!("{} 返回空响应", kind.id()))
+        })
+}
+
+/// Fail-closed evaluator for 1Panel v2 compose stack inspection/search responses.
+pub(crate) fn evaluate_1panel_compose_health(
+    stack_name: &str,
+    payload: &Value,
+) -> HealthVerification {
+    let excerpt = vec![payload.to_string()];
+    if let Some(code) = payload.get("code").and_then(Value::as_i64)
+        && code != 200
+        && code != 0
+    {
+        return HealthVerification {
+            healthy: false,
+            message: format!("1Panel 返回异常状态码 code={code}"),
+            log_excerpt: excerpt,
+        };
+    }
+    if payload.get("ok").and_then(Value::as_bool) == Some(false)
+        || payload.get("healthy").and_then(Value::as_bool) == Some(false)
+    {
+        return HealthVerification {
+            healthy: false,
+            message: format!("1Panel 栈 `{stack_name}` 返回不健康状态"),
+            log_excerpt: excerpt,
+        };
+    }
+
+    let data = payload.get("data").unwrap_or(payload);
+    if data.is_null() {
+        return HealthVerification {
+            healthy: false,
+            message: format!("1Panel 栈 `{stack_name}` 状态响应为空"),
+            log_excerpt: excerpt,
+        };
+    }
+    if data.get("healthy").and_then(Value::as_bool) == Some(false) {
+        return HealthVerification {
+            healthy: false,
+            message: format!("1Panel 栈 `{stack_name}` 标记为 unhealthy"),
+            log_excerpt: excerpt,
+        };
+    }
+
+    let stack_obj = if let Some(items) = data
+        .get("items")
+        .or_else(|| payload.get("items"))
+        .and_then(Value::as_array)
+    {
+        let Some(matched) = items
+            .iter()
+            .find(|item| item.get("name").and_then(Value::as_str) == Some(stack_name))
+        else {
+            return HealthVerification {
+                healthy: false,
+                message: format!("未在 1Panel 编排列表中找到栈 `{stack_name}`"),
+                log_excerpt: excerpt,
+            };
+        };
+        matched
+    } else if data.is_object() {
+        if let Some(name) = data.get("name").and_then(Value::as_str)
+            && name != stack_name
+        {
+            return HealthVerification {
+                healthy: false,
+                message: format!("1Panel 返回栈名 `{name}` 与目标 `{stack_name}` 不匹配"),
+                log_excerpt: excerpt,
+            };
+        }
+        data
+    } else {
+        return HealthVerification {
+            healthy: false,
+            message: format!("1Panel 栈 `{stack_name}` 响应格式非法"),
+            log_excerpt: excerpt,
+        };
+    };
+
+    let mut saw_positive_signal = false;
+    let mut problems: Vec<String> = Vec::new();
+
+    match stack_obj.get("healthy").and_then(Value::as_bool) {
+        Some(false) => problems.push("stack healthy=false".into()),
+        Some(true) => saw_positive_signal = true,
+        None => {}
+    }
+
+    let total_containers = stack_obj
+        .get("containerNumber")
+        .or_else(|| stack_obj.get("container_number"))
+        .and_then(Value::as_u64);
+    let running_containers = stack_obj
+        .get("runningCount")
+        .or_else(|| stack_obj.get("running_count"))
+        .and_then(Value::as_u64);
+    if total_containers == Some(0) {
+        problems.push("containerNumber=0".into());
+    }
+    if let Some(running) = running_containers {
+        if running == 0 {
+            problems.push("runningCount=0".into());
+        } else if let Some(total) = total_containers
+            && running < total
+        {
+            problems.push(format!("runningCount={running} < containerNumber={total}"));
+        } else {
+            saw_positive_signal = true;
+        }
+    }
+
+    if let Some(containers) = stack_obj.get("containers").and_then(Value::as_array) {
+        if containers.is_empty() {
+            problems.push("containers 为空".into());
+        } else {
+            for c in containers {
+                let cname = c
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("container");
+                if c.get("healthy").and_then(Value::as_bool) == Some(false) {
+                    problems.push(format!("{cname}: healthy=false"));
+                }
+                if let Some(health) = c.get("health").and_then(Value::as_str) {
+                    let hl = health.trim().to_ascii_lowercase();
+                    if matches!(hl.as_str(), "unhealthy" | "failed" | "error" | "starting") {
+                        problems.push(format!("{cname}: health={health}"));
+                    } else if hl == "healthy" {
+                        saw_positive_signal = true;
+                    }
+                }
+                if let Some(state) = c.get("state").and_then(Value::as_str) {
+                    let sl = state.trim().to_ascii_lowercase();
+                    if sl != "running" {
+                        problems.push(format!("{cname}: state={state}"));
+                    } else {
+                        saw_positive_signal = true;
+                    }
+                }
+                if let Some(status) = c.get("status").and_then(Value::as_str) {
+                    let sl = status.trim().to_ascii_lowercase();
+                    if sl.contains("unhealthy")
+                        || sl.contains("exited")
+                        || sl.contains("dead")
+                        || sl.contains("restarting")
+                        || sl.contains("failed")
+                        || sl.contains("created")
+                        || sl.contains("paused")
+                    {
+                        problems.push(format!("{cname}: status={status}"));
+                    } else if sl.starts_with("up") || sl == "running" || sl == "healthy" {
+                        saw_positive_signal = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(status) = stack_obj
+        .get("status")
+        .or_else(|| stack_obj.get("state"))
+        .and_then(Value::as_str)
+    {
+        let sl = status.trim().to_ascii_lowercase();
+        if sl.contains("unhealthy")
+            || sl.contains("exited")
+            || sl.contains("dead")
+            || sl.contains("stopped")
+            || sl.contains("failed")
+            || sl.contains("error")
+            || sl.contains("restarting")
+            || sl.contains("partial")
+            || sl == "down"
+            || sl == "not_found"
+        {
+            problems.push(format!("stack status={status}"));
+        } else if matches!(sl.as_str(), "running" | "healthy" | "up" | "ok" | "active")
+            || sl.starts_with("up ")
+        {
+            saw_positive_signal = true;
+        }
+    }
+
+    if !problems.is_empty() {
+        return HealthVerification {
+            healthy: false,
+            message: format!("1Panel 栈 `{stack_name}` 健康检查失败: {}", problems.join("; ")),
+            log_excerpt: excerpt,
+        };
+    }
+    if !saw_positive_signal {
+        return HealthVerification {
+            healthy: false,
+            message: format!("1Panel 栈 `{stack_name}` 未返回明确的运行/健康状态"),
+            log_excerpt: excerpt,
+        };
+    }
+    HealthVerification {
+        healthy: true,
+        message: format!("1Panel 栈 `{stack_name}` 容器运行与健康状态已确认"),
+        log_excerpt: vec![],
+    }
 }
 
 #[async_trait]
@@ -288,12 +512,22 @@ impl RemoteTargetDriver for PanelConnectorDriver {
         let (base, tls_insecure, token, endpoint_id) = panel_base_and_token(ctx.target, ctx.auth)?;
         let client = build_http_client(tls_insecure)?;
         let stack_name = format!("wpmmcc-{}", slice.deploy_slug);
-        let compose_yaml = slice.compose_yaml.clone().unwrap_or_else(|| {
-            format!(
-                "services:\n  {}:\n    image: alpine:3.20\n",
-                slice.binding.service_id
-            )
-        });
+        let compose_yaml = if self.kind == PanelKind::CaddyAdmin {
+            slice.compose_yaml.clone().unwrap_or_default()
+        } else {
+            slice
+                .compose_yaml
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| {
+                    RemoteDeployError::InvalidParam(format!(
+                        "面板连接器 `{}` 缺少有效的 Compose 内容，拒绝下发空编排或占位镜像",
+                        self.driver_id()
+                    ))
+                })?
+        };
         let env_list: Vec<Value> = slice
             .sharded_env
             .iter()
@@ -479,12 +713,61 @@ impl RemoteTargetDriver for PanelConnectorDriver {
     async fn verify_health(
         &self,
         ctx: &DriverContext<'_>,
-        _slice: &NodeDeploySlice,
+        slice: &NodeDeploySlice,
     ) -> Result<HealthVerification, RemoteDeployError> {
+        if self.kind == PanelKind::OnePanelV2 {
+            let (base, tls_insecure, token, _) = panel_base_and_token(ctx.target, ctx.auth)?;
+            let client = build_http_client(tls_insecure)?;
+            let stack_name = format!("wpmmcc-{}", slice.deploy_slug);
+            let search_body = json!({
+                "name": stack_name,
+                "info": stack_name,
+                "service": slice.binding.service_id,
+                "release_id": slice.release_id,
+                "page": 1,
+                "pageSize": 20,
+            });
+            let payload = match send_panel_request_inner(
+                self.kind,
+                &client,
+                Method::POST,
+                &format!("{base}/api/v2/containers/compose/search"),
+                Some(search_body),
+                token,
+                ctx.auth,
+                true,
+            )
+            .await?
+            {
+                Some(val) => val,
+                None => {
+                    send_panel_request(
+                        self.kind,
+                        &client,
+                        Method::POST,
+                        &format!("{base}/api/v2/containers/compose/inspect"),
+                        Some(json!({
+                            "name": stack_name,
+                            "service": slice.binding.service_id,
+                            "release_id": slice.release_id,
+                        })),
+                        token,
+                        ctx.auth,
+                    )
+                    .await?
+                }
+            };
+            return Ok(evaluate_1panel_compose_health(&stack_name, &payload));
+        }
+
         let probe = self.probe_readonly(ctx).await?;
         Ok(HealthVerification {
             healthy: probe.reachable,
-            message: format!("面板 `{}` 在线且状态已确认", self.driver_id()),
+            message: format!(
+                "面板 `{}` 在线且栈 `wpmmcc-{}` 状态已确认",
+                self.driver_id(),
+                slice.deploy_slug
+            ),
             log_excerpt: vec![],
         })
     }
@@ -550,6 +833,20 @@ impl RemoteTargetDriver for PanelConnectorDriver {
         slice: &NodeDeploySlice,
         to_release: Option<&str>,
     ) -> Result<DeployApplyResult, RemoteDeployError> {
+        if self.kind != PanelKind::CaddyAdmin {
+            let valid_compose = slice
+                .compose_yaml
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if valid_compose.is_none() {
+                return Err(RemoteDeployError::InvalidParam(format!(
+                    "面板连接器 `{}` 回滚失败：缺少目标版本 `{}` 的有效 Compose 快照（拒绝降级为占位镜像）",
+                    self.driver_id(),
+                    to_release.unwrap_or(&slice.release_id)
+                )));
+            }
+        }
         let mut res = self.apply_deploy(ctx, slice).await?;
         if let Some(v) = to_release {
             res.release_id = v.to_string();
@@ -800,5 +1097,262 @@ mod tests {
         };
         let bt_err = bt_drv.apply_deploy(&bt_ctx, &slice).await.unwrap_err();
         assert!(matches!(bt_err, RemoteDeployError::PanelIpWhitelistBlocked(_)));
+    }
+
+    #[tokio::test]
+    async fn onepanel_verify_health_inspects_stack_and_fails_closed() {
+        use axum::response::IntoResponse;
+
+        #[derive(Clone)]
+        struct HealthMockState {
+            mode: Arc<Mutex<&'static str>>,
+            search_hits: Arc<Mutex<u32>>,
+            inspect_hits: Arc<Mutex<u32>>,
+        }
+
+        let state = HealthMockState {
+            mode: Arc::new(Mutex::new("healthy")),
+            search_hits: Arc::new(Mutex::new(0)),
+            inspect_hits: Arc::new(Mutex::new(0)),
+        };
+
+        let app = Router::new()
+            .route(
+                "/api/v2/containers/compose/search",
+                post(|State(s): State<HealthMockState>, headers: HeaderMap| async move {
+                    if !headers.contains_key("1panel-token") {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    *s.search_hits.lock().unwrap() += 1;
+                    match *s.mode.lock().unwrap() {
+                        "healthy" => (
+                            StatusCode::OK,
+                            r#"{"code":200,"data":{"total":1,"items":[{"name":"wpmmcc-health-demo","containerNumber":1,"runningCount":1,"containers":[{"name":"web","state":"running","status":"Up 4 seconds (healthy)"}]}]}}"#,
+                        )
+                            .into_response(),
+                        "exited" => (
+                            StatusCode::OK,
+                            r#"{"code":200,"data":{"total":1,"items":[{"name":"wpmmcc-health-demo","containerNumber":1,"runningCount":0,"containers":[{"name":"web","state":"exited","status":"Exited (1) 2 seconds ago"}]}]}}"#,
+                        )
+                            .into_response(),
+                        "unhealthy_status" => (
+                            StatusCode::OK,
+                            r#"{"code":200,"data":{"total":1,"items":[{"name":"wpmmcc-health-demo","containerNumber":1,"runningCount":1,"containers":[{"name":"web","state":"running","status":"Up 4 seconds (unhealthy)"}]}]}}"#,
+                        )
+                            .into_response(),
+                        "missing_stack" => (
+                            StatusCode::OK,
+                            r#"{"code":200,"data":{"total":0,"items":[]}}"#,
+                        )
+                            .into_response(),
+                        "fallback_inspect" => StatusCode::NOT_FOUND.into_response(),
+                        "server_error" => (StatusCode::INTERNAL_SERVER_ERROR, r#"{"error":"boom"}"#).into_response(),
+                        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/containers/compose/inspect",
+                post(|State(s): State<HealthMockState>, headers: HeaderMap| async move {
+                    if !headers.contains_key("1panel-token") {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    *s.inspect_hits.lock().unwrap() += 1;
+                    (
+                        StatusCode::OK,
+                        r#"{"code":200,"data":{"name":"wpmmcc-health-demo","status":"running","healthy":true,"runningCount":1,"containerNumber":1}}"#,
+                    )
+                        .into_response()
+                }),
+            )
+            .with_state(state.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let proj = WpmmccProject {
+            schema_version: "1.0".into(),
+            project_id: "proj_h".into(),
+            slug: "health-demo".into(),
+            name: "Health Demo".into(),
+            profile: ProjectProfile::Web,
+            mode: wpmmcc_protocol::ProjectMode::DevLocal,
+            governance_level: "soft".into(),
+            created_at: "2026-12-07T00:00:00Z".into(),
+            spec_frozen: false,
+            code_baseline: None,
+        };
+        let tgt = StoredRemoteTarget {
+            target_id: "t1".into(),
+            display_name: "1Panel Health Mock".into(),
+            env_tier: "staging".into(),
+            connection_kind: "panel_1panel_v2".into(),
+            host: "127.0.0.1".into(),
+            mesh_ip: None,
+            port: addr.port(),
+            os: Some("linux".into()),
+            arch: Some("amd64".into()),
+            capabilities: vec![],
+            labels: vec![],
+            public_port_map: Default::default(),
+            ssh_config: None,
+            panel_config: Some(crate::config::StoredPanelConfig {
+                api_base: format!("http://127.0.0.1:{}", addr.port()),
+                tls_insecure: false,
+                endpoint_id: None,
+                api_token_ref: None,
+            }),
+        };
+        let auth = ResolvedTargetAuth {
+            ssh_privkey: None,
+            ssh_passphrase: None,
+            ssh_password: None,
+            panel_api_token: Some("1p-health-key".into()),
+        };
+        let drv = PanelConnectorDriver {
+            kind: PanelKind::OnePanelV2,
+        };
+        let slice = NodeDeploySlice {
+            release_id: "v1.0.0-abc123".into(),
+            deploy_slug: "health-demo".into(),
+            binding: RemoteServiceBindingDto {
+                service_id: "web".into(),
+                target_id: "t1".into(),
+                runtime_mode: "panel_managed".into(),
+                panel_driver: Some("panel_1panel_v2".into()),
+                domain: None,
+                public_route: None,
+                tls_mode: None,
+                expose_policy: "public_tls".into(),
+                depends_on: vec![],
+                cross_node_env_map: Default::default(),
+            },
+            service_spec: None,
+            bundle_dir: std::path::PathBuf::from("."),
+            compose_yaml: Some("services:\n  web:\n    image: nginx:1.27-alpine\n".into()),
+            sharded_env: Default::default(),
+            preserve_volumes: true,
+            preserve_remote_env: true,
+            tls_mode: "none".into(),
+        };
+        let ctx = DriverContext {
+            project: &proj,
+            project_root: std::path::Path::new("."),
+            target: &tgt,
+            auth: &auth,
+            mirror_preset: "auto",
+            mirrors_override_path: None,
+        };
+
+        let ok = drv.verify_health(&ctx, &slice).await.unwrap();
+        assert!(ok.healthy, "expected healthy, got: {:?}", ok);
+
+        *state.mode.lock().unwrap() = "exited";
+        let exited = drv.verify_health(&ctx, &slice).await.unwrap();
+        assert!(!exited.healthy, "exited container must report unhealthy");
+
+        *state.mode.lock().unwrap() = "unhealthy_status";
+        let unhealthy = drv.verify_health(&ctx, &slice).await.unwrap();
+        assert!(!unhealthy.healthy, "unhealthy container status must report unhealthy");
+
+        *state.mode.lock().unwrap() = "missing_stack";
+        let missing = drv.verify_health(&ctx, &slice).await.unwrap();
+        assert!(!missing.healthy, "missing stack must report unhealthy");
+
+        *state.mode.lock().unwrap() = "fallback_inspect";
+        let via_inspect = drv.verify_health(&ctx, &slice).await.unwrap();
+        assert!(via_inspect.healthy, "404 on /search should fall back to /inspect");
+        assert_eq!(*state.inspect_hits.lock().unwrap(), 1);
+
+        *state.mode.lock().unwrap() = "server_error";
+        let err = drv.verify_health(&ctx, &slice).await.unwrap_err();
+        assert!(matches!(err, RemoteDeployError::ExecutionFailed(_)));
+        assert!(*state.search_hits.lock().unwrap() >= 5);
+    }
+
+    #[tokio::test]
+    async fn panel_rollback_refuses_missing_compose_yaml_without_alpine_fallback() {
+        let proj = WpmmccProject {
+            schema_version: "1.0".into(),
+            project_id: "proj_rb".into(),
+            slug: "rb-demo".into(),
+            name: "RB Demo".into(),
+            profile: ProjectProfile::Web,
+            mode: wpmmcc_protocol::ProjectMode::DevLocal,
+            governance_level: "soft".into(),
+            created_at: "2026-12-07T00:00:00Z".into(),
+            spec_frozen: false,
+            code_baseline: None,
+        };
+        let tgt = StoredRemoteTarget {
+            target_id: "t1".into(),
+            display_name: "Unreachable Panel".into(),
+            env_tier: "staging".into(),
+            connection_kind: "panel_1panel_v2".into(),
+            host: "127.0.0.1".into(),
+            mesh_ip: None,
+            port: 1,
+            os: Some("linux".into()),
+            arch: Some("amd64".into()),
+            capabilities: vec![],
+            labels: vec![],
+            public_port_map: Default::default(),
+            ssh_config: None,
+            panel_config: Some(crate::config::StoredPanelConfig {
+                api_base: "http://127.0.0.1:1".into(),
+                tls_insecure: false,
+                endpoint_id: None,
+                api_token_ref: None,
+            }),
+        };
+        let auth = ResolvedTargetAuth {
+            ssh_privkey: None,
+            ssh_passphrase: None,
+            ssh_password: None,
+            panel_api_token: Some("1p-key".into()),
+        };
+        let drv = PanelConnectorDriver {
+            kind: PanelKind::OnePanelV2,
+        };
+        let ctx = DriverContext {
+            project: &proj,
+            project_root: std::path::Path::new("."),
+            target: &tgt,
+            auth: &auth,
+            mirror_preset: "auto",
+            mirrors_override_path: None,
+        };
+        let mut slice = NodeDeploySlice {
+            release_id: "v1.0.0".into(),
+            deploy_slug: "rb-demo".into(),
+            binding: RemoteServiceBindingDto {
+                service_id: "web".into(),
+                target_id: "t1".into(),
+                runtime_mode: "panel_managed".into(),
+                panel_driver: Some("panel_1panel_v2".into()),
+                domain: None,
+                public_route: None,
+                tls_mode: None,
+                expose_policy: "public_tls".into(),
+                depends_on: vec![],
+                cross_node_env_map: Default::default(),
+            },
+            service_spec: None,
+            bundle_dir: std::path::PathBuf::from("."),
+            compose_yaml: None,
+            sharded_env: Default::default(),
+            preserve_volumes: true,
+            preserve_remote_env: true,
+            tls_mode: "none".into(),
+        };
+        let err = drv.rollback(&ctx, &slice, Some("v1.0.0")).await.unwrap_err();
+        assert!(matches!(err, RemoteDeployError::InvalidParam(_)));
+
+        slice.compose_yaml = Some("   \n\t ".into());
+        let err_blank = drv.rollback(&ctx, &slice, Some("v1.0.0")).await.unwrap_err();
+        assert!(matches!(err_blank, RemoteDeployError::InvalidParam(_)));
     }
 }

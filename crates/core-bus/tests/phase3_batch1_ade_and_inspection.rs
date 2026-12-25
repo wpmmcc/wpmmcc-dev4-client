@@ -19,9 +19,9 @@ use uuid::Uuid;
 
 use wpmmcc_core_bus::{CallerContext, CommandBus, ProfileConfig};
 use wpmmcc_protocol::{
-    AdeTaskAssignment, CommandRequest, ErrorCode, FadeAppType, FadeApplication, FadeAssetEnvelope,
-    FadeAssetType, FadeDeployment, FadeWorkspaceType, ManagedContainerRecord,
-    PERSONAL_WORKSPACE_ID, ProjectProfile,
+    AdeTaskAssignment, BoardCard, BoardColumn, CommandRequest, ErrorCode, FadeAppType,
+    FadeApplication, FadeAssetEnvelope, FadeAssetType, FadeDeployment, FadeWorkspaceType,
+    IssueRecord, IssueStatus, ManagedContainerRecord, PERSONAL_WORKSPACE_ID, ProjectProfile,
 };
 
 struct TempDirGuard {
@@ -159,7 +159,7 @@ fn seed_personal_partition(
 async fn f03_diff_digest_lock_rejects_post_review_mutation_and_passes_when_matching() {
     let tmp = TempDirGuard::new("f03-digest");
     let profile = ProfileConfig::resolve_with_home(&tmp.root, Some("f03-digest"));
-    let bus = CommandBus::new(profile);
+    let bus = CommandBus::new(profile.clone());
     let pdir = tmp.root.join("proj");
 
     let init_res = bus
@@ -348,6 +348,387 @@ async fn f03_diff_digest_lock_rejects_post_review_mutation_and_passes_when_match
         fs::read_to_string(pdir.join("src/feature.ts")).unwrap(),
         "export const feat = 1;\n"
     );
+
+    assert_eq!(ok_receipt["assignment"]["status"], json!("merged_pending_acceptance"));
+    assert_eq!(ok_receipt["post_merge_test"]["executed"], json!(true));
+    assert_eq!(ok_receipt["post_merge_test"]["passed"], json!(true));
+    assert_eq!(ok_receipt["business_acceptance_required"], json!(true));
+
+    let card: BoardCard = serde_json::from_str(
+        &fs::read_to_string(pdir.join("board/TASK-F03-1.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(card.column, BoardColumn::Testing);
+    assert!((3..=5).contains(&card.checklist.len()));
+    assert!(card.checklist.iter().all(|item| !item.passed));
+    assert!(bus.list_pending_l3_requests().unwrap().is_empty());
+
+    let duplicate = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            Some(&pdir),
+            review(&diff_sha_v2, &base_sha_v2),
+        )
+        .await;
+    assert!(!duplicate.ok, "a merged assignment must not be applied twice");
+    assert_eq!(duplicate.error.unwrap().code, ErrorCode::VersionConflict);
+    assert_eq!(fs::read_to_string(pdir.join("src/index.ts")).unwrap(), patch_b);
+
+    drop(bus);
+    let reopened = CommandBus::new(profile);
+    let listed = reopened
+        .dispatch(
+            &CallerContext::HumanUi,
+            Some(&pdir),
+            CommandRequest::AdeTaskList {
+                filter_project_id: None,
+                filter_scope_kind: None,
+                filter_target_id: None,
+            },
+        )
+        .await;
+    assert!(listed.ok, "reload after restart failed: {:?}", listed.error);
+    let assignments = listed.data.unwrap()["assignments"].as_array().unwrap().clone();
+    assert_eq!(assignments.len(), 1);
+    assert_eq!(assignments[0]["status"], json!("merged_pending_acceptance"));
+    assert!(reopened.list_pending_l3_requests().unwrap().is_empty());
+    let rejected = reopened
+        .handle_ade_task_review(&aid, "request_changes", None, &[])
+        .await
+        .expect_err("a late rejection must not reopen a merged review");
+    assert_eq!(rejected.code, ErrorCode::VersionConflict);
+    assert!(reopened.handle_ade_task_claim(&aid, "codex", None).await.is_err());
+    assert!(reopened.handle_ade_task_submit(&aid, "again", &[], None).await.is_err());
+    assert!(reopened.list_pending_l3_requests().unwrap().is_empty());
+    let reloaded_card: BoardCard = serde_json::from_str(
+        &fs::read_to_string(pdir.join("board/TASK-F03-1.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reloaded_card.column, BoardColumn::Testing);
+}
+
+#[tokio::test]
+async fn b01_issue_review_rejection_and_merge_require_explicit_retest() {
+    let tmp = TempDirGuard::new("b01-issue-retest");
+    let profile = ProfileConfig::resolve_with_home(&tmp.root, Some("b01-issue-retest"));
+    let bus = CommandBus::new(profile);
+    let pdir = tmp.root.join("proj");
+    let init = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            None,
+            CommandRequest::ProjectInit {
+                dir: pdir.to_string_lossy().to_string(),
+                name: "B01 Issue Retest".into(),
+                profile: ProjectProfile::Web,
+                overwrite: true,
+            },
+        )
+        .await;
+    assert!(init.ok);
+    fs::remove_file(pdir.join("run.json")).unwrap();
+    let created = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            Some(&pdir),
+            CommandRequest::IssueCreate {
+                title: "Retain independent retest".into(),
+                description: "A code review is not a business retest.".into(),
+                target_id: None,
+                target_inputs: Default::default(),
+                page_url: None,
+                expected_behavior: None,
+                repro_steps: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
+            },
+        )
+        .await;
+    assert!(created.ok, "issue create failed: {:?}", created.error);
+    let issue_id = created.data.unwrap()["issue_id"].as_str().unwrap().to_string();
+    fs::write(pdir.join("fix.txt"), "before\n").unwrap();
+    let assigned = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            Some(&pdir),
+            CommandRequest::AdeTaskAssign {
+                scope_kind: Some("project".into()),
+                target_project_dir: None,
+                app_id: None,
+                deployment_id: None,
+                lifecycle_mode: Some("stateful_worktree".into()),
+                item_kind: "test_bug".into(),
+                item_id: issue_id.clone(),
+                title: "Retain independent retest".into(),
+                assigned_agent_id: "claude-code".into(),
+                container_id: None,
+                env_stage: Some("dev".into()),
+                execution_rules: "Apply the reviewed fix only.".into(),
+                status: None,
+                follow_up_message: None,
+            },
+        )
+        .await;
+    assert!(assigned.ok, "assign failed: {:?}", assigned.error);
+    let aid = assigned.data.unwrap()["assignment"]["assignment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let wt = seed_isolated_worktree(&pdir, &aid, &[("fix.txt", "before\n")]);
+    fs::write(wt.join("fix.txt"), "after\n").unwrap();
+
+    for summary in ["First review", "Review after requested changes"] {
+        let submitted = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&pdir),
+                CommandRequest::AdeTaskSubmit {
+                    assignment_id: aid.clone(),
+                    summary: summary.into(),
+                    changed_files: vec!["fix.txt".into()],
+                    worktree_path: Some(wt.to_string_lossy().into_owned()),
+                },
+            )
+            .await;
+        assert!(submitted.ok, "submit failed: {:?}", submitted.error);
+        assert_eq!(bus.list_pending_l3_requests().unwrap().len(), 1);
+        if summary == "First review" {
+            let rejected = bus
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    Some(&pdir),
+                    CommandRequest::AdeTaskReview {
+                        assignment_id: aid.clone(),
+                        decision: "request_changes".into(),
+                        reviewer_note: Some("Add an independent retest.".into()),
+                        line_comments: vec![],
+                        expected_diff_sha256: None,
+                        expected_base_sha: None,
+                    },
+                )
+                .await;
+            assert!(rejected.ok, "reject failed: {:?}", rejected.error);
+            assert_eq!(rejected.data.unwrap()["assignment"]["status"], json!("changes_requested"));
+            assert!(bus.list_pending_l3_requests().unwrap().is_empty());
+            let issue: IssueRecord = serde_json::from_str(
+                &fs::read_to_string(pdir.join(format!("issues/{issue_id}.json"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(issue.status, IssueStatus::Reopened);
+            let stale = bus
+                .handle_ade_task_review(&aid, "approve_merge", None, &[])
+                .await
+                .expect_err("a rejected diff must be resubmitted before approval");
+            assert_eq!(stale.code, ErrorCode::VersionConflict);
+            assert_eq!(fs::read_to_string(pdir.join("fix.txt")).unwrap(), "before\n");
+        }
+    }
+
+    let diff = bus.handle_ade_task_diff(&aid).await.unwrap();
+    let issue_path = pdir.join(format!("issues/{issue_id}.json"));
+    let original_issue = fs::read(&issue_path).unwrap();
+    fs::remove_file(&issue_path).unwrap();
+    let missing = bus
+        .handle_ade_task_review(&aid, "approve_merge", None, &[])
+        .await
+        .expect_err("missing issue must block approval before applying files");
+    assert!(missing.message.contains("ADE_REVIEW_ISSUE_UNAVAILABLE"), "{missing:?}");
+    assert_eq!(fs::read_to_string(pdir.join("fix.txt")).unwrap(), "before\n");
+    assert_eq!(bus.list_pending_l3_requests().unwrap().len(), 1);
+    fs::write(&issue_path, original_issue).unwrap();
+    let approved = bus
+        .handle_ade_task_review_with_lock(
+            &aid,
+            "approve_merge",
+            Some("Code review only"),
+            &[],
+            diff["diff_sha256"].as_str(),
+            diff["base_sha"].as_str(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(approved["assignment"]["status"], json!("merged_pending_acceptance"));
+    assert_eq!(approved["post_merge_test"]["executed"], json!(false));
+    assert_eq!(approved["post_merge_test"]["passed"], json!(false));
+    assert!(bus.list_pending_l3_requests().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(pdir.join("fix.txt")).unwrap(), "after\n");
+    let issue: IssueRecord = serde_json::from_str(
+        &fs::read_to_string(pdir.join(format!("issues/{issue_id}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(issue.status, IssueStatus::ReadyForRetest);
+
+    let verified = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            Some(&pdir),
+            CommandRequest::IssueVerify {
+                issue_id: issue_id.clone(),
+                approved: true,
+            },
+        )
+        .await;
+    assert!(verified.ok, "explicit retest failed: {:?}", verified.error);
+    assert_eq!(verified.data.unwrap()["status"], json!("closed"));
+    let listed = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            Some(&pdir),
+            CommandRequest::AdeTaskList {
+                filter_project_id: None,
+                filter_scope_kind: None,
+                filter_target_id: None,
+            },
+        )
+        .await;
+    assert_eq!(listed.data.unwrap()["assignments"][0]["status"], "resolved");
+}
+
+async fn check_b01_post_merge_failure(fail_test: bool) {
+    let tmp = TempDirGuard::new("b01-post-merge-failure");
+    let profile = ProfileConfig::resolve_with_home(&tmp.root, Some("b01-post-merge-failure"));
+    let bus = CommandBus::new(profile);
+    let pdir = tmp.root.join("proj");
+    let init = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            None,
+            CommandRequest::ProjectInit {
+                dir: pdir.to_string_lossy().to_string(),
+                name: "B01 Post Merge Failure".into(),
+                profile: ProjectProfile::Web,
+                overwrite: true,
+            },
+        )
+        .await;
+    assert!(init.ok);
+    let card = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            Some(&pdir),
+            CommandRequest::BoardUpsert {
+                card_id: Some("TASK-B01-FAIL".into()),
+                title: "Keep acceptance open after failed tests".into(),
+                column: BoardColumn::Testing,
+                note: None,
+                expected_revision: None,
+                claimed_by: None,
+            },
+        )
+        .await;
+    assert!(card.ok);
+    let assigned = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            Some(&pdir),
+            CommandRequest::AdeTaskAssign {
+                scope_kind: Some("project".into()),
+                target_project_dir: None,
+                app_id: None,
+                deployment_id: None,
+                lifecycle_mode: Some("stateful_worktree".into()),
+                item_kind: "board_task".into(),
+                item_id: "TASK-B01-FAIL".into(),
+                title: "Keep acceptance open after failed tests".into(),
+                assigned_agent_id: "claude-code".into(),
+                container_id: None,
+                env_stage: Some("dev".into()),
+                execution_rules: "Run the real post-merge test.".into(),
+                status: None,
+                follow_up_message: None,
+            },
+        )
+        .await;
+    assert!(assigned.ok);
+    let aid = assigned.data.unwrap()["assignment"]["assignment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let run_json = if fail_test {
+        r#"{"schema_version":"1.0","targets":[{"id":"test","command":"exit 7"}]}"#
+    } else {
+        let card_path = pdir.join("board/TASK-B01-FAIL.json");
+        fs::remove_file(&card_path).unwrap();
+        fs::create_dir(&card_path).unwrap();
+        r#"{"schema_version":"1.0","targets":[{"id":"test","command":"exit 0"}]}"#
+    };
+    fs::write(pdir.join("run.json"), run_json).unwrap();
+    fs::write(pdir.join("fix.txt"), "before\n").unwrap();
+    let wt = seed_isolated_worktree(
+        &pdir,
+        &aid,
+        &[("run.json", run_json), ("fix.txt", "before\n")],
+    );
+    fs::write(wt.join("fix.txt"), "after\n").unwrap();
+    let submitted = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            Some(&pdir),
+            CommandRequest::AdeTaskSubmit {
+                assignment_id: aid.clone(),
+                summary: "Exercise failing post-merge verification".into(),
+                changed_files: vec!["fix.txt".into()],
+                worktree_path: Some(wt.to_string_lossy().into_owned()),
+            },
+        )
+        .await;
+    assert!(submitted.ok);
+    let diff = bus.handle_ade_task_diff(&aid).await.unwrap();
+    let failed = bus
+        .handle_ade_task_review_with_lock(
+            &aid,
+            "approve_merge",
+            None,
+            &[],
+            diff["diff_sha256"].as_str(),
+            diff["base_sha"].as_str(),
+        )
+        .await
+        .expect_err("a failed test or acceptance sync must surface after local merge");
+    let card_path = pdir.join("board/TASK-B01-FAIL.json");
+    if fail_test {
+        assert_eq!(failed.code, ErrorCode::ValidationFailed);
+        assert!(failed.message.contains("Some(7)"), "unexpected error: {}", failed.message);
+        let card: BoardCard = serde_json::from_str(&fs::read_to_string(card_path).unwrap()).unwrap();
+        assert_eq!(card.column, BoardColumn::Testing);
+    } else {
+        assert!(failed.message.contains("ADE_LOCAL_MERGED_BUT_ACCEPTANCE_SYNC_FAILED"));
+        assert!(!failed.retryable);
+        assert!(card_path.is_dir(), "must not replace an unwritable business record");
+        let replay = bus
+            .handle_ade_task_review(&aid, "approve_merge", None, &[])
+            .await
+            .expect_err("retrying a failed sync must not reapply the patch");
+        assert!(replay.message.contains("ADE_REVIEW_ALREADY_MERGED"));
+    }
+    assert_eq!(fs::read_to_string(pdir.join("fix.txt")).unwrap(), "after\n");
+    assert!(bus.list_pending_l3_requests().unwrap().is_empty());
+    let listed = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            Some(&pdir),
+            CommandRequest::AdeTaskList {
+                filter_project_id: None,
+                filter_scope_kind: None,
+                filter_target_id: None,
+            },
+        )
+        .await;
+    assert_eq!(
+        listed.data.unwrap()["assignments"][0]["status"],
+        if fail_test { "changes_requested" } else { "merged_pending_acceptance" }
+    );
+}
+
+#[tokio::test]
+async fn b01_post_merge_test_failure_keeps_business_acceptance_open() {
+    check_b01_post_merge_failure(true).await;
+}
+
+#[tokio::test]
+async fn b01_unwritable_board_is_reported_without_replaying_the_merge() {
+    check_b01_post_merge_failure(false).await;
 }
 
 #[tokio::test]

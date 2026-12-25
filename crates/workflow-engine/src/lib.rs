@@ -14,11 +14,13 @@ pub use dag::{
 };
 pub use error::WorkflowEngineError;
 pub use executor::{
-    NodeExecutionContext, WorkflowNodeExecutor, execute_builtin_node, execute_workflow,
+    NodeExecutionContext, NodeExecutionLog, WorkflowNodeExecutor, execute_builtin_node,
+    execute_workflow, execute_workflow_with_resume,
 };
 pub use http_nodes::{
-    ByoModelRuntimeSpec, RuntimeDataConnectionSpec, execute_byo_model_decision,
-    execute_byo_model_prompt, execute_http_webhook_node, redact_workflow_secrets,
+    ByoModelRuntimeSpec, HttpIdempotencyContext, RuntimeDataConnectionSpec,
+    build_node_idempotency_key, execute_byo_model_decision, execute_byo_model_prompt,
+    execute_http_webhook_node, execute_http_webhook_node_with_idempotency, redact_workflow_secrets,
     render_skill_instructions,
 };
 pub use schema::{parse_and_validate_ai_json, validate_json_against_schema};

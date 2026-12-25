@@ -80,12 +80,34 @@ export default function ChannelsView({ dispatch, onEntered, onConnect, activeUrl
       if (!current) return;
       if (session.logged_in) setEmail(session.email || "");
       if (mine && !session.logged_in) return;
-      const data = await call<{ channels: Channel[]; total?: number }>(mine
-        ? { command: "channel_joined" }
-        : { command: "channel_directory", params: { query: search, offset } });
+      const [data, joinedData] = mine
+        ? [await call<{ channels: Channel[]; total?: number }>({ command: "channel_joined" }), null]
+        : await Promise.all([
+            call<{ channels: Channel[]; total?: number }>({
+              command: "channel_directory",
+              params: { query: search, offset },
+            }),
+            session.logged_in
+              ? call<{ channels?: Channel[] }>({ command: "channel_joined" }).catch(() => null)
+              : Promise.resolve(null),
+          ]);
       if (!current) return;
-      setRows(data.channels);
-      setTotal(data.total ?? data.channels.length);
+      const joinedList = Array.isArray(joinedData?.channels) ? joinedData.channels : [];
+      const joinedById = new Map(joinedList.map(c => [c.channel_id, c]));
+      const mergedRows = !mine && joinedById.size > 0
+        ? data.channels.map(row => {
+            const joined = joinedById.get(row.channel_id);
+            if (!joined) return row;
+            return {
+              ...row,
+              can_enter: joined.can_enter ?? row.can_enter,
+              application: joined.application ?? row.application,
+              binding: joined.binding ?? row.binding,
+            };
+          })
+        : data.channels;
+      setRows(mergedRows);
+      setTotal(data.total ?? mergedRows.length);
     })().catch(e => { if (current) setError(String(e.message ?? e)); })
       .finally(() => { if (current) setLoading(false); });
     return () => { current = false; };
@@ -188,7 +210,7 @@ export default function ChannelsView({ dispatch, onEntered, onConnect, activeUrl
                 {row.can_enter && <button type="button" className={primary} onClick={() => void act(row, "enter")}>{t("channelHubEnter")}</button>}
                 {email && (!mine || app?.status === "rejected") && app?.status !== "approved" && app?.status !== "pending" && <button type="button" className={primary} onClick={() => setForm({ id, bind: false })}>{t("channelHubApply")}</button>}
                 {row.binding ? <button type="button" data-testid={`channel-unbind-btn-${id}`} className={button} onClick={() => setUnbindTarget(row)}>{t("channelHubUnbind")} · {row.binding.login_handle}</button>
-                  : email && !mine && app?.status !== "approved" && app?.status !== "revoked" && <button type="button" className={button} onClick={() => normalizeOrigin(activeUrl) === normalizeOrigin(p.homepage_url) ? setForm({ id, bind: true }) : onConnect(p.homepage_url)}>
+                  : email && app?.status !== "approved" && app?.status !== "revoked" && <button type="button" className={button} onClick={() => normalizeOrigin(activeUrl) === normalizeOrigin(p.homepage_url) ? setForm({ id, bind: true }) : onConnect(p.homepage_url)}>
                     {normalizeOrigin(activeUrl) === normalizeOrigin(p.homepage_url) ? t("channelHubBind") : t("channelHubConnectFirst")}</button>}
               </div>
               {active && <form key={String(form.bind)} className="grid gap-2" onSubmit={e => {

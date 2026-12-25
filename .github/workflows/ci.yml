@@ -1,5 +1,5 @@
 name: CI
-'on': [push, pull_request]
+'on': [push, pull_request, workflow_dispatch]
 
 permissions:
   contents: read
@@ -9,24 +9,33 @@ jobs:
     name: Frontend, Interactive DOM & Shared Protocol
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: "2"
+      WPMMCC_SECRET_BACKEND: file
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
       - uses: pnpm/action-setup@v6
         with:
           version: 12
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - run: pnpm build
       - name: Install Linux desktop headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev zstd
-      - run: rustup default stable
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev librsvg2-dev patchelf pkg-config libdbus-1-dev zstd xvfb xauth
+          sudo apt-get install -y --no-install-recommends libayatana-appindicator3-dev || \
+            sudo apt-get install -y --no-install-recommends libappindicator3-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - run: cargo test --locked -p wpmmcc-protocol --lib
       - run: cargo clippy --locked -p wpmmcc-protocol -p wpmmcc-core-bus --lib -- -D warnings
 
@@ -40,21 +49,30 @@ jobs:
         include:
           - label: linux-x64
             os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
           - label: linux-arm64
             os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
           - label: macos-arm64
             os: macos-15
+            target: aarch64-apple-darwin
           - label: macos-x64
             os: macos-15-intel
+            target: x86_64-apple-darwin
           - label: windows-x64
             os: windows-2022
+            target: x86_64-pc-windows-msvc
           - label: windows-arm64
             os: windows-11-arm
+            target: aarch64-pc-windows-msvc
     env:
       CARGO_BUILD_JOBS: "2"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
+      PYTHONUTF8: "1"
+      PYTHONUNBUFFERED: "1"
+      WPMMCC_SECRET_BACKEND: file
     steps:
       - uses: actions/checkout@v7
         with:
@@ -63,17 +81,945 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev zstd
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "22"
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev librsvg2-dev patchelf pkg-config libdbus-1-dev zstd xvfb xauth
+          sudo apt-get install -y --no-install-recommends libayatana-appindicator3-dev || \
+            sudo apt-get install -y --no-install-recommends libappindicator3-dev
       - uses: pnpm/action-setup@v6
         with:
           version: 12
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: pnpm
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - run: rustup default stable
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Verify native Rust host for ${{ matrix.label }}
+        shell: bash
+        run: |
+          info=$(rustc -vV)
+          echo "$info"
+          case "${{ matrix.label }}" in
+            *-arm64) arch=aarch64 ;;
+            *-x64) arch=x86_64 ;;
+          esac
+          [[ "$info" == *"host: ${arch}-"* ]]
       - run: cargo check --workspace --locked
+      - name: Link desktop, CLI, MCP and workflow-runner binaries without packaging or signing
+        run: cargo build --locked -p wpmmcc-desktop -p wpmmcc-app-cli -p wpmmcc-app-mcp -p wpmmcc-workflow-runner --bins
+      - run: cargo test --locked -p wpmmcc-desktop --lib
       - run: cargo test --locked -p wpmmcc-protocol -p wpmmcc-pm-engine -p wpmmcc-workflow-engine --lib
       - run: cargo test --locked -p wpmmcc-app-cli -p wpmmcc-app-mcp --bins
       - run: cargo test --locked -p wpmmcc-core-bus --lib
+      - name: 6-Platform Functional E2E (CLI + MCP stdio + Desktop UI-Bridge + Orphan Check)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHON_CMD=()
+          for cand in python3 python py; do
+            if command -v "$cand" >/dev/null 2>&1; then
+              if [ "$cand" = "py" ]; then
+                if py -3 -c "import sys; assert sys.version_info >= (3, 9)" >/dev/null 2>&1; then
+                  PYTHON_CMD=(py -3)
+                  break
+                fi
+              elif "$cand" -c "import sys; assert sys.version_info >= (3, 9)" >/dev/null 2>&1; then
+                PYTHON_CMD=("$cand")
+                break
+              fi
+            fi
+          done
+          if [ "${#PYTHON_CMD[@]}" -eq 0 ]; then
+            echo "ERROR: No working Python 3.9+ interpreter found on PATH" >&2
+            exit 1
+          fi
+          echo "[INFO] Running 6-OS functional E2E using: ${PYTHON_CMD[*]}"
+          "${PYTHON_CMD[@]}" -B - <<'PY'
+          import ctypes
+          import json
+          import os
+          import queue
+          import re
+          import secrets
+          import shutil
+          import signal
+          import subprocess
+          import sys
+          import tempfile
+          import threading
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+          from typing import Any
+
+          IS_WIN = sys.platform == "win32"
+          EXE = ".exe" if IS_WIN else ""
+          PROFILE = "ci6os"
+          REPO_ROOT = Path.cwd().resolve()
+
+
+          def resolve_bin_dir() -> Path:
+              required = (
+                  f"wpmmcc-dev{EXE}",
+                  f"wpmmcc-dev-mcp{EXE}",
+                  f"wpmmcc-desktop{EXE}",
+                  f"wpmmcc-workflow-runner{EXE}",
+              )
+              candidates: list[Path] = []
+              env_dir = os.environ.get("WPMMCC_CI_BIN_DIR", "").strip()
+              if env_dir:
+                  candidates.append(Path(env_dir).expanduser().resolve())
+              target_dir = REPO_ROOT / "target"
+              candidates.append(target_dir / "debug")
+              if target_dir.is_dir():
+                  for child in sorted(target_dir.iterdir()):
+                      if child.is_dir() and child.name not in ("debug", "release", "tmp", "doc"):
+                          candidates.append(child / "debug")
+              candidates.append(target_dir / "release")
+              if target_dir.is_dir():
+                  for child in sorted(target_dir.iterdir()):
+                      if child.is_dir() and child.name not in ("debug", "release", "tmp", "doc"):
+                          candidates.append(child / "release")
+              for cand in candidates:
+                  if all((cand / name).is_file() for name in required):
+                      return cand
+              raise RuntimeError(
+                  f"Could not locate {required} in any of {[str(c) for c in candidates]}"
+              )
+
+
+          def is_pid_alive(pid: int | None) -> bool:
+              if pid is None or pid <= 0:
+                  return False
+              if IS_WIN:
+                  PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+                  STILL_ACTIVE = 259
+                  kernel32 = ctypes.windll.kernel32
+                  handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+                  if not handle:
+                      return False
+                  try:
+                      code = ctypes.c_ulong(0)
+                      if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                          return False
+                      return code.value == STILL_ACTIVE
+                  finally:
+                      kernel32.CloseHandle(handle)
+              try:
+                  os.kill(int(pid), 0)
+                  return True
+              except ProcessLookupError:
+                  return False
+              except PermissionError:
+                  return True
+              except OSError:
+                  return False
+
+
+          def wait_pid_exit(pid: int | None, timeout: float = 10.0) -> bool:
+              if pid is None or pid <= 0:
+                  return True
+              deadline = time.monotonic() + timeout
+              while time.monotonic() < deadline:
+                  if not is_pid_alive(pid):
+                      return True
+                  time.sleep(0.1)
+              return not is_pid_alive(pid)
+
+
+          def force_stop_pid(pid: int | None) -> None:
+              if pid is None or pid <= 0 or not is_pid_alive(pid):
+                  return
+              if IS_WIN:
+                  subprocess.run(
+                      ["taskkill", "/PID", str(pid), "/T", "/F"],
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL,
+                      check=False,
+                  )
+              else:
+                  try:
+                      os.kill(int(pid), signal.SIGTERM)
+                  except OSError:
+                      return
+                  if not wait_pid_exit(pid, timeout=5.0):
+                      try:
+                          os.kill(int(pid), signal.SIGKILL)
+                      except OSError:
+                          pass
+              wait_pid_exit(pid, timeout=5.0)
+
+
+          def http_request_full(
+              url: str,
+              method: str = "GET",
+              json_body: Any = None,
+              headers: dict[str, str] | None = None,
+              timeout: float = 15.0,
+          ) -> tuple[int, dict[str, str], bytes]:
+              hdrs = dict(headers or {})
+              body: bytes | None = None
+              if json_body is not None:
+                  body = json.dumps(json_body).encode("utf-8")
+                  hdrs.setdefault("Content-Type", "application/json")
+              req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
+              opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+              try:
+                  with opener.open(req, timeout=timeout) as resp:
+                      resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                      return resp.status, resp_hdrs, resp.read()
+              except urllib.error.HTTPError as err:
+                  resp_hdrs = {k.lower(): v for k, v in err.headers.items()} if err.headers else {}
+                  return err.code, resp_hdrs, err.read()
+
+
+          def http_request(
+              url: str,
+              method: str = "GET",
+              json_body: Any = None,
+              headers: dict[str, str] | None = None,
+              timeout: float = 15.0,
+          ) -> tuple[int, bytes]:
+              status, _, body = http_request_full(
+                  url, method=method, json_body=json_body, headers=headers, timeout=timeout
+              )
+              return status, body
+
+
+          def build_isolated_env(isolated_home: Path) -> dict[str, str]:
+              env = os.environ.copy()
+              home_str = str(isolated_home)
+              env["HOME"] = home_str
+              env["USERPROFILE"] = home_str
+              env["XDG_CONFIG_HOME"] = str(isolated_home / ".config")
+              env["XDG_DATA_HOME"] = str(isolated_home / ".local" / "share")
+              env["XDG_CACHE_HOME"] = str(isolated_home / ".cache")
+              env["PYTHONUTF8"] = "1"
+              env["WPMMCC_SECRET_BACKEND"] = "file"
+              env["WPMMCC_VAULT_PASSPHRASE"] = secrets.token_hex(16)
+              env["HTTP_PROXY"] = "http://127.0.0.1:1"
+              env["HTTPS_PROXY"] = "http://127.0.0.1:1"
+              env["ALL_PROXY"] = "http://127.0.0.1:1"
+              env["NO_PROXY"] = "127.0.0.1,localhost"
+              env["no_proxy"] = "127.0.0.1,localhost"
+              return env
+
+
+          class ThreadedLineReader:
+              def __init__(self, stream: Any) -> None:
+                  self._q: queue.Queue[str | None] = queue.Queue()
+                  self._thread = threading.Thread(target=self._pump, args=(stream,), daemon=True)
+                  self._thread.start()
+
+              def _pump(self, stream: Any) -> None:
+                  try:
+                      for raw in iter(stream.readline, b""):
+                          self._q.put(raw.decode("utf-8", errors="replace"))
+                  finally:
+                      self._q.put(None)
+
+              def readline(self, timeout: float = 30.0) -> str | None:
+                  try:
+                      return self._q.get(timeout=timeout)
+                  except queue.Empty as exc:
+                      raise TimeoutError(f"Timed out after {timeout}s reading stdout line") from exc
+
+
+          class CrossPlatformMcpClient:
+              def __init__(self, mcp_bin: Path, project_dir: Path, env: dict[str, str]) -> None:
+                  self.proc = subprocess.Popen(
+                      [str(mcp_bin), "--profile", PROFILE, "--project-dir", str(project_dir)],
+                      cwd=str(project_dir),
+                      env=env,
+                      stdin=subprocess.PIPE,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.PIPE,
+                  )
+                  assert self.proc.stdin is not None and self.proc.stdout is not None and self.proc.stderr is not None
+                  self.pid = self.proc.pid
+                  self._reader = ThreadedLineReader(self.proc.stdout)
+                  self._stderr_chunks: list[str] = []
+                  threading.Thread(target=self._drain_stderr, daemon=True).start()
+                  self._next_id = 1
+
+              def _drain_stderr(self) -> None:
+                  assert self.proc.stderr is not None
+                  data = self.proc.stderr.read()
+                  if data:
+                      self._stderr_chunks.append(data.decode("utf-8", errors="replace"))
+
+              def _send(self, obj: dict[str, Any]) -> None:
+                  assert self.proc.stdin is not None
+                  self.proc.stdin.write((json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8"))
+                  self.proc.stdin.flush()
+
+              def request(self, method: str, params: dict[str, Any] | None = None, timeout: float = 30.0) -> dict[str, Any]:
+                  req_id = self._next_id
+                  self._next_id += 1
+                  payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+                  if params is not None:
+                      payload["params"] = params
+                  self._send(payload)
+                  deadline = time.monotonic() + timeout
+                  while True:
+                      rem = max(0.1, deadline - time.monotonic())
+                      line = self._reader.readline(timeout=rem)
+                      if line is None:
+                          stderr_txt = "".join(self._stderr_chunks)
+                          raise RuntimeError(
+                              f"wpmmcc-dev-mcp EOF waiting for {method} (rc={self.proc.poll()}):\n{stderr_txt}"
+                          )
+                      line = line.strip()
+                      if not line:
+                          continue
+                      msg = json.loads(line)
+                      if msg.get("id") == req_id:
+                          if msg.get("error") is not None:
+                              raise RuntimeError(f"MCP JSON-RPC error for {method}: {msg['error']}")
+                          return msg["result"]
+
+              def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+                  payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+                  if params is not None:
+                      payload["params"] = params
+                  self._send(payload)
+
+              def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+                  res = self.request("tools/call", {"name": name, "arguments": arguments})
+                  content = res.get("content", [])
+                  assert content and isinstance(content[0], dict) and "text" in content[0], (
+                      f"Unexpected MCP tools/call response for {name}: {res!r}"
+                  )
+                  return json.loads(content[0]["text"])
+
+              def close(self) -> None:
+                  if self.proc.stdin is not None:
+                      try:
+                          self.proc.stdin.close()
+                      except OSError:
+                          pass
+                  try:
+                      self.proc.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      self.proc.terminate()
+                      try:
+                          self.proc.wait(timeout=5)
+                      except subprocess.TimeoutExpired:
+                          self.proc.kill()
+                          self.proc.wait(timeout=5)
+
+
+          def parse_last_json_line(stdout: str) -> dict[str, Any]:
+              lines = [ln.strip() for ln in stdout.splitlines() if ln.strip().startswith("{")]
+              if not lines:
+                  raise AssertionError(f"Expected JSON output line, got:\n{stdout}")
+              return json.loads(lines[-1])
+
+
+          def main() -> int:
+              bin_dir = resolve_bin_dir()
+              cli_bin = bin_dir / f"wpmmcc-dev{EXE}"
+              mcp_bin = bin_dir / f"wpmmcc-dev-mcp{EXE}"
+              desktop_bin = bin_dir / f"wpmmcc-desktop{EXE}"
+              runner_bin = bin_dir / f"wpmmcc-workflow-runner{EXE}"
+              print(f"[INFO] Platform={sys.platform} BinDir={bin_dir}", flush=True)
+
+              orig_home = Path.home().resolve()
+              tmp_root = Path(tempfile.mkdtemp(prefix="wpmmcc-ci6os-")).resolve()
+              isolated_home = tmp_root / "home"
+              isolated_home.mkdir(parents=True, exist_ok=True)
+              project_dir = tmp_root / "native-fs-project"
+              env = build_isolated_env(isolated_home)
+
+              # Clean any pre-existing ci6os profile state on real Windows home if present.
+              for base_home in {isolated_home, orig_home}:
+                  for rel in (f".wpmmcc-dev-{PROFILE}", f"wpmmcc-projects-{PROFILE}"):
+                      p = base_home / rel
+                      if p.exists():
+                          shutil.rmtree(p, ignore_errors=True)
+
+              mcp_client: CrossPlatformMcpClient | None = None
+              desktop_proc: subprocess.Popen[bytes] | None = None
+              mcp_pid: int | None = None
+              desktop_pid: int | None = None
+              owner_pid: int | None = None
+              profile_data_dirs: set[Path] = {
+                  isolated_home / f".wpmmcc-dev-{PROFILE}",
+                  orig_home / f".wpmmcc-dev-{PROFILE}",
+              }
+
+              try:
+                  # 0. Sanity-check workflow-runner binary launches on this OS/arch
+                  rr = subprocess.run(
+                      [str(runner_bin), "--help"],
+                      env=env,
+                      stdin=subprocess.DEVNULL,
+                      capture_output=True,
+                      text=True,
+                      encoding="utf-8",
+                      errors="replace",
+                      timeout=30,
+                  )
+                  assert rr.returncode == 0 and "wpmmcc-workflow-runner" in rr.stdout, (
+                      f"wpmmcc-workflow-runner --help failed (rc={rr.returncode}): {rr.stdout}\n{rr.stderr}"
+                  )
+                  print("[PASS] 0. wpmmcc-workflow-runner --help", flush=True)
+
+                  # 1. wpmmcc-dev-mcp --self-check
+                  sc = subprocess.run(
+                      [str(mcp_bin), "--profile", PROFILE, "--self-check"],
+                      env=env,
+                      stdin=subprocess.DEVNULL,
+                      capture_output=True,
+                      text=True,
+                      encoding="utf-8",
+                      errors="replace",
+                      timeout=30,
+                  )
+                  assert sc.returncode == 0, f"mcp --self-check failed (rc={sc.returncode}): {sc.stderr}"
+                  sc_json = parse_last_json_line(sc.stdout)
+                  assert sc_json.get("ok") is True, f"self-check not ok: {sc_json}"
+                  assert sc_json.get("tool_count") == 20, f"expected tool_count=20: {sc_json}"
+                  assert sc_json.get("l3_exposed") is False, f"expected l3_exposed=False: {sc_json}"
+                  assert sc_json.get("exact_tool_parity") is True, f"expected exact_tool_parity=True: {sc_json}"
+                  print("[PASS] 1. wpmmcc-dev-mcp --self-check (20 tools, l3_exposed=false, parity=true)", flush=True)
+
+                  # 2. wpmmcc-dev --json --profile ci6os doctor & init
+                  doc = subprocess.run(
+                      [str(cli_bin), "--json", "--profile", PROFILE, "doctor"],
+                      env=env,
+                      stdin=subprocess.DEVNULL,
+                      capture_output=True,
+                      text=True,
+                      encoding="utf-8",
+                      errors="replace",
+                      timeout=60,
+                  )
+                  assert doc.returncode == 0, f"cli doctor failed (rc={doc.returncode}): {doc.stdout}\n{doc.stderr}"
+                  doc_json = parse_last_json_line(doc.stdout)
+                  assert doc_json.get("ok") is True, f"cli doctor not ok: {doc_json}"
+
+                  init_proc = subprocess.run(
+                      [
+                          str(cli_bin),
+                          "--json",
+                          "--profile",
+                          PROFILE,
+                          "init",
+                          "--dir",
+                          str(project_dir),
+                          "--name",
+                          "CI 6-OS Probe",
+                          "--project-type",
+                          "web",
+                      ],
+                      env=env,
+                      stdin=subprocess.DEVNULL,
+                      capture_output=True,
+                      text=True,
+                      encoding="utf-8",
+                      errors="replace",
+                      timeout=60,
+                  )
+                  assert init_proc.returncode == 0, (
+                      f"cli init failed (rc={init_proc.returncode}): {init_proc.stdout}\n{init_proc.stderr}"
+                  )
+                  init_json = parse_last_json_line(init_proc.stdout)
+                  assert init_json.get("ok") is True, f"cli init not ok: {init_json}"
+                  manifest_file = project_dir / "wpmmcc.json"
+                  assert manifest_file.is_file(), f"wpmmcc.json missing on native filesystem: {manifest_file}"
+                  manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+                  assert manifest.get("name") == "CI 6-OS Probe", f"unexpected manifest: {manifest}"
+                  print("[PASS] 2. wpmmcc-dev doctor & init (native filesystem project created)", flush=True)
+
+                  # 3. Real MCP stdio JSON-RPC session
+                  mcp_client = CrossPlatformMcpClient(mcp_bin, project_dir, env)
+                  mcp_pid = mcp_client.pid
+                  init_res = mcp_client.request(
+                      "initialize",
+                      {
+                          "protocolVersion": "2024-11-05",
+                          "capabilities": {},
+                          "clientInfo": {"name": "wpmmcc-ci6os-e2e", "version": "1.0.0"},
+                      },
+                  )
+                  assert "serverInfo" in init_res, f"initialize missing serverInfo: {init_res}"
+                  mcp_client.notify("notifications/initialized")
+
+                  tools = mcp_client.request("tools/list", {}).get("tools", [])
+                  tool_names = {t["name"] for t in tools}
+                  assert len(tools) == 20 and len(tool_names) == 20, f"expected 20 unique tools: {len(tools)}"
+                  for req_tool in ("get_project_brief", "vcs_checkpoint", "manage_issues", "update_board_card"):
+                      assert req_tool in tool_names, f"missing expected MCP tool: {req_tool}"
+
+                  brief = mcp_client.call_tool(
+                      "get_project_brief",
+                      {
+                          "include_standards": True,
+                          "include_open_issues": True,
+                          "include_associated_resources": True,
+                      },
+                  )
+                  assert brief.get("ok") is True, f"get_project_brief failed: {brief}"
+
+                  cp = mcp_client.call_tool(
+                      "vcs_checkpoint",
+                      {"action": "create", "note": "ci6os baseline"},
+                  )
+                  assert cp.get("ok") is True, f"vcs_checkpoint(create) failed: {cp}"
+                  cp_id = (cp.get("data") or {}).get("checkpoint_id")
+                  assert isinstance(cp_id, str) and cp_id, f"missing checkpoint_id: {cp}"
+
+                  issue = mcp_client.call_tool(
+                      "manage_issues",
+                      {
+                          "action": "create",
+                          "title": "CI 6-OS issue",
+                          "description": "Cross-platform functional verification",
+                      },
+                  )
+                  assert issue.get("ok") is True, f"manage_issues(create) failed: {issue}"
+
+                  card_doing = mcp_client.call_tool(
+                      "update_board_card",
+                      {
+                          "action": "upsert",
+                          "title": "CI 6-OS card",
+                          "column": "doing",
+                          "note": "in progress",
+                      },
+                  )
+                  assert card_doing.get("ok") is True, f"update_board_card(doing) failed: {card_doing}"
+                  card_data = card_doing.get("data") or {}
+                  card_obj = card_data.get("card") if isinstance(card_data.get("card"), dict) else card_data
+                  card_id = card_obj.get("card_id") or card_obj.get("id")
+                  assert isinstance(card_id, str) and card_id, f"missing card_id: {card_doing}"
+
+                  card_done = mcp_client.call_tool(
+                      "update_board_card",
+                      {
+                          "action": "upsert",
+                          "card_id": card_id,
+                          "title": "CI 6-OS card",
+                          "column": "done",
+                      },
+                  )
+                  assert card_done.get("ok") is False, f"L3 done must be rejected: {card_done}"
+                  err_code = (card_done.get("error") or {}).get("code")
+                  assert err_code == "AUTH_HUMAN_APPROVAL_REQUIRED", (
+                      f"expected AUTH_HUMAN_APPROVAL_REQUIRED, got: {card_done}"
+                  )
+                  mcp_client.close()
+                  mcp_client = None
+                  assert wait_pid_exit(mcp_pid, timeout=10.0), f"MCP process PID {mcp_pid} still alive!"
+                  print("[PASS] 3. MCP stdio JSON-RPC session + L3 AUTH_HUMAN_APPROVAL_REQUIRED guardrail", flush=True)
+
+                  # 4. Real wpmmcc-desktop --profile ci6os --ui-bridge 127.0.0.1:0
+                  ui_token = secrets.token_hex(24)
+                  bridge_env = dict(env)
+                  bridge_env["WPMMCC_UI_BRIDGE_TOKEN"] = ui_token
+                  desktop_proc = subprocess.Popen(
+                      [str(desktop_bin), "--profile", PROFILE, "--ui-bridge", "127.0.0.1:0"],
+                      cwd=str(REPO_ROOT),
+                      env=bridge_env,
+                      stdin=subprocess.DEVNULL,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.PIPE,
+                  )
+                  assert desktop_proc.stdout is not None and desktop_proc.stderr is not None
+                  desktop_pid = desktop_proc.pid
+                  bridge_reader = ThreadedLineReader(desktop_proc.stdout)
+                  bridge_stderr: list[str] = []
+                  threading.Thread(
+                      target=lambda s=desktop_proc.stderr: bridge_stderr.append(s.read().decode("utf-8", errors="replace")),
+                      daemon=True,
+                  ).start()
+
+                  banner_line = bridge_reader.readline(timeout=30.0)
+                  if banner_line is None:
+                      raise RuntimeError(
+                          f"wpmmcc-desktop --ui-bridge exited before banner (rc={desktop_proc.poll()}):\n"
+                          + "".join(bridge_stderr)
+                      )
+                  banner = json.loads(banner_line.strip())
+                  assert banner.get("ok") is True and banner.get("service") == "wpmmcc-desktop-ui-bridge", (
+                      f"unexpected ui-bridge banner: {banner}"
+                  )
+                  listen_addr = banner.get("listen_addr", "")
+                  assert isinstance(listen_addr, str) and listen_addr.startswith("127.0.0.1:"), (
+                      f"expected loopback listen_addr, got: {banner}"
+                  )
+                  base_url = f"http://{listen_addr}"
+                  # Keep draining bridge stdout so pipe never blocks
+                  threading.Thread(
+                      target=lambda: [None for _ in iter(lambda: bridge_reader.readline(timeout=300.0), None)],
+                      daemon=True,
+                  ).start()
+
+                  status, raw = http_request(f"{base_url}/api/ui/health", timeout=10.0)
+                  assert status == 200, f"/api/ui/health HTTP {status}: {raw!r}"
+                  health = json.loads(raw.decode("utf-8"))
+                  assert health.get("ok") is True and health.get("service") == "wpmmcc-desktop-ui-bridge", health
+                  assert health.get("profile") == PROFILE, health
+
+                  # Unauthenticated dispatch must fail closed (401)
+                  unauth_st, _ = http_request(
+                      f"{base_url}/api/ui/dispatch",
+                      method="POST",
+                      json_body={"request": {"command": "project_list"}},
+                      timeout=10.0,
+                  )
+                  assert unauth_st == 401, f"expected 401 without token, got {unauth_st}"
+
+                  auth_hdrs = {"X-Wpmmcc-Ui-Token": ui_token}
+                  pi_st, pi_raw = http_request(f"{base_url}/api/ui/profile-info", headers=auth_hdrs, timeout=10.0)
+                  assert pi_st == 200, f"/api/ui/profile-info HTTP {pi_st}: {pi_raw!r}"
+                  profile_info = json.loads(pi_raw.decode("utf-8"))
+                  resolved_data_dir = Path(profile_info["data_dir"]).resolve()
+                  profile_data_dirs.add(resolved_data_dir)
+                  daemon_file = resolved_data_dir / "daemon.json"
+                  assert daemon_file.is_file(), f"daemon.json missing at {daemon_file}"
+                  daemon_info = json.loads(daemon_file.read_text(encoding="utf-8"))
+                  owner_pid = int(daemon_info["pid"])
+                  daemon_addr = str(daemon_info["listen_addr"])
+                  assert is_pid_alive(owner_pid), f"expected owner PID {owner_pid} to be alive"
+
+                  pl_st, pl_raw = http_request(
+                      f"{base_url}/api/ui/dispatch",
+                      method="POST",
+                      json_body={"request": {"command": "project_list"}},
+                      headers=auth_hdrs,
+                      timeout=15.0,
+                  )
+                  assert pl_st == 200, f"project_list HTTP {pl_st}: {pl_raw!r}"
+                  pl_json = json.loads(pl_raw.decode("utf-8"))
+                  assert pl_json.get("ok") is True, f"project_list not ok: {pl_json}"
+                  projects = (pl_json.get("data") or {}).get("projects") or []
+                  assert any(p.get("name") == "CI 6-OS Probe" for p in projects), (
+                      f"created project missing from project_list: {projects}"
+                  )
+
+                  # Verify built desktop frontend assets are served cleanly via GET / and /assets/*.js
+                  idx_st, idx_hdrs, idx_raw = http_request_full(f"{base_url}/", timeout=10.0)
+                  assert idx_st == 200, f"GET / HTTP {idx_st}: {idx_raw[:200]!r}"
+                  idx_ct = idx_hdrs.get("content-type", "")
+                  assert "text/html" in idx_ct.lower(), f"GET / unexpected content-type {idx_ct!r}"
+                  idx_html = idx_raw.decode("utf-8", errors="replace")
+                  assert '<div id="root"' in idx_html, f'GET / missing <div id="root": {idx_html[:400]!r}'
+                  assert "dist/index.html not found" not in idx_html, (
+                      f"GET / served fallback HTML instead of built desktop dist/index.html: {idx_html[:400]!r}"
+                  )
+                  script_srcs = re.findall(
+                      r'<script\b[^>]*\bsrc=["\']([^"\']+)["\']',
+                      idx_html,
+                      flags=re.IGNORECASE,
+                  )
+                  asset_js_srcs = [
+                      s
+                      for s in script_srcs
+                      if "assets/" in s
+                      and (s.split("?", 1)[0].endswith(".js") or s.split("?", 1)[0].endswith(".mjs"))
+                  ]
+                  assert asset_js_srcs, (
+                      f"GET / missing /assets/*.js <script> asset URL (found srcs={script_srcs!r})"
+                  )
+                  first_asset_url = urllib.parse.urljoin(f"{base_url}/", asset_js_srcs[0])
+                  assert "/assets/" in urllib.parse.urlsplit(first_asset_url).path, (
+                      f"Resolved asset URL not under /assets/: {first_asset_url}"
+                  )
+                  js_st, js_hdrs, js_raw = http_request_full(first_asset_url, timeout=10.0)
+                  assert js_st == 200, f"GET {first_asset_url} HTTP {js_st}: {js_raw[:200]!r}"
+                  js_ct = js_hdrs.get("content-type", "")
+                  assert "javascript" in js_ct.lower(), (
+                      f"GET {first_asset_url} unexpected content-type {js_ct!r}"
+                  )
+                  assert len(js_raw.strip()) > 0, f"GET {first_asset_url} returned empty JavaScript bundle"
+
+                  # Verify workflow create (workflow_save) + workflow_inspect persistence on the native project
+                  wf_id = "wf_ci6os_probe"
+                  wf_def = {
+                      "schema_version": 1,
+                      "workflow_id": wf_id,
+                      "workspace_id": "personal",
+                      "name": "CI 6-OS Workflow Probe",
+                      "description": "Cross-OS workflow persistence verification",
+                      "nodes": [
+                          {
+                              "node_id": "start",
+                              "kind": "trigger_manual",
+                              "label": "Manual Trigger",
+                              "position_x": 0.0,
+                              "position_y": 0.0,
+                              "config": {},
+                              "retry_count": 0,
+                          }
+                      ],
+                      "edges": [],
+                      "triggers": [],
+                      "target_execution_host": "local",
+                  }
+                  wfs_st, wfs_raw = http_request(
+                      f"{base_url}/api/ui/dispatch",
+                      method="POST",
+                      json_body={
+                          "project_dir": str(project_dir),
+                          "request": {
+                              "command": "workflow_save",
+                              "params": {"definition": wf_def},
+                          },
+                      },
+                      headers=auth_hdrs,
+                      timeout=15.0,
+                  )
+                  assert wfs_st == 200, f"workflow_save HTTP {wfs_st}: {wfs_raw!r}"
+                  wfs_json = json.loads(wfs_raw.decode("utf-8"))
+                  assert wfs_json.get("ok") is True, f"workflow_save not ok: {wfs_json}"
+                  wfs_data = wfs_json.get("data") or {}
+                  saved_wf = wfs_data.get("workflow") or {}
+                  assert saved_wf.get("workflow_id") == wf_id, f"unexpected saved workflow: {wfs_json}"
+                  saved_sha = wfs_data.get("definition_sha256")
+                  saved_rev = wfs_data.get("revision_id")
+                  assert isinstance(saved_sha, str) and len(saved_sha) == 64, (
+                      f"expected 64-hex definition_sha256: {wfs_json}"
+                  )
+                  assert isinstance(saved_rev, str) and saved_rev, f"expected revision_id: {wfs_json}"
+
+                  wfi_st, wfi_raw = http_request(
+                      f"{base_url}/api/ui/dispatch",
+                      method="POST",
+                      json_body={
+                          "project_dir": str(project_dir),
+                          "request": {
+                              "command": "workflow_inspect",
+                              "params": {
+                                  "workflow_id": wf_id,
+                                  "workspace_id": "personal",
+                              },
+                          },
+                      },
+                      headers=auth_hdrs,
+                      timeout=15.0,
+                  )
+                  assert wfi_st == 200, f"workflow_inspect HTTP {wfi_st}: {wfi_raw!r}"
+                  wfi_json = json.loads(wfi_raw.decode("utf-8"))
+                  assert wfi_json.get("ok") is True, f"workflow_inspect not ok: {wfi_json}"
+                  wfi_data = wfi_json.get("data") or {}
+                  assert (wfi_data.get("workflow") or {}).get("workflow_id") == wf_id, (
+                      f"workflow_inspect workflow_id mismatch: {wfi_json}"
+                  )
+                  assert wfi_data.get("node_count") == 1, f"expected node_count=1: {wfi_json}"
+                  assert wfi_data.get("edge_count") == 0, f"expected edge_count=0: {wfi_json}"
+                  assert wfi_data.get("definition_sha256") == saved_sha, (
+                      f"workflow_inspect definition_sha256 mismatch: {wfi_json}"
+                  )
+                  assert wfi_data.get("revision_id") == saved_rev, (
+                      f"workflow_inspect revision_id mismatch: {wfi_json}"
+                  )
+
+                  wf_st, wf_raw = http_request(
+                      f"{base_url}/api/ui/dispatch",
+                      method="POST",
+                      json_body={
+                          "project_dir": str(project_dir),
+                          "request": {"command": "workflow_list", "params": {"workspace_id": "personal"}},
+                      },
+                      headers=auth_hdrs,
+                      timeout=15.0,
+                  )
+                  assert wf_st == 200, f"workflow_list HTTP {wf_st}: {wf_raw!r}"
+                  wf_json = json.loads(wf_raw.decode("utf-8"))
+                  assert wf_json.get("ok") is True, f"workflow_list not ok: {wf_json}"
+                  workflows = (wf_json.get("data") or {}).get("workflows") or []
+                  assert any(w.get("workflow_id") == wf_id for w in workflows), (
+                      f"saved workflow {wf_id} missing from workflow_list: {workflows}"
+                  )
+
+                  # Clean shutdown + orphan process check
+                  desktop_proc.terminate()
+                  desktop_proc.wait(timeout=15)
+                  desktop_rc = desktop_proc.returncode
+                  desktop_proc = None
+                  if not IS_WIN:
+                      assert desktop_rc == 0, f"expected graceful desktop exit 0 on POSIX, got {desktop_rc}"
+                      assert wait_pid_exit(owner_pid, timeout=15.0), (
+                          f"Orphan Owner PID {owner_pid} remained running after desktop graceful shutdown!"
+                      )
+                  else:
+                      # On Windows, TerminateProcess cannot run Rust async shutdown hooks; stop owner explicitly and verify exit.
+                      if is_pid_alive(owner_pid):
+                          force_stop_pid(owner_pid)
+                      assert wait_pid_exit(owner_pid, timeout=10.0), (
+                          f"Orphan Owner PID {owner_pid} remained running on Windows!"
+                      )
+
+                  assert wait_pid_exit(desktop_pid, timeout=10.0), f"Desktop PID {desktop_pid} still alive!"
+                  assert not is_pid_alive(mcp_pid), f"MCP PID {mcp_pid} still alive!"
+                  assert not is_pid_alive(desktop_pid), f"Desktop PID {desktop_pid} still alive!"
+                  assert not is_pid_alive(owner_pid), f"Owner PID {owner_pid} still alive!"
+                  daemon_still_listening = False
+                  try:
+                      http_request(f"http://{daemon_addr}/health", timeout=1.5)
+                      daemon_still_listening = True
+                  except Exception:
+                      daemon_still_listening = False
+                  assert not daemon_still_listening, f"Orphan Owner still listening on {daemon_addr}!"
+
+                  print(
+                      f"[PASS] 4. wpmmcc-desktop --ui-bridge health/assets/dispatch/workflow/shutdown + 0 orphans "
+                      f"(desktop={desktop_pid}, owner={owner_pid}, mcp={mcp_pid}, js_bytes={len(js_raw)}, wf={wf_id})",
+                      flush=True,
+                  )
+                  print("[PASS] All 6-platform functional E2E checks passed!", flush=True)
+                  return 0
+              finally:
+                  if mcp_client is not None:
+                      mcp_client.close()
+                  if desktop_proc is not None and desktop_proc.poll() is None:
+                      desktop_proc.terminate()
+                      try:
+                          desktop_proc.wait(timeout=5)
+                      except subprocess.TimeoutExpired:
+                          desktop_proc.kill()
+                          desktop_proc.wait(timeout=5)
+                  force_stop_pid(owner_pid)
+                  for d in profile_data_dirs:
+                      if d.exists() and f".wpmmcc-dev-{PROFILE}" in str(d):
+                          shutil.rmtree(d, ignore_errors=True)
+                  for base_home in {isolated_home, orig_home}:
+                      p = base_home / f"wpmmcc-projects-{PROFILE}"
+                      if p.exists():
+                          shutil.rmtree(p, ignore_errors=True)
+                  shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+          sys.exit(main())
+          PY
+
+  qa-sync-gate:
+    name: Cross-Repo Dev-QA Sync Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check cross-repo read token availability
+        id: token_check
+        env:
+          WPMMCC_READ_TOKEN: ${{ secrets.WPMMCC_READ_TOKEN }}
+        run: |
+          if [ -n "$WPMMCC_READ_TOKEN" ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::WPMMCC_READ_TOKEN secret is not configured; skipping cross-repo qa-sync-gate (fork/mirror safe)."
+          fi
+      - uses: actions/setup-python@v7
+        if: steps.token_check.outputs.available == 'true'
+        with:
+          python-version: "3.12"
+      - name: Resolve sibling repository refs
+        id: sibling_refs
+        if: steps.token_check.outputs.available == 'true'
+        env:
+          WPMMCC_READ_TOKEN: ${{ secrets.WPMMCC_READ_TOKEN }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          TARGET_BRANCH: ${{ github.head_ref || github.ref_name }}
+          GITHUB_API_URL: ${{ github.api_url }}
+        run: |
+          python3 -B - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          token = os.environ["WPMMCC_READ_TOKEN"]
+          owner = os.environ["REPO_OWNER"]
+          branch = os.environ.get("TARGET_BRANCH", "").strip()
+          api_base = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+          repos = ["wpmmcc-portal", "wpmmcc-channel", "qa-platform"]
+
+
+          def branch_exists(repo: str, ref: str) -> bool:
+              if not ref or ref == "main":
+                  return False
+              encoded = urllib.parse.quote(ref, safe="")
+              url = f"{api_base}/repos/{owner}/{repo}/branches/{encoded}"
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "wpmmcc-qa-sync-gate",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      return resp.status == 200
+              except (urllib.error.HTTPError, OSError):
+                  return False
+
+
+          for repo in repos:
+              chosen = branch if branch_exists(repo, branch) else "main"
+              print(f"{repo}={chosen}")
+          PY
+      - uses: actions/checkout@v7
+        if: steps.token_check.outputs.available == 'true'
+        with:
+          path: wpmmcc-client
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        if: steps.token_check.outputs.available == 'true'
+        with:
+          repository: ${{ github.repository_owner }}/wpmmcc-portal
+          ref: ${{ steps.sibling_refs.outputs.wpmmcc-portal }}
+          path: wpmmcc-portal
+          token: ${{ secrets.WPMMCC_READ_TOKEN }}
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        if: steps.token_check.outputs.available == 'true'
+        with:
+          repository: ${{ github.repository_owner }}/wpmmcc-channel
+          ref: ${{ steps.sibling_refs.outputs.wpmmcc-channel }}
+          path: wpmmcc-channel
+          token: ${{ secrets.WPMMCC_READ_TOKEN }}
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        if: steps.token_check.outputs.available == 'true'
+        with:
+          repository: ${{ github.repository_owner }}/qa-platform
+          ref: ${{ steps.sibling_refs.outputs.qa-platform }}
+          path: qa-platform
+          token: ${{ secrets.WPMMCC_READ_TOKEN }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        if: steps.token_check.outputs.available == 'true'
+        with:
+          version: 12
+      - uses: actions/setup-node@v7
+        if: steps.token_check.outputs.available == 'true'
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: wpmmcc-client/pnpm-lock.yaml
+      - name: Install client TypeScript parser dependencies for map_qa
+        if: steps.token_check.outputs.available == 'true'
+        working-directory: wpmmcc-client
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Ensure Rust toolchain for cargo metadata scan
+        if: steps.token_check.outputs.available == 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - name: Verify cross-repo test map, evidence registry, and Dev-QA sync
+        if: steps.token_check.outputs.available == 'true'
+        run: |
+          python3 -B qa-platform/engineering/map_qa.py --check
+          python3 -B qa-platform/engineering/evidence.py check
+          python3 -B qa-platform/dev_qa_sync.py verify-pr --check-only

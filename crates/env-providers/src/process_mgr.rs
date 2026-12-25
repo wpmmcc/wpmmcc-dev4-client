@@ -417,6 +417,43 @@ impl ProcessManager {
             return Err(err);
         }
 
+        // B03: Brief non-blocking startup sanity window (~250ms) so an immediately crashing
+        // native process (broken command, EADDRINUSE port conflict, missing entrypoint) fails
+        // cleanly with zero stale PID file and a secret-redacted log excerpt.
+        let sanity_deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        let _ = fs::remove_file(&pid_file);
+                        let log = read_service_logs(&ctx.project_root, &spec.id);
+                        let code_desc = match status.code() {
+                            Some(code) => format!("exit code {code}"),
+                            None => format!("{status}"),
+                        };
+                        let excerpt = log.excerpt.trim();
+                        return Err(EnvError::Exec(if excerpt.is_empty() {
+                            format!("服务 `{}` 启动后立即退出 ({code_desc})", spec.id)
+                        } else {
+                            format!("服务 `{}` 启动后立即退出 ({code_desc})：{excerpt}", spec.id)
+                        }));
+                    }
+                    // Zero-exit one-shot commands (e.g. helper/test scripts) preserve Ok(rec).
+                    break;
+                }
+                Ok(None) => {
+                    let now = tokio::time::Instant::now();
+                    if now >= sanity_deadline {
+                        break;
+                    }
+                    let step = std::time::Duration::from_millis(25)
+                        .min(sanity_deadline.saturating_duration_since(now));
+                    tokio::time::sleep(step).await;
+                }
+                Err(_) => break,
+            }
+        }
+
         let key = process_key(&ctx.project_root, &spec.id);
         self.children.lock().await.insert(key, child);
 
@@ -453,6 +490,44 @@ impl ProcessManager {
         }
 
         Ok(stopped)
+    }
+
+    /// Stop verified persisted project PIDs and reap any tracked in-memory `Child` handles
+    /// for `project_root` so long-lived Owner processes never accumulate `<defunct>` zombies.
+    pub async fn stop_and_reap_project_processes(
+        &self,
+        project_root: &Path,
+        records: Vec<ServicePidRecord>,
+    ) -> Result<(), EnvError> {
+        stop_verified_project_processes(project_root, records).await?;
+
+        let norm = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        let norm_prefix = format!("{}:", norm.to_string_lossy());
+        let raw_prefix = format!("{}:", project_root.to_string_lossy());
+        let mut drained = Vec::new();
+        {
+            let mut guard = self.children.lock().await;
+            let keys: Vec<String> = guard
+                .keys()
+                .filter(|k| k.starts_with(&norm_prefix) || k.starts_with(&raw_prefix))
+                .cloned()
+                .collect();
+            for k in keys {
+                if let Some(child) = guard.remove(&k) {
+                    drained.push(child);
+                }
+            }
+        }
+        for mut child in drained {
+            if let Some(pid) = child.id()
+                && pid > 0
+            {
+                let _ = terminate_pid(pid).await;
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        Ok(())
     }
 
     pub(super) async fn has_live_children(&self) -> bool {
@@ -2776,5 +2851,141 @@ mod tests {
         );
         assert_eq!(applied.get("DOCKER_CONTEXT"), Some(&None));
         assert_eq!(applied.get("DOCKER_TLS_VERIFY"), Some(&None));
+    }
+
+    #[tokio::test]
+    async fn b03_spawn_service_fails_cleanly_on_immediate_nonzero_exit_without_stale_pid() {
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-pm-fast-fail-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let pm = ProcessManager::new();
+        let ctx = EnvContext {
+            project_id: "proj_fast_fail".into(),
+            project_root: dir.clone(),
+            scoped_env: BTreeMap::new(),
+            allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
+        };
+        let spec = ServiceSpec {
+            id: "broken-api".into(),
+            label: "Broken API".into(),
+            provider: "mise".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: None,
+            health_url: None,
+            compose_file: None,
+            models: vec![],
+            optional: false,
+            port: Some(18988),
+            runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
+        };
+        let cmd = if cfg!(target_os = "windows") {
+            "echo EADDRINUSE sk-secretfail1234567890 1>&2 & exit /b 7"
+        } else {
+            "echo 'EADDRINUSE sk-secretfail1234567890' >&2; exit 7"
+        };
+
+        let err = pm
+            .spawn_service(&ctx, &spec, cmd, Some(18988))
+            .await
+            .expect_err("immediate non-zero exit must fail spawn_service");
+        let msg = err.to_string();
+        assert!(msg.contains("exit code 7"), "msg={msg}");
+        assert!(msg.contains("EADDRINUSE"), "msg={msg}");
+        assert!(msg.contains("***REDACTED***"), "secret must be redacted in msg={msg}");
+        assert!(
+            !msg.contains("sk-secretfail1234567890"),
+            "raw secret must not leak in msg={msg}"
+        );
+        assert!(
+            !dir.join(PIDS_REL_DIR).join("broken-api.json").exists(),
+            "stale PID file must be removed on immediate startup failure"
+        );
+        assert!(read_pid_record(&dir, "broken-api").is_none());
+        assert!(!pm.has_live_children().await);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn b03_stop_and_reap_project_processes_reaps_child_without_zombie() {
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-pm-reap-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let pm = ProcessManager::new();
+        let ctx = EnvContext {
+            project_id: "proj_reap_test".into(),
+            project_root: dir.clone(),
+            scoped_env: BTreeMap::new(),
+            allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
+        };
+        let spec = ServiceSpec {
+            id: "sleeper".into(),
+            label: "Sleeper".into(),
+            provider: "mise".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: None,
+            health_url: None,
+            compose_file: None,
+            models: vec![],
+            optional: false,
+            port: None,
+            runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
+            compose_service: None,
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
+        };
+        let cmd = if cfg!(target_os = "windows") {
+            "ping -n 30 127.0.0.1 >nul"
+        } else {
+            "sleep 30"
+        };
+
+        let rec = pm
+            .spawn_service(&ctx, &spec, cmd, None)
+            .await
+            .expect("spawn sleeper service");
+        let pid = rec.pid;
+        assert!(pm.has_live_children().await);
+
+        let records = project_pid_records(&dir).expect("read pid records");
+        assert_eq!(records.len(), 1);
+        pm.stop_and_reap_project_processes(&dir, records)
+            .await
+            .expect("stop and reap project processes");
+
+        assert!(pm.children.lock().await.is_empty());
+        assert!(!pm.has_live_children().await);
+        assert!(read_pid_record(&dir, "sleeper").is_none());
+
+        #[cfg(unix)]
+        {
+            // Verify PID is completely reaped (not even a Z/<defunct> zombie remains)
+            let status = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("run kill -0");
+            assert!(
+                !status.success(),
+                "PID {pid} still exists (likely unreaped zombie) after stop_and_reap_project_processes"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

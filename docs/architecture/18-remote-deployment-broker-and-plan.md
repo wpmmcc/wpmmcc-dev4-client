@@ -28,7 +28,7 @@
 | **Q26** | **离线打包底线永久保留** | 现有 `release.preflight` / `release.prepare` / `release.export`（碰撞免疫 `.tar.gz` + `DEPLOY.md` + `init-env.sh`）100% 保留，既是物理内网与离线场景兜底，也是远程部署的核心构建资产源 |
 | **Q27** | **密钥零知识代理（Agent Zero-Knowledge Secrets）** | 所有 SSH 私钥、Passphrase、面板 API Token、云厂商网关凭据仅存入 `SecretBackend::OsKeyring`（遵循 `K18` Fail-Closed）。**外部 Agent 上下文、项目文件、MCP 响应及执行回显日志中严禁出现任何明文凭据**；Agent 不直接调用系统 `ssh`/`curl`，而是调用本应用 `wpmmcc-dev remote ...` CLI，由本应用内核在内存中瞬时解密凭据完成连接并经 `redact_secrets` 脱敏回传结果 |
 | **Q28** | **三方开源合规零污染** | **严禁嵌入 GPL/AGPL 源码与 OpenSSL**。SSH/SFTP 内核限定使用纯 Rust crypto/`ring` 生态 `Apache-2.0` 的 `russh` + `russh-sftp`；热门面板（`1Panel` / `宝塔` / `Coolify` / `Dokploy` / `Komodo` / `Portainer` 等）仅通过 `reqwest` (`rustls`) 走外部 HTTP OpenAPI 或受控 SSH 命令对接；原生守护工具严格限制为目标机原生 `systemd`/`launchd`、`WinSW` *(MIT)* 与 `Caddy` *(Apache-2.0)*，集群工具规避 `Nomad` 等 BSL 组件 |
-| **Q29** | **MCP 11 工具 0 L3 红线不变** | `wpmmcc-dev-mcp`（`MCP_CONTRACT_VERSION = "2.1"`）严格保持 **11 个 L0–L2 工具、0 个 L3 工具**。远程写操作、方案apply、部署执行均走 `CommandBus` + `wpmmcc-dev` CLI + 桌面 UI `L3PendingRequest` 审批队列；Agent 修改配置方案与执行生产部署均须人类签票（`staging` 支持显式限时限域租约，`production` 严格一令一票） |
+| **Q29** | **MCP 20 工具 (`v2.2`) / 0 L3 红线不变** | `wpmmcc-dev-mcp`（`MCP_CONTRACT_VERSION = "2.2"`）严格保持 **20 个 L0–L2 工具、0 个 L3 工具**（远程部署命令不扩充 MCP 工具集）。远程写操作、方案apply、部署执行均走 `CommandBus` + `wpmmcc-dev` CLI + 桌面 UI `L3PendingRequest` 审批队列；Agent 修改配置方案与执行生产部署均须人类签票（`staging` 支持显式限时限域租约，`production` 严格一令一票） |
 
 ---
 
@@ -41,7 +41,7 @@ flowchart TB
     subgraph Surfaces["交互与代理入口层 (Zero Business Logic)"]
         GUI["桌面端 GUI (Tauri 2 + React)\n配置方案向导 · 拓扑画布 · 密钥保险库 · L3 Diff 审批台"]
         CLI["wpmmcc-dev CLI\n(`wpmmcc-dev remote ... --json`)\n供用户终端与外部 Agent 工具调用"]
-        MCP["wpmmcc-dev-mcp (11 工具 / 0 L3)\n`get_project_brief` 透出脱敏拓扑摘要\n`manage_spec`/`decision` 协助提案与澄清"]
+        MCP["wpmmcc-dev-mcp (20 工具 / 0 L3 · v2.2)\n`get_project_brief` 透出脱敏拓扑摘要\n`manage_spec`/`decision` 协助提案与澄清"]
     end
 
     subgraph Control["crates/core-bus 统一治理控制面"]
@@ -365,7 +365,7 @@ pub trait RemoteTargetDriver: Send + Sync {
 | Task ID | 任务名称 | 核心代码/文件修改范围 | 验收标准与测试要点 |
 |---|---|---|---|
 | **W10-01** | **开源合规前置与新 Crate 骨架搭建** | `Cargo.toml`, 新建 `crates/remote-deploy/Cargo.toml` 及 `src/{lib,types,error}.rs`; `scripts/generate-third-party-licenses.py` | 引入 `russh` + `russh-sftp` (`Apache-2.0` + `ring`)；运行 `generate-third-party-licenses.py` 验证工作区 **0 OpenSSL / 0 GPL** 增量依赖，`cargo clippy` 0 警告 |
-| **W10-02** | **协议契约扩展与 MCP 红线锁定** | `crates/protocol/src/lib.rs`, `apps/desktop/src-tauri/src/lib.rs`, `apps/desktop/src/services/bridge.ts` | 新增 `RemoteTarget*`、`RemotePlan*`、`RemoteProbeReport`、`RemoteDeployReport` DTO 与 `remote.*` 命令描述符；`ALL_COMMAND_DESCRIPTORS` 保持 MCP 仅 11 工具、0 L3 暴露；`PURE_READ_REQUEST_COMMANDS` 与 `bindings.ts` 严格同步 |
+| **W10-02** | **协议契约扩展与 MCP 红线锁定** | `crates/protocol/src/lib.rs`, `apps/desktop/src-tauri/src/lib.rs`, `apps/desktop/src/services/bridge.ts` | 新增 `RemoteTarget*`、`RemotePlan*`、`RemoteProbeReport`、`RemoteDeployReport` DTO 与 `remote.*` 命令描述符；`ALL_COMMAND_DESCRIPTORS` 保持 MCP 仅 20 个 L0–L2 工具（契约 `v2.2`）、0 L3 暴露（远程部署不新增 MCP 工具）；`PURE_READ_REQUEST_COMMANDS` 与 `bindings.ts` 严格同步 |
 | **W10-03** | **目标清册与无密钥部署方案 Schema (`remote-targets` & `remote-plan`)** | `crates/remote-deploy/src/config.rs`, `crates/pm-engine/src/fs_atomic.rs` | 实现 `remote-targets.json` 与 `<proj>/.wpmmcc-dev/remote-plan.json` 读写校验、`revision` 乐观并发锁、沙箱/symlink 越界校验；单测覆盖跨项目/打包过滤（`.tplpkg pack` 永不含 `remote-plan.json` 与 target 资产） |
 | **W10-04** | **Vault 远程凭据扩展与脱敏执行上下文** | `crates/pm-engine/src/secrets.rs`, `crates/remote-deploy/src/broker.rs`, `crates/env-providers/src/lib.rs` | `SecretBackend` 支持按 `target_id` 管理 SSH 私钥/口令/面板 Token（`K18` Fail-Closed 不降级明文）；构造瞬时解密的 `DriverAuthContext`（`Drop` 清零），`redact_secrets` 增量过滤常见私钥头（`BEGIN OPENSSH PRIVATE KEY`）与面板 Token 头 |
 | **W10-05** | **`core-bus` L3 方案提案/审批与 Staging 限时租约** | `crates/pm-engine/src/index.rs`, `crates/core-bus/src/lib.rs` | 实现 `remote.plan.propose` (L1 草案 + 人话 Diff 生成)、`remote.plan.apply` (L3)；SQLite 新增 `remote_staging_leases` 表与 UI 签发/急停逻辑，单测验证 Agent 不可自签票且 `prod` 无法使用 staging 租约 |

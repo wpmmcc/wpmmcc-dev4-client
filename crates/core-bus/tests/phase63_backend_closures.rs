@@ -702,6 +702,8 @@ async fn c03_industry_solutions_offline_18_seed_and_workflow_materialization_int
             None,
             CommandRequest::WorkflowList {
                 workspace_id: Some(PERSONAL_WORKSPACE_ID.into()),
+                limit: None,
+                offset: None,
             },
         )
         .await;
@@ -996,7 +998,25 @@ async fn c05_tunnel_2d_merge_unbind_dataconnection_test_shortcut_edit_launch_and
 
     // 4. Project Resource Association Persistence
     let pdir = tmp.0.join("c05-proj");
-    fs::create_dir_all(&pdir).unwrap();
+    let pinit = bus
+        .dispatch(
+            &CallerContext::HumanUi,
+            None,
+            CommandRequest::ProjectInit {
+                dir: pdir.to_string_lossy().into_owned(),
+                name: "c05-proj".into(),
+                profile: ProjectProfile::Web,
+                overwrite: false,
+            },
+        )
+        .await;
+    assert!(pinit.ok, "ProjectInit failed: {:?}", pinit.error);
+    let pinit_data = pinit.data.unwrap();
+    let proj_c05_id = pinit_data["project"]["project_id"]
+        .as_str()
+        .or_else(|| pinit_data["project_id"].as_str())
+        .unwrap()
+        .to_string();
     let save_b = bus
         .dispatch(
             &CallerContext::HumanUi,
@@ -1004,7 +1024,7 @@ async fn c05_tunnel_2d_merge_unbind_dataconnection_test_shortcut_edit_launch_and
             CommandRequest::ProjectResourceBindingsSave {
                 bindings: ProjectResourceBindingsDto {
                     project_dir: pdir.to_string_lossy().into_owned(),
-                    project_id: Some("proj_c05".into()),
+                    project_id: Some(proj_c05_id),
                     container_ids: vec!["ctr_c05_demo".into()],
                     app_ids: vec![sc_id],
                     data_connection_ids: vec![dc_app_id],
@@ -1014,7 +1034,7 @@ async fn c05_tunnel_2d_merge_unbind_dataconnection_test_shortcut_edit_launch_and
             },
         )
         .await;
-    assert!(save_b.ok);
+    assert!(save_b.ok, "ProjectResourceBindingsSave failed: {:?}", save_b.error);
     let loaded_b = bus
         .dispatch(
             &CallerContext::HumanUi,

@@ -37,11 +37,12 @@ use wpmmcc_remote_deploy::config::{StoredRemoteTarget, load_targets_store};
 use wpmmcc_remote_deploy::ssh::{SshClientSession, shell_single_quote};
 use wpmmcc_workflow_engine::ssrf::build_ssrf_safe_http_client;
 use wpmmcc_workflow_engine::{
-    ByoModelRuntimeSpec, NodeExecutionContext, RuntimeDataConnectionSpec, UrlPolicy,
-    WorkflowEngineError, WorkflowNodeExecutor, compatible_hosts_for_workflow,
-    execute_builtin_node, execute_byo_model_prompt, execute_http_webhook_node, execute_workflow,
-    parse_and_validate_ai_json, redact_workflow_secrets, render_skill_instructions,
-    validate_host_placement, validate_outbound_url, validate_workflow_dag, validate_workflow_urls,
+    ByoModelRuntimeSpec, HttpIdempotencyContext, NodeExecutionContext, NodeExecutionLog,
+    RuntimeDataConnectionSpec, UrlPolicy, WorkflowEngineError, WorkflowNodeExecutor,
+    compatible_hosts_for_workflow, execute_builtin_node, execute_byo_model_prompt,
+    execute_http_webhook_node, execute_workflow_with_resume, parse_and_validate_ai_json,
+    redact_workflow_secrets, render_skill_instructions, validate_host_placement,
+    validate_outbound_url, validate_workflow_dag, validate_workflow_urls,
 };
 
 use crate::fade_runtime::PersistedFadeRegistry;
@@ -70,7 +71,7 @@ fn active_workflow_runs() -> &'static Mutex<HashMap<String, ActiveLocalWorkflowR
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct WorkflowRevisionSnapshot {
+pub(crate) struct WorkflowRevisionSnapshot {
     pub revision_number: u64,
     pub revision_id: String,
     pub definition_sha256: String,
@@ -79,7 +80,7 @@ struct WorkflowRevisionSnapshot {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct WorkflowRevisionsFile {
+pub(crate) struct WorkflowRevisionsFile {
     pub workflow_id: String,
     pub workspace_id: String,
     pub latest_revision_number: u64,
@@ -200,7 +201,7 @@ fn strip_internal_trigger_flags(inputs: &Value) -> Value {
         Value::Object(map) => {
             let mut clean = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
-                if k == "__async" || k == "__revision_id" {
+                if k == "__async" || k == "__revision_id" || k == "__retry_run_id" {
                     continue;
                 }
                 clean.insert(k.clone(), v.clone());
@@ -629,19 +630,45 @@ impl BusWorkflowNodeExecutor<'_> {
             }
         }
 
-        let req = CommandRequest::DataConnectionInvoke {
-            workspace_id: Some(self.ws_id.to_string()),
-            app_id,
-            tool_name,
-            arguments,
+        let res = if matches!(tool_name.trim(), "__test__" | "test_connection") {
+            let req = CommandRequest::DataConnectionInvoke {
+                workspace_id: Some(self.ws_id.to_string()),
+                app_id,
+                tool_name,
+                arguments,
+            };
+            self.bus
+                .handle_data_connection_command(self.caller, &req)
+                .await
+        } else {
+            self.bus
+                .handle_data_connection_invoke_with_idempotency(
+                    self.caller,
+                    Some(self.ws_id),
+                    &app_id,
+                    &tool_name,
+                    &arguments,
+                    None,
+                    None,
+                    Some(HttpIdempotencyContext {
+                        run_id: ctx.run_id,
+                        node_id: &node.node_id,
+                    }),
+                )
+                .await
         };
-        self.bus
-            .handle_data_connection_command(self.caller, &req)
-            .await
-            .map_err(|e| WorkflowEngineError::NodeExecutionFailed {
-                code: e.code,
-                message: e.message,
-            })
+        res.map_err(|e| {
+            if !e.retryable
+                && matches!(e.code, ErrorCode::EnvUnavailable | ErrorCode::InternalError)
+            {
+                WorkflowEngineError::ValidationFailed(e.message)
+            } else {
+                WorkflowEngineError::NodeExecutionFailed {
+                    code: e.code,
+                    message: e.message,
+                }
+            }
+        })
     }
 
     async fn execute_container_node(
@@ -1442,7 +1469,7 @@ impl CommandBus {
         Ok(Some(parsed))
     }
 
-    fn record_workflow_revision_on_save(
+    pub(crate) fn record_workflow_revision_on_save(
         &self,
         ws_id: &str,
         wf: &WorkflowDefinition,
@@ -1855,7 +1882,11 @@ impl CommandBus {
         req: &CommandRequest,
     ) -> Result<Value, CommandError> {
         match req {
-            CommandRequest::WorkflowList { workspace_id } => {
+            CommandRequest::WorkflowList {
+                workspace_id,
+                limit,
+                offset,
+            } => {
                 let (_reg, ws_id) = self
                     .authorize_workflow_ws_any(
                         caller,
@@ -1878,9 +1909,11 @@ impl CommandBus {
                     }
                     enriched_workflows.push(wf_val);
                 }
+                let page_limit = limit.unwrap_or(20).clamp(1, 200);
+                let page_offset = offset.unwrap_or(0);
                 let runs_page = self
                     .index
-                    .list_workflow_runs_paged_with_revision(&ws_id, None, 20, 0)
+                    .list_workflow_runs_paged_with_revision(&ws_id, None, page_limit, page_offset)
                     .map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))?;
                 let runs_json: Vec<Value> = runs_page
                     .runs
@@ -1899,6 +1932,8 @@ impl CommandBus {
             CommandRequest::WorkflowGet {
                 workflow_id,
                 workspace_id,
+                limit,
+                offset,
             } => {
                 let (_reg, ws_id) = self
                     .authorize_workflow_ws_any(
@@ -1911,9 +1946,16 @@ impl CommandBus {
                 let wf = self.load_workflow_definition(&ws_id, workflow_id)?;
                 let (revision_id, definition_sha256, rev_file) =
                     self.resolve_workflow_revision_meta(&ws_id, &wf)?;
+                let page_limit = limit.unwrap_or(20).clamp(1, 200);
+                let page_offset = offset.unwrap_or(0);
                 let runs_page = self
                     .index
-                    .list_workflow_runs_paged_with_revision(&ws_id, Some(&wf.workflow_id), 20, 0)
+                    .list_workflow_runs_paged_with_revision(
+                        &ws_id,
+                        Some(&wf.workflow_id),
+                        page_limit,
+                        page_offset,
+                    )
                     .map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))?;
                 let runs_json: Vec<Value> = runs_page
                     .runs
@@ -2053,9 +2095,36 @@ impl CommandBus {
                         "",
                     ));
                 }
+                let recent_runs = self
+                    .index
+                    .list_workflow_runs(&ws_id, Some(workflow_id), 200)
+                    .map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                if let Some(active) = recent_runs
+                    .into_iter()
+                    .find(|r| matches!(r.status.as_str(), "running" | "queued" | "cancelling"))
+                {
+                    return Err(wf_err(
+                        ErrorCode::ResourceBusy,
+                        format!(
+                            "工作流 `{workflow_id}` 存在活动运行 `{}`（状态={}），请先等待完成或取消后再删除",
+                            active.run_id, active.status
+                        ),
+                        "请先调用 workflow.run.cancel 取消正在运行的实例，或等待其结束。",
+                    ));
+                }
                 fs::remove_file(&path).map_err(|e| {
                     wf_err(ErrorCode::InternalError, format!("删除工作流失败: {e}"), "")
                 })?;
+                let rev_path = self.workflow_revisions_file_path(&ws_id, workflow_id)?;
+                if rev_path.is_file() {
+                    fs::remove_file(&rev_path).map_err(|e| {
+                        wf_err(
+                            ErrorCode::InternalError,
+                            format!("删除工作流修订历史文件失败: {e}"),
+                            "",
+                        )
+                    })?;
+                }
                 Ok(json!({
                     "deleted": true,
                     "workflow_id": workflow_id,
@@ -2113,6 +2182,80 @@ impl CommandBus {
                 validate_workflow_dag(&wf).map_err(engine_err_to_cmd)?;
                 validate_workflow_urls(&wf).map_err(engine_err_to_cmd)?;
                 validate_host_placement(&wf).map_err(engine_err_to_cmd)?;
+
+                let retry_run_id = inputs
+                    .get("__retry_run_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let host = wf.target_execution_host.trim().to_string();
+                let is_local_host = host.is_empty() || host == "local";
+
+                let prior_succeeded_logs: Option<Vec<NodeExecutionLog>> = if let Some(ref prior_id) =
+                    retry_run_id
+                {
+                    if !is_local_host {
+                        return Err(wf_err(
+                            ErrorCode::ValidationFailed,
+                            format!(
+                                "远端执行主机 `{host}` 暂不支持基于历史运行 `{prior_id}` 的节点级续跑"
+                            ),
+                            "请在本地执行或对远端工作流发起全新运行。",
+                        ));
+                    }
+                    let (prior_rec, prior_meta) = self
+                        .index
+                        .get_workflow_run_with_revision(prior_id)
+                        .map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))?
+                        .ok_or_else(|| {
+                            wf_err(
+                                ErrorCode::InvalidParams,
+                                format!("待续跑的历史运行记录 `{prior_id}` 不存在"),
+                                "请确认 __retry_run_id 指向有效的失败或已取消运行。",
+                            )
+                        })?;
+                    if prior_rec.workspace_id != ws_id || prior_rec.workflow_id != wf.workflow_id {
+                        return Err(wf_err(
+                            ErrorCode::ValidationFailed,
+                            format!(
+                                "历史运行 `{prior_id}` 属于工作空间 `{}` / 工作流 `{}`，与目标 `{ws_id}` / `{}` 不匹配",
+                                prior_rec.workspace_id, prior_rec.workflow_id, wf.workflow_id
+                            ),
+                            "仅允许对同一工作空间和同一工作流的历史运行续跑。",
+                        ));
+                    }
+                    if !matches!(prior_rec.status.as_str(), "failed" | "cancelled") {
+                        return Err(wf_err(
+                            ErrorCode::ValidationFailed,
+                            format!(
+                                "历史运行 `{prior_id}` 状态为 `{}`，仅允许对 failed 或 cancelled 的运行续跑",
+                                prior_rec.status
+                            ),
+                            "已完成或正在运行的实例不可作为续跑基线。",
+                        ));
+                    }
+                    if prior_meta.definition_sha256.as_deref() != Some(definition_sha256.as_str())
+                    {
+                        return Err(wf_err(
+                            ErrorCode::ValidationFailed,
+                            format!(
+                                "历史运行 `{prior_id}` 的定义摘要与目标修订不一致（prior={:?}, target={definition_sha256}），已拒绝跨版本续跑",
+                                prior_meta.definition_sha256
+                            ),
+                            "若工作流已更新，请显式指定原 __revision_id 续跑或发起全新运行。",
+                        ));
+                    }
+                    Some(
+                        prior_rec
+                            .node_logs
+                            .into_iter()
+                            .filter(|l| l.status == "succeeded")
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
 
                 let effective_trigger = trigger_kind
                     .as_deref()
@@ -2214,8 +2357,7 @@ impl CommandBus {
                     )
                     .map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))?;
 
-                let host = wf.target_execution_host.trim().to_string();
-                if host.is_empty() || host == "local" {
+                if is_local_host {
                     let (cancel_tx, cancel_rx) = watch::channel(false);
                     let (done_tx, done_rx) = watch::channel(false);
                     if let Ok(mut map) = active_workflow_runs().lock() {
@@ -2233,6 +2375,7 @@ impl CommandBus {
                         let run_id_bg = run_id.clone();
                         let trigger_bg = effective_trigger.clone();
                         let initial_bg = initial_rec.clone();
+                        let prior_bg = prior_succeeded_logs;
                         tokio::spawn(async move {
                             let mut running_rec = initial_bg.clone();
                             running_rec.status = "running".to_string();
@@ -2245,7 +2388,7 @@ impl CommandBus {
                                 caller: &caller_bg,
                                 ws_id: &ws_bg,
                             };
-                            let res = execute_workflow(
+                            let res = execute_workflow_with_resume(
                                 &wf_bg,
                                 Some(run_id_bg.clone()),
                                 exec_inputs,
@@ -2253,6 +2396,7 @@ impl CommandBus {
                                 &executor,
                                 &byo_specs,
                                 Some(cancel_rx),
+                                prior_bg.as_deref(),
                             )
                             .await;
                             let final_rec = match res {
@@ -2278,6 +2422,9 @@ impl CommandBus {
                         let mut extra = serde_json::Map::new();
                         extra.insert("accepted".to_string(), json!(true));
                         extra.insert("async".to_string(), json!(true));
+                        if let Some(ref prior_id) = retry_run_id {
+                            extra.insert("resumed_from_run_id".to_string(), json!(prior_id));
+                        }
                         return Ok(workflow_run_response_json(&initial_rec, &rev_meta, Some(extra)));
                     }
 
@@ -2286,7 +2433,7 @@ impl CommandBus {
                         caller,
                         ws_id: &ws_id,
                     };
-                    let res = execute_workflow(
+                    let res = execute_workflow_with_resume(
                         &wf,
                         Some(run_id.clone()),
                         exec_inputs,
@@ -2294,6 +2441,7 @@ impl CommandBus {
                         &executor,
                         &byo_specs,
                         Some(cancel_rx),
+                        prior_succeeded_logs.as_deref(),
                     )
                     .await;
                     let final_rec = match res {
@@ -2309,13 +2457,28 @@ impl CommandBus {
                             ..initial_rec.clone()
                         },
                     };
-                    let update_res = self.index.update_workflow_run(&final_rec);
+                    let update_res = self.index.update_workflow_run_if_not_terminal(&final_rec);
                     if let Ok(mut map) = active_workflow_runs().lock() {
                         map.remove(&run_id);
                     }
                     let _ = done_tx.send(true);
-                    update_res.map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))?;
-                    return Ok(workflow_run_response_json(&final_rec, &rev_meta, None));
+                    let updated = update_res
+                        .map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                    let persisted_rec = if updated {
+                        final_rec
+                    } else {
+                        self.index
+                            .get_workflow_run(&run_id)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(final_rec)
+                    };
+                    let extra = retry_run_id.map(|prior_id| {
+                        let mut m = serde_json::Map::new();
+                        m.insert("resumed_from_run_id".to_string(), json!(prior_id));
+                        m
+                    });
+                    return Ok(workflow_run_response_json(&persisted_rec, &rev_meta, extra));
                 }
 
                 // Remote runner dispatch (supports both `?async_mode=true` async acceptance & default sync).
@@ -2362,15 +2525,25 @@ impl CommandBus {
                             }
                             Ok(workflow_run_response_json(&remote_rec, &rev_meta, Some(extra)))
                         } else {
-                            self.index
-                                .update_workflow_run(&remote_rec)
+                            let updated = self
+                                .index
+                                .update_workflow_run_if_not_terminal(&remote_rec)
                                 .map_err(|e| wf_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                            let persisted_rec = if updated {
+                                remote_rec
+                            } else {
+                                self.index
+                                    .get_workflow_run(&run_id)
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or(remote_rec)
+                            };
                             let extra = persistence_warning.map(|w| {
                                 let mut m = serde_json::Map::new();
                                 m.insert("persistence_warning".to_string(), json!(w));
                                 m
                             });
-                            Ok(workflow_run_response_json(&remote_rec, &rev_meta, extra))
+                            Ok(workflow_run_response_json(&persisted_rec, &rev_meta, extra))
                         }
                     }
                     Err(cmd_err) => {
@@ -2381,7 +2554,7 @@ impl CommandBus {
                             finished_at: Some(Utc::now().to_rfc3339()),
                             ..initial_rec
                         };
-                        let _ = self.index.update_workflow_run(&failed);
+                        let _ = self.index.update_workflow_run_if_not_terminal(&failed);
                         Err(cmd_err)
                     }
                 }
@@ -3944,6 +4117,8 @@ mod tests {
                 None,
                 CommandRequest::WorkflowList {
                     workspace_id: Some(org_ws_id.into()),
+                    limit: None,
+                    offset: None,
                 },
             )
             .await;
@@ -3991,6 +4166,8 @@ mod tests {
                 CommandRequest::WorkflowGet {
                     workflow_id: "wf_future_disk".into(),
                     workspace_id: None,
+                    limit: None,
+                    offset: None,
                 },
             )
             .await;

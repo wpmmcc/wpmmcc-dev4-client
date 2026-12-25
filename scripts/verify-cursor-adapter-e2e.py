@@ -2,20 +2,128 @@
 """Verify real Cursor Agent discovery using product-generated project MCP configuration."""
 
 import argparse
+import http.client
 import json
 import os
 from pathlib import Path
 import re
 import runpy
+import secrets
 import subprocess
 import tempfile
+import threading
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = {
+    "ade_task_claim", "ade_task_list", "ade_task_progress", "ade_task_submit",
+    "data_connection_invoke", "data_connection_list", "deploy_recipe_submit",
     "env_control", "get_project_brief", "manage_issues", "manage_operation", "manage_spec",
     "prepare_release_artifacts", "request_user_decision", "submit_for_testing", "sync_project_assets",
-    "update_board_card", "vcs_checkpoint",
+    "update_board_card", "vcs_checkpoint", "workflow_inspect", "workflow_trigger",
 }
+
+
+def clean_env(home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "PATH": os.defpath,
+        "NO_PROXY": "127.0.0.1,localhost",
+        "no_proxy": "127.0.0.1,localhost",
+    }
+    for key in ("LANG", "LC_ALL", "TMPDIR"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    if extra:
+        env.update(extra)
+    return env
+
+
+def stop_proc(proc: subprocess.Popen | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+class DesktopUiBridge:
+    def __init__(self, desktop_bin: Path, home: Path, profile: str, extra_env: dict[str, str] | None = None):
+        self.desktop_bin = desktop_bin
+        self.home = home
+        self.profile = profile
+        self.extra_env = extra_env or {}
+        self.token = secrets.token_hex(24)
+        self.proc: subprocess.Popen | None = None
+        self.host = "127.0.0.1"
+        self.port = 0
+
+    def start(self) -> None:
+        env = clean_env(self.home, {**self.extra_env, "WPMMCC_UI_BRIDGE_TOKEN": self.token})
+        self.proc = subprocess.Popen(
+            [str(self.desktop_bin), "--profile", self.profile, "--ui-bridge", "127.0.0.1:0"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert self.proc.stdout is not None and self.proc.stderr is not None
+        first_line = self.proc.stdout.readline().decode("utf-8", errors="replace").strip()
+        if not first_line:
+            err = self.proc.stderr.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"wpmmcc-desktop --ui-bridge exited early: {err}")
+        banner = json.loads(first_line)
+        listen_addr = banner["listen_addr"]
+        self.host, port_s = listen_addr.rsplit(":", 1)
+        self.port = int(port_s)
+        for stream in (self.proc.stdout, self.proc.stderr):
+            threading.Thread(target=lambda s=stream: s.read(), daemon=True).start()
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            try:
+                conn = http.client.HTTPConnection(self.host, self.port, timeout=2.0)
+                conn.request("GET", "/api/ui/health")
+                resp = conn.getresponse()
+                raw = resp.read()
+                conn.close()
+                if resp.status == 200 and json.loads(raw).get("ok"):
+                    return
+            except Exception:
+                pass
+            time.sleep(0.15)
+        raise RuntimeError("Timed out waiting for wpmmcc-desktop --ui-bridge /api/ui/health")
+
+    def dispatch(self, project_dir: Path | None, request: dict) -> dict:
+        body = json.dumps({
+            "project_dir": str(project_dir) if project_dir is not None else None,
+            "request": request,
+        }).encode("utf-8")
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=30.0)
+        try:
+            conn.request(
+                "POST",
+                "/api/ui/dispatch",
+                body=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Wpmmcc-Ui-Token": self.token,
+                },
+            )
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status != 200:
+                raise RuntimeError(f"POST /api/ui/dispatch failed HTTP {resp.status}: {raw!r}")
+            return json.loads(raw)
+        finally:
+            conn.close()
+
+    def stop(self) -> None:
+        stop_proc(self.proc)
+        self.proc = None
 
 
 def main():
@@ -30,7 +138,6 @@ def main():
     clean = {k: os.environ[k] for k in ("LANG", "LC_ALL", "TMPDIR") if k in os.environ}
     os.environ.clear()
     os.environ.update(clean, PATH=os.defpath)
-    helpers = runpy.run_path(str(ROOT / "scripts/verify-beginner-workflow-e2e.py"))
     git_checks = runpy.run_path(str(ROOT / "scripts/verify-git-import-e2e.py"))
     cli = ROOT / "target/debug/wpmmcc-dev"
     desktop = ROOT / "target/debug/wpmmcc-desktop"
@@ -42,14 +149,15 @@ def main():
         home.mkdir(mode=0o700)
         bin_dir.mkdir()
         (bin_dir / "cursor-agent").symlink_to(cursor)
-        env = helpers["clean_env"](home, {
+        extra_env = {
             "PATH": os.pathsep.join([str(bin_dir), os.defpath]),
             "AGENT_CLI_CREDENTIAL_STORE": "file", "DO_NOT_TRACK": "1",
             "XDG_CACHE_HOME": str(home / ".cache"), "NODE_DISABLE_COMPILE_CACHE": "1", "NO_COLOR": "1",
-        })
+        }
+        env = clean_env(home, extra_env)
         base = [str(cli), "--json", "--profile", profile]
         owner = subprocess.Popen([*base, "__owner"], env=env, stdout=subprocess.DEVNULL)
-        bridge = helpers["DesktopUiBridge"](desktop, home, profile)
+        bridge = DesktopUiBridge(desktop, home, profile, extra_env=extra_env)
 
         def cli_call(*command):
             proc = subprocess.run([*base, *command], env=env, capture_output=True, text=True, timeout=20)
@@ -88,7 +196,7 @@ def main():
 
             def cursor_call(*command):
                 proc = subprocess.run(
-                    [str(cursor), "--workspace", str(project), "mcp", *command],
+                    [str(cursor), "--trust", "--workspace", str(project), "mcp", *command],
                     cwd=nested, env=env, capture_output=True, text=True, timeout=25,
                 )
                 assert proc.returncode == 0, (command, proc.stdout[-1500:], proc.stderr[-1500:])
@@ -98,7 +206,7 @@ def main():
             result = cursor_call("list-tools", "wpmmcc-dev")
             assert all(re.search(rf"\b{tool}\b", result) for tool in TOOLS), result
             assert not re.search(r"\b(project_delete|release_export|agent_install)\b", result), result
-            print("PASS actual Cursor Agent from a nested cwd loaded 11 tools from Desktop-installed config", flush=True)
+            print("PASS actual Cursor Agent from a nested cwd loaded 20 tools from Desktop-installed config", flush=True)
 
             adapter("uninstall")
             assert json.loads(cfg.read_text())["mcpServers"] == {"user-fixture": other}
@@ -107,7 +215,7 @@ def main():
             print("PASS project uninstall preserved the other server and did not write global MCP config", flush=True)
         finally:
             bridge.stop()
-            helpers["stop_proc"](owner)
+            stop_proc(owner)
 
 
 if __name__ == "__main__":

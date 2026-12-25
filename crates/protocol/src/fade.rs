@@ -1233,32 +1233,279 @@ pub struct FadeAppUninstallPreview {
     pub impact_summary: String,
 }
 
+/// Strict SPDX modifiable-license evaluator (`B04` / `Q08`).
+///
+/// Parses SPDX expressions with `AND`, `OR`, `WITH`, and parentheses against an explicit allowlist
+/// of OSI permissive/copyleft and modifiable Creative Commons licenses.
+/// Strictly fail-closed on empty strings, `UNLICENSED`, `unknown`, `NONE`, `SEE LICENSE*`,
+/// `Proprietary*`, `All Rights Reserved`, `Commercial*`, `Closed*`, `BUSL-*`, `SSPL-*`,
+/// `*-ND*`, `LicenseRef-*`, malformed expressions, and arbitrary unrecognized identifiers.
+pub fn spdx_license_allows_derivation(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Tok<'a> {
+        LParen,
+        RParen,
+        And,
+        Or,
+        With,
+        Ident(&'a str),
+    }
+
+    fn tokenize(input: &str) -> Option<Vec<Tok<'_>>> {
+        let bytes = input.as_bytes();
+        let mut tokens = Vec::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b' ' | b'\t' | b'\r' | b'\n' => {
+                    i += 1;
+                }
+                b'(' => {
+                    tokens.push(Tok::LParen);
+                    i += 1;
+                }
+                b')' => {
+                    tokens.push(Tok::RParen);
+                    i += 1;
+                }
+                _ => {
+                    let start = i;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'+') {
+                            i += 1;
+                        } else if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'(' | b')') {
+                            break;
+                        } else {
+                            return None;
+                        }
+                    }
+                    let word = &input[start..i];
+                    if word.is_empty() {
+                        return None;
+                    }
+                    let tok = match word {
+                        "AND" => Tok::And,
+                        "OR" => Tok::Or,
+                        "WITH" => Tok::With,
+                        _ => Tok::Ident(word),
+                    };
+                    tokens.push(tok);
+                }
+            }
+        }
+        if tokens.is_empty() {
+            None
+        } else {
+            Some(tokens)
+        }
+    }
+
+    fn is_invalid_spdx_placeholder(id: &str) -> bool {
+        let lower = id.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "" | "unlicensed" | "unknown" | "none" | "noassertion"
+        )
+    }
+
+    fn is_allowed_spdx_license_id(id: &str) -> bool {
+        let lower = id.to_ascii_lowercase();
+        if lower.is_empty()
+            || lower.starts_with("licenseref-")
+            || lower.starts_with("documentref-")
+            || lower.starts_with("proprietary")
+            || lower.starts_with("commercial")
+            || lower.starts_with("closed")
+            || lower.starts_with("busl-")
+            || lower.starts_with("sspl-")
+            || lower.contains("-nd")
+        {
+            return false;
+        }
+        matches!(
+            lower.as_str(),
+            "mit"
+                | "mit-0"
+                | "apache-2.0"
+                | "bsd-2-clause"
+                | "bsd-2-clause-patent"
+                | "bsd-3-clause"
+                | "isc"
+                | "mpl-2.0"
+                | "gpl-2.0-only"
+                | "gpl-2.0-or-later"
+                | "gpl-2.0"
+                | "gpl-2.0+"
+                | "gpl-3.0-only"
+                | "gpl-3.0-or-later"
+                | "gpl-3.0"
+                | "gpl-3.0+"
+                | "lgpl-2.1-only"
+                | "lgpl-2.1-or-later"
+                | "lgpl-2.1"
+                | "lgpl-2.1+"
+                | "lgpl-3.0-only"
+                | "lgpl-3.0-or-later"
+                | "lgpl-3.0"
+                | "lgpl-3.0+"
+                | "agpl-3.0-only"
+                | "agpl-3.0-or-later"
+                | "agpl-3.0"
+                | "agpl-3.0+"
+                | "unlicense"
+                | "0bsd"
+                | "cc0-1.0"
+                | "cc-by-4.0"
+                | "cc-by-sa-4.0"
+                | "cc-by-3.0"
+                | "cc-by-sa-3.0"
+                | "zlib"
+                | "bsl-1.0"
+                | "epl-2.0"
+                | "eupl-1.2"
+                | "postgresql"
+                | "wtfpl"
+                | "artistic-2.0"
+        )
+    }
+
+    fn is_allowed_spdx_exception_id(id: &str) -> bool {
+        let lower = id.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "llvm-exception"
+                | "classpath-exception-2.0"
+                | "gcc-exception-3.1"
+                | "bison-exception-2.2"
+                | "autoconf-exception-2.0"
+                | "autoconf-exception-3.0"
+                | "font-exception-2.0"
+                | "libtool-exception"
+                | "universal-foss-exception-1.0"
+                | "linux-syscall-note"
+                | "swift-exception"
+        )
+    }
+
+    struct Parser<'a> {
+        tokens: Vec<Tok<'a>>,
+        pos: usize,
+    }
+
+    impl<'a> Parser<'a> {
+        fn peek(&self) -> Option<&Tok<'a>> {
+            self.tokens.get(self.pos)
+        }
+
+        fn next(&mut self) -> Option<&Tok<'a>> {
+            let tok = self.tokens.get(self.pos)?;
+            self.pos += 1;
+            Some(tok)
+        }
+
+        fn parse_or(&mut self) -> Option<bool> {
+            let mut acc = self.parse_and()?;
+            while matches!(self.peek(), Some(Tok::Or)) {
+                self.next();
+                let rhs = self.parse_and()?;
+                acc = acc || rhs;
+            }
+            Some(acc)
+        }
+
+        fn parse_and(&mut self) -> Option<bool> {
+            let mut acc = self.parse_primary()?;
+            while matches!(self.peek(), Some(Tok::And)) {
+                self.next();
+                let rhs = self.parse_primary()?;
+                acc = acc && rhs;
+            }
+            Some(acc)
+        }
+
+        fn parse_primary(&mut self) -> Option<bool> {
+            match self.next()? {
+                Tok::LParen => {
+                    let val = self.parse_or()?;
+                    if !matches!(self.next(), Some(Tok::RParen)) {
+                        return None;
+                    }
+                    Some(val)
+                }
+                Tok::Ident(id) => {
+                    let id = *id;
+                    if is_invalid_spdx_placeholder(id) {
+                        return None;
+                    }
+                    let base_ok = is_allowed_spdx_license_id(id);
+                    if matches!(self.peek(), Some(Tok::With)) {
+                        self.next();
+                        let exc = match self.next()? {
+                            Tok::Ident(e) => *e,
+                            _ => return None,
+                        };
+                        if is_invalid_spdx_placeholder(exc) {
+                            return None;
+                        }
+                        Some(base_ok && is_allowed_spdx_exception_id(exc))
+                    } else {
+                        Some(base_ok)
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
+
+    let Some(tokens) = tokenize(trimmed) else {
+        return false;
+    };
+    let mut parser = Parser { tokens, pos: 0 };
+    match parser.parse_or() {
+        Some(allowed) if parser.pos == parser.tokens.len() => allowed,
+        _ => false,
+    }
+}
+
 /// `Q08` & `F04-03`: Application -> Development Project conversion validator.
-/// Must have ALL THREE: ① source code (`!has_only_runtime_volumes`), ② modifiable license, ③ permission in same workspace!
+/// Must have ALL FOUR:
+/// ① `app_type` is `ProjectOutput` or `ContainerService` (never `Shortcut` or `DataConnection`),
+/// ② verifiable source archive (`has_source_code && !source_archive_path.is_empty()`),
+/// ③ modifiable license (`license_allows_modification && spdx_license_allows_derivation(&license_spdx)`),
+/// ④ `ProjectCreate` permission in the same workspace!
 pub fn evaluate_q08_app_to_project_conversion(
     app: &FadeApplication,
     auth_check: Result<(), String>,
 ) -> Result<(), String> {
+    if !matches!(
+        app.app_type,
+        FadeAppType::ProjectOutput | FadeAppType::ContainerService
+    ) {
+        return Err(format!(
+            "Q08_APP_TYPE_UNSUPPORTED: 应用类型 `{:?}` 不支持派生为开发项目",
+            app.app_type
+        ));
+    }
     if !app.has_source_code
-        || (app
+        || app
             .source_archive_path
             .as_deref()
             .unwrap_or("")
             .trim()
             .is_empty()
-            && app
-                .source_project_root_path
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .is_empty())
     {
         return Err(
             "Q08_SOURCE_CODE_MISSING: 该应用仅包含运行镜像或运行时数据卷，不含可编辑源码包，禁止将运行数据当作源码转为开发项目"
                 .into(),
         );
     }
-    if !app.license_allows_modification {
+    if !app.license_allows_modification || !spdx_license_allows_derivation(&app.license_spdx) {
         return Err(format!(
             "Q08_LICENSE_DISALLOWS_MODIFICATION: 当前应用许可证 `{}` 不允许二次修改或派生开发项目",
             app.license_spdx
@@ -2236,5 +2483,174 @@ mod tests {
         owner_grant.role = FadeOrgRole::Owner;
         assert!(member_can_view_org_app(&owner_grant, &container_app));
         assert!(member_can_view_org_project(&owner_grant, "proj_erp"));
+    }
+
+    #[test]
+    fn b04_spdx_license_evaluator_and_q08_derivation_matrix() {
+        // Allowed OSI permissive/copyleft & modifiable CC licenses + compound expressions
+        for allowed in [
+            "MIT",
+            "Apache-2.0",
+            "BSD-2-Clause",
+            "BSD-3-Clause",
+            "ISC",
+            "MPL-2.0",
+            "GPL-2.0-only",
+            "GPL-2.0-or-later",
+            "GPL-3.0-only",
+            "GPL-3.0-or-later",
+            "LGPL-2.1-only",
+            "LGPL-2.1-or-later",
+            "LGPL-3.0-only",
+            "LGPL-3.0-or-later",
+            "AGPL-3.0-only",
+            "AGPL-3.0-or-later",
+            "Unlicense",
+            "0BSD",
+            "CC0-1.0",
+            "CC-BY-4.0",
+            "CC-BY-SA-4.0",
+            "Zlib",
+            "BSL-1.0",
+            "EPL-2.0",
+            "EUPL-1.2",
+            "PostgreSQL",
+            "WTFPL",
+            "Artistic-2.0",
+            "GPL-3.0",
+            "GPL-2.0",
+            "AGPL-3.0",
+            "LGPL-3.0",
+            "LGPL-2.1",
+            "MIT OR Apache-2.0",
+            "MIT AND Apache-2.0",
+            "(MIT OR Apache-2.0) AND BSD-3-Clause",
+            "Apache-2.0 WITH LLVM-exception",
+            "GPL-2.0-only WITH Classpath-exception-2.0",
+        ] {
+            assert!(
+                spdx_license_allows_derivation(allowed),
+                "expected SPDX `{allowed}` to allow derivation"
+            );
+        }
+
+        // Strictly rejected licenses, placeholders, proprietary/source-available, ND, LicenseRef, and invalid syntax
+        for rejected in [
+            "",
+            "   ",
+            "UNLICENSED",
+            "unknown",
+            "NONE",
+            "NOASSERTION",
+            "SEE LICENSE IN LICENSE.md",
+            "Proprietary",
+            "Proprietary-No-Modify",
+            "All Rights Reserved",
+            "Commercial",
+            "Commercial-1.0",
+            "Closed",
+            "Closed-Source",
+            "BUSL-1.1",
+            "SSPL-1.0",
+            "CC-BY-ND-4.0",
+            "CC-BY-NC-ND-4.0",
+            "LicenseRef-n8n-Sustainable-Use",
+            "LicenseRef-Custom-Open",
+            "Arbitrary-Unrecognized-1.0",
+            "MIT AND UNLICENSED",
+            "MIT AND CC-BY-ND-4.0",
+            "MIT AND BUSL-1.1",
+            "MIT AND LicenseRef-Proprietary",
+            "MIT OR UNLICENSED",
+            "BUSL-1.1 OR SSPL-1.0",
+            "(MIT OR Apache-2.0) AND Proprietary-1.0",
+            "MIT OR",
+            "(MIT",
+            "MIT)",
+            "()",
+            "Apache-2.0 WITH LicenseRef-Evil",
+            "MIT\nApache-2.0",
+        ] {
+            assert!(
+                !spdx_license_allows_derivation(rejected),
+                "expected SPDX `{rejected}` to be REJECTED for derivation"
+            );
+        }
+
+        // Q08 conversion validator: checks app_type, non-empty source_archive_path, BOTH license_allows_modification AND SPDX allowlist
+        let env = FadeAssetEnvelope {
+            workspace_id: PERSONAL_WORKSPACE_ID.into(),
+            workspace_type: FadeWorkspaceType::Personal,
+            organization_id: None,
+            asset_type: FadeAssetType::Application,
+            asset_id: "fapp_b04".into(),
+            display_name: "B04 App".into(),
+            owner_id: "local".into(),
+            created_by: "local".into(),
+            policy_version: 1,
+            host_id: None,
+            remote_only: false,
+            export_allowed: true,
+            created_at: "2026-12-25T00:00:00Z".into(),
+            updated_at: "2026-12-25T00:00:00Z".into(),
+        };
+        let base_app = FadeApplication {
+            envelope: env,
+            app_id: "fapp_b04".into(),
+            name: "B04 App".into(),
+            app_type: FadeAppType::ProjectOutput,
+            origin_kind: "project_release".into(),
+            source_template_id: None,
+            source_project_id: Some("proj_orig".into()),
+            source_project_root_path: Some("/tmp/proj_orig".into()),
+            source_archive_path: Some("/tmp/release.tar.gz".into()),
+            has_source_code: true,
+            license_spdx: "MIT".into(),
+            license_allows_modification: true,
+            active_release_id: Some("frel_1".into()),
+            shortcut_spec: None,
+            data_connection_spec: None,
+            workflow_node_capable: true,
+            workflow_node_descriptor: None,
+        };
+        assert!(evaluate_q08_app_to_project_conversion(&base_app, Ok(())).is_ok());
+
+        // Shortcut and DataConnection are always rejected even if fields are fabricated
+        let mut sc_app = base_app.clone();
+        sc_app.app_type = FadeAppType::Shortcut;
+        assert!(
+            evaluate_q08_app_to_project_conversion(&sc_app, Ok(()))
+                .unwrap_err()
+                .contains("Q08_APP_TYPE_UNSUPPORTED")
+        );
+        let mut dc_app = base_app.clone();
+        dc_app.app_type = FadeAppType::DataConnection;
+        assert!(
+            evaluate_q08_app_to_project_conversion(&dc_app, Ok(()))
+                .unwrap_err()
+                .contains("Q08_APP_TYPE_UNSUPPORTED")
+        );
+
+        // Missing source_archive_path must be rejected even if source_project_root_path is present
+        let mut no_archive = base_app.clone();
+        no_archive.source_archive_path = None;
+        assert!(
+            evaluate_q08_app_to_project_conversion(&no_archive, Ok(()))
+                .unwrap_err()
+                .contains("Q08_SOURCE_CODE_MISSING")
+        );
+
+        // Even if boolean license_allows_modification was forced true, disallowed SPDX MUST fail closed
+        for bad_lic in ["UNLICENSED", "CC-BY-ND-4.0", "LicenseRef-n8n-Sustainable-Use", "unknown"] {
+            let mut bad = base_app.clone();
+            bad.license_spdx = bad_lic.into();
+            bad.license_allows_modification = true;
+            assert!(
+                evaluate_q08_app_to_project_conversion(&bad, Ok(()))
+                    .unwrap_err()
+                    .contains("Q08_LICENSE_DISALLOWS_MODIFICATION"),
+                "disallowed SPDX `{bad_lic}` must fail Q08 even when boolean flag is true"
+            );
+        }
     }
 }

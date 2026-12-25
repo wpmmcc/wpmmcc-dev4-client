@@ -61,9 +61,9 @@ use wpmmcc_pm_engine::{atomic_write_bytes, atomic_write_json};
 use wpmmcc_protocol::GlobalIntegrationsSaveInput;
 use wpmmcc_protocol::{
     AdeDiffLineComment, AdeTaskAssignment, AgentExtendedConfig, BackupRestoreReport,
-    BackupSnapshotRecord, BoardCard, BoardColumn, CommandError, CommandRequest, ErrorCode,
-    IntegrationProbeItem, IssueRecord, IssueStatus, ManagedContainerRecord, MockServicesStatus,
-    TemplateInstallTask, WpmmccProject,
+    BackupSnapshotRecord, BoardCard, BoardColumn, ChecklistItem, CommandError, CommandRequest,
+    ErrorCode, IntegrationProbeItem, IssueRecord, IssueStatus, ManagedContainerRecord,
+    MockServicesStatus, TemplateInstallTask, WpmmccProject,
 };
 
 use crate::{CallerContext, CommandBus};
@@ -88,6 +88,20 @@ pub const MOCK_CF_ACCOUNT_ID: &str = "mock_cf_acct_wpmmcc";
 pub const MOCK_CF_TOKEN: &str = "cf_tun_mock_bearer_2026";
 #[cfg(any(test, feature = "mock-suite"))]
 pub const MOCK_GIT_TOKEN: &str = "ghp_mock_git_pat_2026";
+
+fn ensure_ade_not_merged(assignment: &AdeTaskAssignment) -> Result<(), CommandError> {
+    if assignment.status == "merged_pending_acceptance"
+        || (assignment.status == "resolved" && assignment.lifecycle_mode == "stateful_worktree")
+    {
+        return Err(CommandError {
+            code: ErrorCode::VersionConflict,
+            message: "ADE_REVIEW_ALREADY_MERGED: 该任务差异已合并，不能重放审阅或执行。".into(),
+            hint: "请在看板或缺陷页核对独立验收结果；需要新改动时请创建后续任务。".into(),
+            retryable: false,
+        });
+    }
+    Ok(())
+}
 
 fn bad_req(msg: impl Into<String>) -> CommandError {
     CommandError {
@@ -1298,9 +1312,9 @@ async fn run_worktree_verification_tests(
         return WorktreeTestOutcome {
             command: None,
             executed: false,
-            passed: true,
+            passed: false,
             exit_code: None,
-            output: "未检测到 run.json smoke_command 或标准测试套件，跳过自动化测试".to_string(),
+            output: "未检测到 run.json smoke_command 或标准测试套件，自动化测试未执行；不计为通过".to_string(),
         };
     };
 
@@ -2755,6 +2769,11 @@ impl CommandBus {
         } else {
             return Err(bad_req("还原项目备份时请指定目标目录 (target_dir)"));
         };
+        crate::backup_crypto::preflight_validate_restore_archive(
+            &archive_bytes,
+            &rec.scope,
+            &restore_root,
+        )?;
         fs::create_dir_all(&restore_root)
             .map_err(|e| io_err(format!("创建还原目标目录失败: {e}")))?;
 
@@ -2776,13 +2795,18 @@ impl CommandBus {
             .map_err(|e| io_err(format!("读取备份条目失败: {e}")))?
         {
             let mut entry = entry_res.map_err(|e| io_err(format!("损坏的备份条目: {e}")))?;
+            let entry_type = entry.header().entry_type();
             let rel_path = entry
                 .path()
                 .map_err(|e| io_err(format!("非法备份路径: {e}")))?
                 .into_owned();
+            crate::backup_crypto::validate_restore_tar_entry(entry_type, &rel_path)?;
             let rel_str = rel_path.to_string_lossy().to_string();
-            if rel_str.contains("..") || rel_path.is_absolute() {
-                return Err(bad_req(format!("拦截备份包路径越界条目: {rel_str}")));
+            if entry_type.is_dir() {
+                let dest_dir = restore_root.join(&rel_path);
+                fs::create_dir_all(&dest_dir)
+                    .map_err(|e| io_err(format!("创建还原目录 `{}` 失败: {e}", dest_dir.display())))?;
+                continue;
             }
             // Do not overwrite the active backups ledger itself during an application restore
             if rec.scope == "application" && rel_str.ends_with("backups-ledger.json") {
@@ -3302,6 +3326,7 @@ impl CommandBus {
             .position(|a| a.assignment_id == assignment_id.trim())
             .ok_or_else(|| bad_req(format!("未找到 ADE 任务指派单: {assignment_id}")))?;
 
+        ensure_ade_not_merged(&assignments[idx])?;
         let is_deploy_continuation = assignments[idx].item_kind == "deploy_continuation"
             || assignments[idx].task_category.as_deref() == Some("deploy_continuation")
             || assignments[idx].continuation_ticket.is_some();
@@ -4230,43 +4255,6 @@ impl CommandBus {
             assignments[idx].linked_fade_task_id = Some(ftid);
         }
 
-        // Sync Kanban board to `Testing` ("待我测试") or Issue to `ReadyForRetest`
-        if pdir.join("wpmmcc.json").is_file() {
-            if item_kind == "board_task" {
-                let _ = Box::pin(self.dispatch(
-                    &CallerContext::HumanUi,
-                    Some(&pdir),
-                    CommandRequest::BoardUpsert {
-                        card_id: Some(item_id.clone()),
-                        title: title.clone(),
-                        column: BoardColumn::Testing,
-                        note: Some(format!(
-                            "Agent `{agent_id}` 已生成 {} 个文件变更 Diff，请在看板 ADE 审查后合并",
-                            changed_files.len()
-                        )),
-                        expected_revision: None,
-                        claimed_by: Some(agent_id.clone()),
-                    },
-                ))
-                .await;
-            } else if item_kind == "test_bug" {
-                let _ = Box::pin(self.dispatch(
-                    &CallerContext::HumanUi,
-                    Some(&pdir),
-                    CommandRequest::IssueResolve {
-                        issue_id: item_id.clone(),
-                        fix_summary_plain: format!(
-                            "Agent `{agent_id}` 在隔离 Worktree 中完成缺陷修复与回归用例 ({} files)",
-                            changed_files.len()
-                        ),
-                        knowledge_note: None,
-                        agent_id: Some(agent_id.clone()),
-                    },
-                ))
-                .await;
-            }
-        }
-
         let review_lock = write_ade_review_lock(&wt_dir, &assignments[idx].assignment_id, &diff_snap)?;
 
         let updated = assignments[idx].clone();
@@ -4384,6 +4372,15 @@ impl CommandBus {
             .iter()
             .position(|a| a.assignment_id == assignment_id.trim())
             .ok_or_else(|| bad_req(format!("未找到 ADE 任务指派单: {assignment_id}")))?;
+        ensure_ade_not_merged(&assignments[idx])?;
+        if decision.trim() == "approve_merge" && assignments[idx].status == "changes_requested" {
+            return Err(CommandError {
+                code: ErrorCode::VersionConflict,
+                message: "ADE_REVIEW_RESUBMIT_REQUIRED: 该差异已打回或合并后测试失败，Agent 必须重新提交后才能批准".into(),
+                hint: "请等待新的 ade.task.submit 并重新审阅最新差异；不要重复应用旧差异。".into(),
+                retryable: false,
+            });
+        }
 
         let now = Utc::now().to_rfc3339();
         let pdir = PathBuf::from(&assignments[idx].project_dir);
@@ -4417,6 +4414,7 @@ impl CommandBus {
         let title = assignments[idx].title.clone();
 
         let mut merge_receipt: Option<Value> = None;
+        let mut business_sync_error: Option<CommandError> = None;
 
         match decision.trim() {
             "request_changes" => {
@@ -4475,6 +4473,10 @@ impl CommandBus {
                         .await;
                     }
                 }
+                self.settle_ade_review_l3_requests(
+                    assignment_id,
+                    &assignments[idx].project_dir,
+                )?;
             }
             "approve_merge" => {
                 if !wt_dir.is_dir() {
@@ -4558,6 +4560,28 @@ impl CommandBus {
                         retryable: false,
                     });
                 }
+
+                // External submissions can bypass execute's issue claim. Resolve rechecks
+                // under the project lock, since the test command may change the record.
+                let is_project = pdir.join("wpmmcc.json").is_file();
+                if is_project && item_kind == "test_bug" {
+                    Self::read_resolvable_issue(&pdir, &item_id).map_err(|err| CommandError {
+                        message: format!("ADE_REVIEW_ISSUE_UNAVAILABLE: 未合并文件：{}", err.message),
+                        hint: "请先核对关联缺陷是否存在且未关闭。".into(),
+                        ..err
+                    })?;
+                }
+                let expected_revision = if is_project && item_kind == "board_task" {
+                    let path = crate::sandbox::safe_join_in_sandbox(
+                        &pdir,
+                        &format!("board/{item_id}.json"),
+                    )?;
+                    Some(crate::read_json_optional::<BoardCard>(&path).map_or(0, |card| card.revision))
+                } else {
+                    None
+                };
+
+                self.settle_ade_review_l3_requests(assignment_id.trim(), &assignments[idx].project_dir)?;
 
                 // 1. Pre-merge `.tar.zst` safety checkpoint
                 let cp_path = pdir
@@ -4678,7 +4702,7 @@ impl CommandBus {
                     return Err(CommandError {
                         code: ErrorCode::ValidationFailed,
                         message: format!(
-                            "合并后主工作区验证测试 `{}` 失败 (exit={:?})；安全快照已保存于 {}",
+                            "ADE_POST_MERGE_TEST_FAILED: 合并后主工作区验证测试 `{}` 失败 (exit={:?})；安全快照已保存于 {}",
                             post_merge_test.command.as_deref().unwrap_or("test"),
                             post_merge_test.exit_code,
                             cp_path.display()
@@ -4688,9 +4712,9 @@ impl CommandBus {
                     });
                 }
 
-                assignments[idx].status = "resolved".to_string();
+                assignments[idx].status = "merged_pending_acceptance".to_string();
                 assignments[idx].interactions.push(format!(
-                    "[{now}] 人工审查通过并在本地应用 {} 个变更文件至主工作区 (未执行远端 Git 合并 · 安全快照: {}){}{}",
+                    "[{now}] 人工审查通过并在本地应用 {} 个变更文件至主工作区 (未执行远端 Git 合并 · 安全快照: {}){}{}；等待独立业务验收",
                     merged_files.len(),
                     cp_path
                         .file_name()
@@ -4702,7 +4726,7 @@ impl CommandBus {
                             post_merge_test.command.as_deref().unwrap_or("test")
                         )
                     } else {
-                        String::new()
+                        " [合并后自动测试未执行，不计为通过]".to_string()
                     },
                     if note_s.is_empty() {
                         String::new()
@@ -4720,53 +4744,76 @@ impl CommandBus {
                     "safety_checkpoint_path": cp_path.to_string_lossy(),
                     "applied_locally": true,
                     "remote_merged": false,
+                    "post_merge_test": post_merge_test,
+                    "business_acceptance_required": true,
                 }));
 
-                // 3. Sync Kanban board card to `Done` or Issue to `Closed`
-                if pdir.join("wpmmcc.json").is_file() {
+                if is_project {
                     if item_kind == "board_task" {
-                        // Force-complete card or directly write Done state cleanly
-                        let done_res = Box::pin(self.dispatch(
+                        let diff_label: String = current_snap.diff_sha256.chars().take(12).collect();
+                        let (test_action, test_expected) = if post_merge_test.executed {
+                            (
+                                "查看合并后的自动测试记录，并完成自动测试未覆盖的手工检查",
+                                "自动测试通过记录已核对，手工验收结果符合预期",
+                            )
+                        } else {
+                            (
+                                "记录本次自动测试未执行，并手工验证本次变更",
+                                "未执行不被当作通过，手工验收结果已明确记录",
+                            )
+                        };
+                        let submitted = Box::pin(self.dispatch(
                             &CallerContext::HumanUi,
                             Some(&pdir),
-                            CommandRequest::BoardComplete {
+                            CommandRequest::TestSubmit {
                                 card_id: item_id.clone(),
-                                force: true,
-                                expected_revision: None,
+                                summary_plain: format!(
+                                    "ADE 任务 `{assignment_id}` 的差异已审查并本地合并，请独立验收“{title}”。"
+                                ),
+                                checklist: vec![
+                                    ChecklistItem {
+                                        step: 1,
+                                        action: "按原任务要求打开相关页面或入口，完整操作一遍".to_string(),
+                                        expected: format!("实际结果符合任务“{title}”，没有新增错误"),
+                                        passed: false,
+                                    },
+                                    ChecklistItem {
+                                        step: 2,
+                                        action: "核对本次合并的差异和相邻功能".to_string(),
+                                        expected: format!("差异 {diff_label} 已应用，原有功能未受影响"),
+                                        passed: false,
+                                    },
+                                    ChecklistItem {
+                                        step: 3,
+                                        action: test_action.to_string(),
+                                        expected: test_expected.to_string(),
+                                        passed: false,
+                                    },
+                                ],
+                                expected_revision,
                             },
                         ))
                         .await;
-                        if !done_res.ok {
-                            let card_file = pdir.join("board").join(format!("{item_id}.json"));
-                            if card_file.is_file()
-                                && let Ok(raw) = fs::read_to_string(&card_file)
-                                && let Ok(mut card) = serde_json::from_str::<BoardCard>(&raw)
-                            {
-                                card.column = BoardColumn::Done;
-                                card.updated_at = now.clone();
-                                let _ = atomic_write_json(&card_file, &card);
-                            }
+                        if !submitted.ok {
+                            business_sync_error = submitted.error;
                         }
                     } else if item_kind == "test_bug" {
-                        let ver_res = Box::pin(self.dispatch(
+                        let resolved = Box::pin(self.dispatch(
                             &CallerContext::HumanUi,
                             Some(&pdir),
-                            CommandRequest::IssueVerify {
+                            CommandRequest::IssueResolve {
                                 issue_id: item_id.clone(),
-                                approved: true,
+                                fix_summary_plain: format!(
+                                    "ADE 任务 `{assignment_id}` 已审查并本地合并 {} 个文件；等待独立复测。",
+                                    merged_files.len()
+                                ),
+                                knowledge_note: None,
+                                agent_id: None,
                             },
                         ))
                         .await;
-                        if !ver_res.ok {
-                            let iss_file = pdir.join("issues").join(format!("{item_id}.json"));
-                            if iss_file.is_file()
-                                && let Ok(raw) = fs::read_to_string(&iss_file)
-                                && let Ok(mut iss) = serde_json::from_str::<IssueRecord>(&raw)
-                            {
-                                iss.status = IssueStatus::Closed;
-                                iss.updated_at = now;
-                                let _ = atomic_write_json(&iss_file, &iss);
-                            }
+                        if !resolved.ok {
+                            business_sync_error = resolved.error;
                         }
                     }
                 }
@@ -4808,10 +4855,30 @@ impl CommandBus {
             assignments[idx].linked_fade_task_id = Some(ftid);
         }
 
+        if business_sync_error.is_some() {
+            let failed_at = Utc::now().to_rfc3339();
+            assignments[idx].interactions.push(format!(
+                "[{failed_at}] 本地文件已合并，但看板或缺陷的待验收状态同步失败；未自动完成任务或关闭缺陷"
+            ));
+            assignments[idx].updated_at = failed_at;
+        }
+
         let updated = assignments[idx].clone();
         self.rewrite_ade_task_markdown(&updated)?;
         atomic_write_json(&ade_tasks_file, &assignments)
             .map_err(|e| io_err(format!("保存 ADE 审查结果失败: {e}")))?;
+
+        if let Some(error) = business_sync_error {
+            return Err(CommandError {
+                code: error.code,
+                message: format!(
+                    "ADE_LOCAL_MERGED_BUT_ACCEPTANCE_SYNC_FAILED: 文件已在本地合并，但待验收状态同步失败: {}",
+                    error.message
+                ),
+                hint: "不会重复应用已合并差异。请通过正常看板提测或缺陷复测入口补齐验收状态。".to_string(),
+                retryable: false,
+            });
+        }
 
         if let Some(mut receipt) = merge_receipt {
             if let Some(obj) = receipt.as_object_mut() {
@@ -4821,6 +4888,54 @@ impl CommandBus {
         }
 
         Ok(json!({ "assignment": updated }))
+    }
+
+    pub(crate) fn settle_ade_business_acceptance(
+        &self,
+        project_dir: &Path,
+        item_kind: &str,
+        item_id: &str,
+    ) -> Result<usize, CommandError> {
+        let ade_tasks_file = self.v2_store_dir_pub()?.join("ade-assignments.json");
+        if !ade_tasks_file.is_file() {
+            return Ok(0);
+        }
+        let mut assignments = crate::v2_hub::read_json_vec::<AdeTaskAssignment>(&ade_tasks_file)?;
+        let canonical_project = project_dir.canonicalize().ok();
+        let now = Utc::now().to_rfc3339();
+        let mut settled = 0;
+        for rec in &mut assignments {
+            if rec.scope_kind != "project"
+                || rec.item_kind != item_kind
+                || rec.item_id != item_id
+                || rec.status != "merged_pending_acceptance"
+            {
+                continue;
+            }
+            let rec_dir = Path::new(&rec.project_dir);
+            let same_project = match (&canonical_project, rec_dir.canonicalize().ok()) {
+                (Some(expected), Some(actual)) => expected == &actual,
+                _ => rec_dir == project_dir,
+            };
+            if !same_project {
+                continue;
+            }
+            rec.status = "resolved".into();
+            rec.updated_at = now.clone();
+            rec.interactions.push(format!(
+                "[{now}] 独立业务验收已通过；Agent 任务现在才可结单"
+            ));
+            if let Ok(ftid) = self.upsert_linked_fade_task_from_ade(rec) {
+                rec.linked_fade_task_id = Some(ftid);
+            }
+            self.rewrite_ade_task_markdown(rec)?;
+            settled += 1;
+        }
+        if settled > 0 {
+            atomic_write_json(&ade_tasks_file, &assignments)
+                .map_err(|e| io_err(format!("保存独立验收后的 ADE 状态失败: {e}")))?;
+        }
+        Ok(settled)
     }
 
     fn rewrite_ade_task_markdown(&self, rec: &AdeTaskAssignment) -> Result<(), CommandError> {
@@ -5242,6 +5357,7 @@ impl CommandBus {
             .iter()
             .position(|a| a.assignment_id == clean_aid)
             .ok_or_else(|| bad_req(format!("未找到 ADE 任务指派单: {clean_aid}")))?;
+        ensure_ade_not_merged(&assignments[idx])?;
         if assignments[idx].status == "resolved" {
             return Err(bad_req("已验收完成的任务不可再次认领"));
         }
@@ -5490,6 +5606,7 @@ impl CommandBus {
             .iter()
             .position(|a| a.assignment_id == clean_aid)
             .ok_or_else(|| bad_req(format!("未找到 ADE 任务指派单: {clean_aid}")))?;
+        ensure_ade_not_merged(&assignments[idx])?;
         let now = Utc::now().to_rfc3339();
         if !changed_files.is_empty() {
             assignments[idx].changed_files = changed_files.to_vec();
@@ -6549,6 +6666,49 @@ impl CommandBus {
             .unwrap_or_default()
     }
 
+    fn settle_ade_review_l3_requests(
+        &self,
+        assignment_id: &str,
+        project_dir: &str,
+    ) -> Result<usize, CommandError> {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let pending = self
+            .index
+            .list_pending_l3_requests(now_ms)
+            .map_err(crate::pm_err_to_cmd_err)?;
+        let mut settled = 0;
+        for request in pending {
+            if request.command_id != "ade.task.review"
+                || request.project_dir.as_deref() != Some(project_dir)
+            {
+                continue;
+            }
+            let same_assignment = serde_json::from_str::<Value>(&request.request_json)
+                .ok()
+                .and_then(|payload| {
+                    payload
+                        .get("assignment_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .is_some_and(|id| id == assignment_id.trim());
+            if !same_assignment {
+                continue;
+            }
+            // The legacy queue has only pending/approved states. Consuming here only
+            // dequeues an already handled review; it never mints an execution ticket.
+            if self
+                .index
+                .consume_pending_l3_request(&request.request_id, now_ms)
+                .map_err(crate::pm_err_to_cmd_err)?
+                .is_some()
+            {
+                settled += 1;
+            }
+        }
+        Ok(settled)
+    }
+
     fn enqueue_l3_human_confirmation(
         &self,
         command_id: &str,
@@ -6611,6 +6771,21 @@ mod tests {
     use super::*;
     use crate::profile::ProfileConfig;
     use wpmmcc_protocol::ProjectProfile;
+
+    #[tokio::test]
+    async fn b01_missing_test_suite_is_not_reported_as_passed() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wpmmcc-b01-no-tests-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let outcome = run_worktree_verification_tests(&tmp, &[]).await;
+        assert!(!outcome.executed);
+        assert!(!outcome.passed);
+        assert_eq!(outcome.exit_code, None);
+        assert!(outcome.output.contains("不计为通过"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     #[tokio::test]
     async fn mock_sigv4_r2_oss_tunnel_git_and_backup_restore_closed_loop() {
@@ -6835,6 +7010,9 @@ mod tests {
         let after_exec: AdeTaskAssignment =
             serde_json::from_value(exec_data["assignment"].clone()).unwrap();
         assert_eq!(after_exec.status, "review_needed");
+        let before_review: BoardCard =
+            crate::read_json_optional(&proj_dir.join("board/TASK-88.json")).unwrap();
+        assert_eq!(before_review.column, BoardColumn::Doing);
         assert!(after_exec.diff_patch.contains("+export function resolve_TASK_88"));
         assert!(!after_exec.changed_files.is_empty());
         assert!(
@@ -6914,17 +7092,66 @@ mod tests {
         assert!(approve_res.ok, "approve failed: {:?}", approve_res.error);
         let final_assign: AdeTaskAssignment =
             serde_json::from_value(approve_res.data.unwrap()["assignment"].clone()).unwrap();
-        assert_eq!(final_assign.status, "resolved");
+        assert_eq!(final_assign.status, "merged_pending_acceptance");
         assert!(final_assign.safety_checkpoint_path.is_some());
 
-        // Live project workspace now has the merged code & test, and Kanban card is `Done`!
         let live_after_merge = fs::read_to_string(proj_dir.join("src/index.ts")).unwrap();
         assert!(live_after_merge.contains("resolve_TASK_88"));
         assert!(proj_dir.join("tests/ade_task_88.test.mjs").is_file());
 
         let board_card_raw = fs::read_to_string(proj_dir.join("board/TASK-88.json")).unwrap();
         let board_card: BoardCard = serde_json::from_str(&board_card_raw).unwrap();
-        assert_eq!(board_card.column, BoardColumn::Done);
+        assert_eq!(board_card.column, BoardColumn::Testing);
+        assert!((3..=5).contains(&board_card.checklist.len()));
+        assert!(board_card.checklist.iter().all(|item| !item.passed));
+
+        let premature = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj_dir),
+                CommandRequest::BoardComplete {
+                    card_id: "TASK-88".into(),
+                    force: false,
+                    expected_revision: Some(board_card.revision),
+                },
+            )
+            .await;
+        assert!(!premature.ok, "unchecked acceptance steps must block completion");
+
+        let mut revision = board_card.revision;
+        for item in &board_card.checklist {
+            let checked = bus
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    Some(&proj_dir),
+                    CommandRequest::BoardChecklistToggle {
+                        card_id: "TASK-88".into(),
+                        step: item.step,
+                        passed: true,
+                        expected_revision: Some(revision),
+                    },
+                )
+                .await;
+            assert!(checked.ok, "acceptance step failed: {:?}", checked.error);
+            revision = checked.data.unwrap()["revision"].as_u64().unwrap() as u32;
+        }
+        let completed = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj_dir),
+                CommandRequest::BoardComplete {
+                    card_id: "TASK-88".into(),
+                    force: false,
+                    expected_revision: Some(revision),
+                },
+            )
+            .await;
+        assert!(completed.ok, "explicit acceptance failed: {:?}", completed.error);
+        assert_eq!(completed.data.unwrap()["column"], json!("done"));
+        let tasks = bus.v2_store_dir_pub().unwrap().join("ade-assignments.json");
+        let tasks = crate::v2_hub::read_json_vec::<AdeTaskAssignment>(&tasks).unwrap();
+        assert_eq!(tasks.iter().find(|a| a.assignment_id == aid).unwrap().status, "resolved");
+        assert!(bus.handle_ade_task_review(&aid, "approve_merge", None, &[]).await.is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }

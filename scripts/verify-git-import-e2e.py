@@ -149,7 +149,7 @@ def check_mcp(mcp_bin, dest, profile, home, project_id):
     try:
         client.initialize()
         tools = {tool["name"] for tool in client.list_tools()}
-        assert len(tools) == 11 and "github_soft_scan" not in tools
+        assert len(tools) == 20 and "github_soft_scan" not in tools
         brief = client.call_tool("get_project_brief", {"include_standards": False})
         assert brief["ok"] and brief["data"]["project"]["project_id"] == project_id
         assert brief["data"]["github_detection"]["compose_file"] == "apps/web/compose.yaml"
@@ -191,7 +191,7 @@ def check_cursor(cursor, mcp, dest, profile, home, expected_tools):
     output = mcp_command("list-tools", "wpmmcc-dev")
     assert all(re.search(rf"\b{re.escape(name)}\b", output) for name in expected_tools), output
     assert not re.search(r"\b(project_delete|github_soft_scan|release_export)\b", output), output
-    print("PASS real Cursor Agent cold-started the scoped stdio MCP and discovered all 11 tools", flush=True)
+    print("PASS real Cursor Agent cold-started the scoped stdio MCP and discovered all 20 tools", flush=True)
 
 
 def verify_browser_delete(bridge, addresses, project):

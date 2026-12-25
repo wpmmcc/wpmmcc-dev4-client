@@ -35,6 +35,7 @@ import signal
 import socketserver
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -135,9 +136,12 @@ def format_ephemeral_minisign_updater_pubkey(raw_pub_b64: str) -> str:
     return base64.b64encode(outer_text).decode("ascii")
 
 
-def play_agent(cli: list[str], project: pathlib.Path, step: str) -> str:
+def play_agent(
+    cli: list[str], project: pathlib.Path, step: str, item_id: str | None = None
+) -> str:
     """Act as an external agent: only the public CLI and files inside its own worktree."""
-    merged = project / "native-e2e-ade.txt"
+    artifact = "native-e2e-ade.txt" if item_id is None else "native-e2e-issue.txt"
+    merged = project / artifact
     if step == "merged-file":
         return merged.read_text(encoding="utf-8") if merged.is_file() else ""
 
@@ -148,10 +152,16 @@ def play_agent(cli: list[str], project: pathlib.Path, step: str) -> str:
         return done.stdout.strip()
 
     ade = [*cli, "--project-dir", str(project), "ade"]
-    assignment = json.loads(run([*ade, "list"]))["data"]["assignments"][0]["assignment_id"]
+    assignments = json.loads(run([*ade, "list"]))["data"]["assignments"]
+    kind = "board_task" if item_id is None else "test_bug"
+    selected = next((item for item in assignments if item["item_kind"] == kind
+                     and (item_id is None or item["item_id"] == item_id)), None)
+    if selected is None:
+        raise RuntimeError(f"ADE assignment not found for {item_id}")
+    assignment = selected["assignment_id"]
     worktree = project / ".wpmmcc-dev" / "worktrees" / assignment
     if step == "change":
-        (worktree / "native-e2e-ade.txt").write_text("second version", encoding="utf-8")
+        (worktree / artifact).write_text("second version", encoding="utf-8")
         return "changed"
     worktree.mkdir(parents=True)
     git = ["git", "-C", str(worktree)]
@@ -163,11 +173,11 @@ def play_agent(cli: list[str], project: pathlib.Path, step: str) -> str:
         input=f"tree {tree}\nauthor e2e <e2e> 0 +0000\ncommitter e2e <e2e> 0 +0000\n\nade-baseline\n",
     ).stdout.strip()
     run([*git, "update-ref", "HEAD", commit])
-    (worktree / "native-e2e-ade.txt").write_text("first version", encoding="utf-8")
+    (worktree / artifact).write_text("first version", encoding="utf-8")
     run([*ade, "claim", "--assignment-id", assignment, "--agent-id", "claude-code"])
-    run([*ade, "submit", "--assignment-id", assignment, "--summary", "ready for review",
-         "--changed-file", "native-e2e-ade.txt", "--worktree-path", str(worktree)])
-    return "submitted"
+    submitted = run([*ade, "submit", "--assignment-id", assignment, "--summary", "ready for review",
+                     "--changed-file", artifact, "--worktree-path", str(worktree)])
+    return json.loads(submitted)["data"]["l3_request_id"]
 
 
 def build_mock_helper_server(projects_dir: pathlib.Path, cli: list[str]) -> tuple[socketserver.TCPServer, int, list[str], threading.Thread, str]:
@@ -259,14 +269,26 @@ def build_mock_helper_server(projects_dir: pathlib.Path, cli: list[str]) -> tupl
                 status = 200
                 if "step" in query:
                     try:
-                        body = play_agent(cli, project, query["step"][0]).encode("utf-8")
+                        body = play_agent(
+                            cli, project, query["step"][0], query.get("item_id", [None])[0]
+                        ).encode("utf-8")
                     except (OSError, RuntimeError, ValueError, LookupError, subprocess.SubprocessError) as exc:
                         status, body = 500, repr(exc).encode("utf-8")
                 else:
-                    probe = project / "native-e2e-restore.txt"
-                    if "content" in query:
-                        probe.write_text(query["content"][0], encoding="utf-8")
-                    body = probe.read_bytes()
+                    if query.get("check_tarball", ["0"])[0] == "1":
+                        tarballs = [p for p in project.rglob("*.tar.gz") if p.is_file()]
+                        body = str(len(tarballs)).encode("utf-8")
+                    else:
+                        allowed_files = ("native-e2e-restore.txt", "native-e2e-manual-fix.txt")
+                        rel_name = query.get("file", ["native-e2e-restore.txt"])[0]
+                        if rel_name not in allowed_files:
+                            self.send_response(403)
+                            self.end_headers()
+                            return
+                        probe = project / rel_name
+                        if "content" in query:
+                            probe.write_text(query["content"][0], encoding="utf-8")
+                        body = probe.read_bytes() if probe.is_file() else b""
                 self.send_response(status)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -376,9 +398,10 @@ def verified_global_views(report: dict) -> bool:
 
 
 CLICKED_COMMANDS = {
-    "issue.create", "vcs.checkpoint.create", "vcs.checkpoint.restore",
+    "board.upsert", "issue.create", "issue.claim", "issue.resolve", "issue.verify", "test.run",
+    "vcs.checkpoint.create", "vcs.checkpoint.restore",
     "release.preflight", "release.prepare", "release.export", "project.reindex",
-    "ade.task.assign", "ade.task.diff", "ade.task.review",
+    "ade.task.assign", "ade.task.claim", "ade.task.submit", "ade.task.diff", "ade.task.review",
 }
 PAGE_READS = {
     "adapter.scan", "ade.task.list", "agent.run.list", "audit.log.list", "board.list", "brief.get",
@@ -589,6 +612,11 @@ def main() -> int:
             env["WPMMCC_UPDATER_PUBKEY"] = format_ephemeral_minisign_updater_pubkey(registry_pubkey)
             env["WPMMCC_E2E_HELPER_URL"] = helper_url
             env["WPMMCC_E2E_REGISTRY_PUBKEY"] = registry_pubkey
+            # Enforce offline personal operation: unreachable proxy blocks any accidental external internet access
+            # while NO_PROXY allows our local loopback helper & Owner IPC.
+            env["HTTP_PROXY"] = "http://127.0.0.1:1"
+            env["HTTPS_PROXY"] = "http://127.0.0.1:1"
+            env["ALL_PROXY"] = "http://127.0.0.1:1"
             if args.trace_env_control:
                 env["WPMMCC_NATIVE_E2E_ENV_TRACE"] = "1"
             existing_no_proxy = env.get("NO_PROXY") or env.get("no_proxy") or ""
@@ -652,11 +680,32 @@ def main() -> int:
                 created_project_dir = pathlib.Path(created_raw.strip())
 
             exported_tarball_raw = report.get("exported_tarball_path")
-            exported_tarball_exists = (
-                isinstance(exported_tarball_raw, str)
-                and bool(exported_tarball_raw.strip())
-                and pathlib.Path(exported_tarball_raw.strip()).is_file()
+            exported_tarball_path = (
+                pathlib.Path(exported_tarball_raw.strip())
+                if isinstance(exported_tarball_raw, str) and exported_tarball_raw.strip()
+                else None
             )
+            exported_tarball_exists = bool(
+                exported_tarball_path is not None and exported_tarball_path.is_file()
+            )
+            export_manifest_verified = False
+            export_manifest_detail = "missing tarball"
+            if exported_tarball_exists and exported_tarball_path is not None:
+                try:
+                    with tarfile.open(exported_tarball_path, "r:gz") as tf:
+                        members = tf.getnames()
+                        has_manifest = "release-manifest.json" in members
+                        has_deploy = "DEPLOY.md" in members
+                        manifest_ok = False
+                        if has_manifest:
+                            mf = tf.extractfile("release-manifest.json")
+                            if mf is not None:
+                                parsed_mf = json.loads(mf.read().decode("utf-8"))
+                                manifest_ok = isinstance(parsed_mf, dict) and bool(parsed_mf.get("version"))
+                        export_manifest_verified = bool(has_manifest and has_deploy and manifest_ok)
+                        export_manifest_detail = f"members={len(members)}, manifest={has_manifest}, deploy={has_deploy}"
+                except Exception as exc:
+                    export_manifest_detail = f"tar inspect error: {exc}"
             # REG-01: custom registry refresh installs under registry/custom/.
             mirrors_cached_path = profile_data_dir / "registry" / "custom" / "mirrors.json"
             mirrors_cached_exists = mirrors_cached_path.is_file()
@@ -665,6 +714,131 @@ def main() -> int:
                 and created_project_dir.is_dir()
                 and (created_project_dir / "wpmmcc.json").is_file()
             )
+
+            # B02/J01 Restart Readback:
+            # 1) Stop the Owner used by the native window, then launch a fresh Owner via CLI
+            #    to confirm safe removal persisted while disk artifacts (restored file, manual fix,
+            #    exported archive) remain intact.
+            # 2) Reindex the preserved project directory, stop Owner AGAIN, then read back project,
+            #    checkpoint, board, manual/preview issues, and release history from a second cold Owner.
+            restart_removed_stays_absent = False
+            restart_disk_artifacts_intact = False
+            restart_readback_consistent = False
+            restart_detail = "skipped"
+            if (
+                returncode == 0
+                and report.get("ok") is True
+                and created_project_dir is not None
+                and project_dir_still_on_disk
+                and sibling_cli.is_file()
+            ):
+                def run_offline_cli(cli_args: list[str], proj: pathlib.Path | None = None) -> dict[str, Any]:
+                    cmd_cli = [str(sibling_cli), "--json", "--profile", profile_name]
+                    if proj is not None:
+                        cmd_cli.extend(["--project-dir", str(proj)])
+                    cmd_cli.extend(cli_args)
+                    proc_cli = subprocess.run(
+                        cmd_cli, env=env, capture_output=True, text=True, timeout=45,
+                    )
+                    lines = [ln.strip() for ln in proc_cli.stdout.splitlines() if ln.strip().startswith("{")]
+                    payload = json.loads(lines[-1]) if lines else {"ok": False, "raw": proc_cli.stdout + proc_cli.stderr}
+                    return {"rc": proc_cli.returncode, "payload": payload}
+
+                try:
+                    stop_owner(profile_data_dir)
+                    after_del_list = run_offline_cli(["projects", "list"])
+                    del_projects = (after_del_list["payload"].get("data") or {}).get("projects") or []
+                    canon_created = str(created_project_dir.resolve())
+                    restart_removed_stays_absent = (
+                        after_del_list["rc"] == 0
+                        and after_del_list["payload"].get("ok") is True
+                        and not any(
+                            pathlib.Path(str(p.get("root_path", ""))).resolve() == created_project_dir.resolve()
+                            for p in del_projects
+                            if p.get("root_path")
+                        )
+                    )
+                    restore_file = created_project_dir / "native-e2e-restore.txt"
+                    manual_file = created_project_dir / "native-e2e-manual-fix.txt"
+                    restart_disk_artifacts_intact = (
+                        restore_file.is_file()
+                        and restore_file.read_text(encoding="utf-8") == "before-checkpoint"
+                        and manual_file.is_file()
+                        and manual_file.read_text(encoding="utf-8") == "human-fixed-v1"
+                        and exported_tarball_exists
+                    )
+
+                    # Reindex preserved directory, then force a second cold Owner restart and read back full state
+                    reindexed = run_offline_cli(["projects", "reindex"], proj=created_project_dir)
+                    stop_owner(profile_data_dir)
+
+                    rb_projects = run_offline_cli(["projects", "list"])
+                    rb_cp = run_offline_cli(["checkpoint", "status"], proj=created_project_dir)
+                    rb_issues = run_offline_cli(["issue", "list"], proj=created_project_dir)
+                    rb_board = run_offline_cli(["board", "list"], proj=created_project_dir)
+                    rb_rel = run_offline_cli(["release", "history"], proj=created_project_dir)
+
+                    rb_proj_list = (rb_projects["payload"].get("data") or {}).get("projects") or []
+                    has_proj = any(
+                        pathlib.Path(str(p.get("root_path", ""))).resolve() == created_project_dir.resolve()
+                        for p in rb_proj_list
+                        if p.get("root_path")
+                    )
+                    cp_id_expected = str(report.get("checkpoint_id") or "")
+                    has_cp = (
+                        rb_cp["rc"] == 0
+                        and rb_cp["payload"].get("ok") is True
+                        and bool(cp_id_expected)
+                        and cp_id_expected in json.dumps(rb_cp["payload"], ensure_ascii=False)
+                    )
+                    issues_arr = (rb_issues["payload"].get("data") or {}).get("issues") or []
+                    issue_by_id = {str(i.get("issue_id")): str(i.get("status")) for i in issues_arr}
+                    manual_id_exp = str(report.get("manual_issue_id") or "")
+                    preview_id_exp = str(report.get("preview_issue_id") or "")
+                    has_issues = (
+                        rb_issues["rc"] == 0
+                        and rb_issues["payload"].get("ok") is True
+                        and issue_by_id.get(manual_id_exp) == "closed"
+                        and issue_by_id.get(preview_id_exp) == "closed"
+                    )
+                    board_cards = (rb_board["payload"].get("data") or {}).get("cards") or []
+                    ade_title_exp = str(report.get("ade_board_title") or "")
+                    manual_board_exp = str(report.get("manual_board_title") or "")
+                    has_board = (
+                        rb_board["rc"] == 0
+                        and rb_board["payload"].get("ok") is True
+                        and bool(ade_title_exp)
+                        and bool(manual_board_exp)
+                        and any(
+                            ade_title_exp in str(c.get("title") or "") and c.get("column") == "testing"
+                            for c in board_cards
+                        )
+                        and any(
+                            c.get("title") == manual_board_exp and c.get("column") == "todo"
+                            for c in board_cards
+                        )
+                    )
+                    has_rel = (
+                        rb_rel["rc"] == 0
+                        and rb_rel["payload"].get("ok") is True
+                        and "1.0.0" in json.dumps(rb_rel["payload"], ensure_ascii=False)
+                    )
+                    restart_readback_consistent = bool(
+                        reindexed["rc"] == 0
+                        and reindexed["payload"].get("ok") is True
+                        and has_proj
+                        and has_cp
+                        and has_issues
+                        and has_board
+                        and has_rel
+                    )
+                    restart_detail = (
+                        f"removed_absent={restart_removed_stays_absent}, disk_intact={restart_disk_artifacts_intact}, "
+                        f"proj={has_proj}, cp={has_cp}, issues={has_issues}({issue_by_id}), "
+                        f"board={has_board}, rel={has_rel}, canon={canon_created}"
+                    )
+                except Exception as exc:
+                    restart_detail = f"restart readback error: {exc}"
 
             native_window = report.get("native_window") or {}
             updater_check = report.get("updater_check") or {}
@@ -749,9 +923,37 @@ def main() -> int:
                     f"checkpoint_restored={report.get('checkpoint_restored')}",
                 ),
                 (
+                    "export_l3_cancel_worked & no archive produced on cancel",
+                    report.get("export_l3_cancel_worked") is True
+                    and report.get("export_cancel_no_archive") is True,
+                    f"cancel={report.get('export_l3_cancel_worked')}, no_archive={report.get('export_cancel_no_archive')}",
+                ),
+                (
                     "tarball_exported == True (and file on disk)",
                     report.get("tarball_exported") is True and exported_tarball_exists,
                     f"tarball_exported={report.get('tarball_exported')}, path={exported_tarball_raw}, exists={exported_tarball_exists}",
+                ),
+                (
+                    "export_manifest_verified == True (release-manifest.json & DEPLOY.md)",
+                    export_manifest_verified,
+                    export_manifest_detail,
+                ),
+                (
+                    "manual_issue_retest_ran & closed without Agent (pure human fix + api_check retest)",
+                    report.get("manual_issue_retest_ran") is True
+                    and report.get("manual_issue_closed_without_agent") is True,
+                    f"manual_issue_id={report.get('manual_issue_id')}, retest={report.get('manual_issue_retest_ran')}, closed={report.get('manual_issue_closed_without_agent')}",
+                ),
+                (
+                    "cloud_logged_out_verified & manual_board_card_created (pure human offline board card)",
+                    report.get("cloud_logged_out_verified") is True
+                    and report.get("manual_board_card_created") is True,
+                    f"cloud_logged_out={report.get('cloud_logged_out_verified')}, manual_board_title={report.get('manual_board_title')}",
+                ),
+                (
+                    "cli_view_verified == True (Settings -> Advanced -> CLI view rendered)",
+                    report.get("cli_view_verified") is True,
+                    f"cli_view_verified={report.get('cli_view_verified')}",
                 ),
                 (
                     "registry_refreshed == True (and mirrors.json cached)",
@@ -774,6 +976,26 @@ def main() -> int:
                     f"ade_review_merged={report.get('ade_review_merged')}",
                 ),
                 (
+                    "ade_board_pending_acceptance == True (Testing with 0/3 checks)",
+                    report.get("ade_board_pending_acceptance") is True,
+                    f"ade_board_pending_acceptance={report.get('ade_board_pending_acceptance')}",
+                ),
+                (
+                    "ade_issue_pending_retest == True (issue is not closed by merge)",
+                    report.get("ade_issue_pending_retest") is True,
+                    f"ade_issue_pending_retest={report.get('ade_issue_pending_retest')}",
+                ),
+                (
+                    "ade_issue_verified_explicitly == True (only explicit verification closes the issue)",
+                    report.get("ade_issue_verified_explicitly") is True,
+                    f"ade_issue_verified_explicitly={report.get('ade_issue_verified_explicitly')}",
+                ),
+                (
+                    "ade_review_l3_cleared == True (no stale review confirmation)",
+                    report.get("ade_review_l3_cleared") is True,
+                    f"ade_review_l3_cleared={report.get('ade_review_l3_cleared')}",
+                ),
+                (
                     "Owner recorded every clicked command as succeeded",
                     not missing_operations(report, CLICKED_COMMANDS),
                     f"missing={missing_operations(report, CLICKED_COMMANDS)}",
@@ -787,6 +1009,13 @@ def main() -> int:
                     "project_deleted_safe == True (directory preserved on disk)",
                     report.get("project_deleted_safe") is True and project_dir_still_on_disk,
                     f"project_deleted_safe={report.get('project_deleted_safe')}, dir_on_disk={project_dir_still_on_disk}",
+                ),
+                (
+                    "restart_readback == True (safe removal persists, disk intact, cold restart restores full project state)",
+                    restart_removed_stays_absent
+                    and restart_disk_artifacts_intact
+                    and restart_readback_consistent,
+                    restart_detail,
                 ),
                 (
                     "safety_scope_aligned == True (Git Remote + .tplpkg/adopt inside Safety)",

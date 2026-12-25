@@ -146,6 +146,65 @@ impl CommandBus {
         }
     }
 
+    /// Fail-closed FADE access gate for `HumanUi` / `LocalCli` project-scoped commands when
+    /// `project_dir` resolves to a project claimed by (or located inside) an organization workspace.
+    /// Ensures `OfflineLeaseExpired`, `DisconnectedLocked`, `RevokedLocked`, or revoked member
+    /// grants cannot be bypassed by passing an explicit `--project-dir` to `brief.get`, etc.
+    pub(crate) fn require_org_project_access(
+        &self,
+        caller: &CallerContext,
+        project_dir: Option<&Path>,
+    ) -> Result<(), CommandError> {
+        let Some(dir) = project_dir else {
+            return Ok(());
+        };
+        let Some(found_root) = crate::sandbox::find_project_root(dir) else {
+            return Ok(());
+        };
+        let root = found_root.canonicalize().unwrap_or(found_root);
+        let Ok(project) = crate::load_project(&root) else {
+            return Ok(());
+        };
+        let reg = self.load_fade_registry()?;
+        let claims = self.project_claims(&reg)?;
+        let org_ws_dir_root = self.fade_root_dir().join("workspaces");
+        let org_ws_dir_root = org_ws_dir_root.canonicalize().unwrap_or(org_ws_dir_root);
+        let personal_ws_dir = org_ws_dir_root.join(PERSONAL_WORKSPACE_ID);
+        let inside_org_workspace_dir =
+            root.starts_with(&org_ws_dir_root) && !root.starts_with(&personal_ws_dir);
+        let claimed_as_org = claims.iter().any(|p| {
+            p.envelope.workspace_type == FadeWorkspaceType::Organization
+                && (p.envelope.asset_id == project.project_id
+                    || root_key(&p.project_dir).as_ref() == Some(&root))
+        });
+        if !claimed_as_org && !inside_org_workspace_dir {
+            return Ok(());
+        }
+        let unique = self.unique_project_claims(&reg)?;
+        let Some((env, claimed_root)) = unique.get(&project.project_id) else {
+            return Err(scope_error());
+        };
+        if env.workspace_type != FadeWorkspaceType::Organization || claimed_root != &root {
+            return Err(scope_error());
+        }
+        if !reg
+            .member_grants
+            .get(&env.workspace_id)
+            .is_some_and(|grant| wpmmcc_protocol::member_can_view_org_project(grant, &env.asset_id))
+        {
+            return Err(scope_error());
+        }
+        self.check_workspace_auth(
+            &reg,
+            &env.workspace_id,
+            Some(env.clone()),
+            FadeAction::ProjectReadMeta,
+            caller,
+            false,
+        )
+        .map(|_| ())
+    }
+
     pub(crate) fn search_visible_projects(
         &self, caller: &CallerContext, project_dir: Option<&Path>, query: &str,
     ) -> Result<(Option<String>, Vec<wpmmcc_protocol::SearchHit>), CommandError> {

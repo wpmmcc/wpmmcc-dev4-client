@@ -3,7 +3,7 @@
 
 #[cfg(test)]
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -932,6 +932,22 @@ impl LocalIndex {
         service_id: &str,
         preferred_port: Option<u32>,
     ) -> Result<u32, PmError> {
+        self.allocate_port_with_hint_checked(project_id, service_id, preferred_port, false)
+    }
+
+    /// Allocate (or return an existing) collision-free loopback port, honoring `preferred_port`
+    /// only if no other lease holds it in SQLite AND `127.0.0.1:<port>` is not currently bound.
+    ///
+    /// When `rebind_if_occupied` is `true` and an existing leased port is currently occupied on
+    /// `127.0.0.1` (e.g., an external process stole a stopped service's port), atomically rebinds
+    /// the lease in both SQLite and the cross-profile host port registry to a fresh free port.
+    pub fn allocate_port_with_hint_checked(
+        &self,
+        project_id: &str,
+        service_id: &str,
+        preferred_port: Option<u32>,
+        rebind_if_occupied: bool,
+    ) -> Result<u32, PmError> {
         let conn = self
             .control_conn
             .lock()
@@ -945,11 +961,23 @@ impl LocalIndex {
             )
             .optional()?;
         let registry = self.host_registry_dir.as_deref();
+        let mut occupied_existing: Option<u16> = None;
         if let Some(port) = existing {
-            if let Ok(p) = u16::try_from(port) {
-                let _ = host_register_port_at(registry, &self.host_ns, project_id, service_id, p);
+            let is_occupied = if rebind_if_occupied {
+                u16::try_from(port)
+                    .map(|p| TcpListener::bind(("127.0.0.1", p)).is_err())
+                    .unwrap_or(true)
+            } else {
+                false
+            };
+            if !is_occupied {
+                if let Ok(p) = u16::try_from(port) {
+                    let _ =
+                        host_register_port_at(registry, &self.host_ns, project_id, service_id, p);
+                }
+                return Ok(port);
             }
-            return Ok(port);
+            occupied_existing = u16::try_from(port).ok();
         }
 
         let mut stmt = conn.prepare("SELECT port FROM port_leases")?;
@@ -958,11 +986,20 @@ impl LocalIndex {
             .filter_map(Result::ok)
             .filter_map(|p| u16::try_from(p).ok())
             .collect();
+        if let Some(old_port) = occupied_existing {
+            used.insert(old_port);
+        }
         // R05: also exclude ports reserved by other Profiles under the same home.
         let self_key = host_lease_key(&self.host_ns, project_id, service_id);
         for p in host_ports_used_excluding_at(registry, &self_key)? {
             used.insert(p);
         }
+
+        let upsert_sql = "INSERT INTO port_leases (project_id, service_id, port, updated_at)
+                          VALUES (?1, ?2, ?3, ?4)
+                          ON CONFLICT(project_id, service_id) DO UPDATE SET
+                            port = excluded.port,
+                            updated_at = excluded.updated_at";
 
         if let Some(pref) = preferred_port
             && let Ok(pref_u16) = u16::try_from(pref)
@@ -973,7 +1010,7 @@ impl LocalIndex {
             host_register_port_at(registry, &self.host_ns, project_id, service_id, pref_u16)?;
             let now = Utc::now().to_rfc3339();
             conn.execute(
-                "INSERT INTO port_leases (project_id, service_id, port, updated_at) VALUES (?1, ?2, ?3, ?4)",
+                upsert_sql,
                 params![project_id, service_id, u32::from(pref_u16), now],
             )?;
             return Ok(u32::from(pref_u16));
@@ -987,7 +1024,7 @@ impl LocalIndex {
                 host_register_port_at(registry, &self.host_ns, project_id, service_id, candidate)?;
                 let now = Utc::now().to_rfc3339();
                 conn.execute(
-                    "INSERT INTO port_leases (project_id, service_id, port, updated_at) VALUES (?1, ?2, ?3, ?4)",
+                    upsert_sql,
                     params![project_id, service_id, u32::from(candidate), now],
                 )?;
                 return Ok(u32::from(candidate));
@@ -997,6 +1034,29 @@ impl LocalIndex {
         Err(PmError::LockBusy(format!(
             "本地端口池 {PORT_RANGE_START}-{PORT_RANGE_END} 已耗尽（含跨 Profile 宿主预约）"
         )))
+    }
+
+    /// Return all currently leased ports across `control.sqlite` and the cross-profile host port
+    /// ledger so standalone container creation can avoid stealing leased project ports.
+    pub fn list_all_leased_ports(&self) -> Result<HashSet<u16>, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let mut stmt = conn.prepare("SELECT port FROM port_leases")?;
+        let mut leased: HashSet<u16> = stmt
+            .query_map([], |r| r.get::<_, u32>(0))?
+            .filter_map(Result::ok)
+            .filter_map(|p| u16::try_from(p).ok())
+            .collect();
+        if let Some(dir) = self.host_registry_dir.as_deref()
+            && dir.join(HOST_PORT_LEASES_FILE).is_file()
+        {
+            for p in host_ports_used_excluding_at(Some(dir), "")? {
+                leased.insert(p);
+            }
+        }
+        Ok(leased)
     }
 
     /// Look up an existing port lease for `(project_id, service_id)` without allocating a new one.
@@ -1954,7 +2014,8 @@ impl LocalIndex {
         Ok(changed)
     }
 
-    /// Retire only the target project's environment and lease rows in one control transaction.
+    /// Retire only the target project's environment and lease rows in one control transaction,
+    /// and immediately release its cross-profile `~/.wpmmcc-dev-host/port_leases.json` entries.
     pub fn remove_project_runtime_bindings(&self, project_id: &str) -> Result<(), PmError> {
         let mut conn = self.control_conn.lock()
             .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
@@ -1966,6 +2027,11 @@ impl LocalIndex {
         )?;
         tx.execute("DELETE FROM environment_instances WHERE project_id = ?1", params![project_id])?;
         tx.commit()?;
+        let _ = host_release_ports_for_project_at(
+            self.host_registry_dir.as_deref(),
+            &self.host_ns,
+            project_id,
+        );
         Ok(())
     }
 
@@ -2591,8 +2657,10 @@ impl LocalIndex {
         Ok(changed == 1)
     }
 
-    /// Startup reconciliation: mark any orphaned `running` / `queued` / `cancelling` rows in
+    /// Startup reconciliation: mark any orphaned local `running` / `queued` / `cancelling` rows in
     /// `workflow_runs` as `failed` with `error_code = 'InterruptedByRestart'`.
+    /// Remote runner executions (`target_host` other than `''` / `'local'`) are preserved so a
+    /// local Owner restart never clobbers an active remote `wpmmcc-workflow-runner` run.
     pub fn reconcile_stale_workflow_runs(&self, finished_at: &str) -> Result<usize, PmError> {
         let conn = self
             .control_conn
@@ -2604,7 +2672,8 @@ impl LocalIndex {
                  error_code = COALESCE(error_code, 'InterruptedByRestart'),
                  error_message = COALESCE(error_message, 'workflow run interrupted by owner restart'),
                  finished_at = COALESCE(finished_at, ?1)
-             WHERE status IN ('running', 'queued', 'cancelling')",
+             WHERE status IN ('running', 'queued', 'cancelling')
+               AND (target_host = '' OR target_host = 'local')",
             params![finished_at],
         )?;
         Ok(changed)
@@ -5367,5 +5436,179 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.to_string().contains("user_version=7"));
+    }
+
+    #[test]
+    fn b03_remove_project_runtime_bindings_releases_host_port_leases() {
+        let home = Guard::new("b03-remove-bindings-host");
+        HOST_PORT_DIR_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        let a_dir = home.0.join(".wpmmcc-dev-prof-a");
+        let b_dir = home.0.join(".wpmmcc-dev-prof-b");
+        fs::create_dir_all(&a_dir).unwrap();
+        fs::create_dir_all(&b_dir).unwrap();
+
+        let idx_a = LocalIndex::open_split(
+            &a_dir.join("index.sqlite"),
+            &a_dir.join("control.sqlite"),
+        )
+        .unwrap();
+        let idx_b = LocalIndex::open_split(
+            &b_dir.join("index.sqlite"),
+            &b_dir.join("control.sqlite"),
+        )
+        .unwrap();
+
+        let port_a = idx_a.allocate_port("proj_alpha", "web").unwrap();
+        let port_wt = idx_a
+            .allocate_port("proj_alpha::wt::card-1", "web")
+            .unwrap();
+        let port_keep = idx_a.allocate_port("proj_beta", "web").unwrap();
+
+        let all_before = idx_a.list_all_leased_ports().unwrap();
+        assert!(all_before.contains(&(port_a as u16)));
+        assert!(all_before.contains(&(port_wt as u16)));
+        assert!(all_before.contains(&(port_keep as u16)));
+
+        idx_a
+            .remove_project_runtime_bindings("proj_alpha")
+            .unwrap();
+
+        assert!(idx_a.list_port_leases("proj_alpha").unwrap().is_empty());
+        assert!(
+            idx_a
+                .list_port_leases("proj_alpha::wt::card-1")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(idx_a.list_port_leases("proj_beta").unwrap().len(), 1);
+
+        let ledger_path = home.0.join(".wpmmcc-dev-host").join(HOST_PORT_LEASES_FILE);
+        let stored: HostPortLeaseFile =
+            serde_json::from_str(&fs::read_to_string(&ledger_path).unwrap()).unwrap();
+        assert!(
+            !stored.leases.contains_key(&(port_a as u16)),
+            "main project host port lease must be released immediately: {:?}",
+            stored.leases
+        );
+        assert!(
+            !stored.leases.contains_key(&(port_wt as u16)),
+            "worktree host port lease must be released immediately: {:?}",
+            stored.leases
+        );
+        assert!(
+            stored.leases.contains_key(&(port_keep as u16)),
+            "sibling project host port lease must stay intact: {:?}",
+            stored.leases
+        );
+
+        // Another profile can now reclaim the freed port immediately via preferred hint.
+        let reclaimed = idx_b
+            .allocate_port_with_hint("proj_other", "web", Some(port_a))
+            .unwrap();
+        assert_eq!(reclaimed, port_a);
+
+        idx_a.release_port_leases("proj_beta").unwrap();
+        idx_b.release_port_leases("proj_other").unwrap();
+    }
+
+    #[test]
+    fn b03_allocate_port_with_hint_checked_rebinds_occupied_port() {
+        let home = Guard::new("b03-rebind-occupied");
+        HOST_PORT_DIR_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        let prof_dir = home.0.join(".wpmmcc-dev-rebind");
+        fs::create_dir_all(&prof_dir).unwrap();
+        let idx = LocalIndex::open_split(
+            &prof_dir.join("index.sqlite"),
+            &prof_dir.join("control.sqlite"),
+        )
+        .unwrap();
+
+        let p1 = idx.allocate_port("proj_rebind", "api").unwrap();
+        let blocker = TcpListener::bind(("127.0.0.1", p1 as u16))
+            .expect("must bind newly allocated free port to simulate external conflict");
+
+        // Default `allocate_port_with_hint` (`rebind_if_occupied = false`) stays backwards-compatible.
+        assert_eq!(
+            idx.allocate_port_with_hint("proj_rebind", "api", Some(p1))
+                .unwrap(),
+            p1
+        );
+
+        // Checked allocation (`rebind_if_occupied = true`) cleanly rebinds away from the occupied port.
+        let p2 = idx
+            .allocate_port_with_hint_checked("proj_rebind", "api", Some(p1), true)
+            .unwrap();
+        assert_ne!(p2, p1, "occupied cached lease must rebind to a fresh free port");
+        assert_eq!(idx.find_port_lease("proj_rebind", "api").unwrap(), Some(p2));
+
+        let leased = idx.list_all_leased_ports().unwrap();
+        assert!(leased.contains(&(p2 as u16)));
+        assert!(!leased.contains(&(p1 as u16)));
+
+        let ledger_path = home.0.join(".wpmmcc-dev-host").join(HOST_PORT_LEASES_FILE);
+        let stored: HostPortLeaseFile =
+            serde_json::from_str(&fs::read_to_string(&ledger_path).unwrap()).unwrap();
+        assert!(!stored.leases.contains_key(&(p1 as u16)));
+        assert!(stored.leases.contains_key(&(p2 as u16)));
+
+        drop(blocker);
+        idx.release_port_leases("proj_rebind").unwrap();
+    }
+
+    #[test]
+    fn b06_reconcile_stale_workflow_runs_preserves_active_remote_runs() {
+        let idx = LocalIndex::open_in_memory().unwrap();
+        let mk = |run_id: &str, target_host: &str, status: &str| WorkflowRunRecord {
+            run_id: run_id.into(),
+            workflow_id: "wf_b06".into(),
+            workspace_id: "ws_1".into(),
+            trigger_kind: "manual".into(),
+            target_execution_host: target_host.into(),
+            status: status.into(),
+            node_logs: vec![],
+            final_output: None,
+            error_code: None,
+            error_message: None,
+            started_at: "2026-12-25T04:00:00Z".into(),
+            finished_at: None,
+        };
+
+        idx.insert_workflow_run(&mk("run_local_running", "local", "running"))
+            .unwrap();
+        idx.insert_workflow_run(&mk("run_empty_queued", "", "queued"))
+            .unwrap();
+        idx.insert_workflow_run(&mk("run_remote_running", "srv_prod_01", "running"))
+            .unwrap();
+        idx.insert_workflow_run(&mk("run_remote_cancelling", "runner-node-2", "cancelling"))
+            .unwrap();
+
+        let reconciled = idx
+            .reconcile_stale_workflow_runs("2026-12-25T05:00:00Z")
+            .unwrap();
+        assert_eq!(reconciled, 2);
+
+        for local_id in ["run_local_running", "run_empty_queued"] {
+            let rec = idx.get_workflow_run(local_id).unwrap().unwrap();
+            assert_eq!(rec.status, "failed", "{local_id}");
+            assert_eq!(rec.error_code.as_deref(), Some("InterruptedByRestart"));
+            assert_eq!(rec.finished_at.as_deref(), Some("2026-12-25T05:00:00Z"));
+        }
+
+        let remote_run = idx.get_workflow_run("run_remote_running").unwrap().unwrap();
+        assert_eq!(remote_run.status, "running");
+        assert_eq!(remote_run.error_code, None);
+        assert_eq!(remote_run.finished_at, None);
+
+        let remote_cancel = idx
+            .get_workflow_run("run_remote_cancelling")
+            .unwrap()
+            .unwrap();
+        assert_eq!(remote_cancel.status, "cancelling");
+        assert_eq!(remote_cancel.error_code, None);
+        assert_eq!(remote_cancel.finished_at, None);
     }
 }

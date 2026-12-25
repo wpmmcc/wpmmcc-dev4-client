@@ -3,7 +3,7 @@
 //! Mirrors the desktop projector (`apps/desktop/src/utils/associatedResources.ts`):
 //! compose existing Owner read surfaces into one ID-stable view. Never invents IDs;
 //! missing / unauthorized / unknown stay explicit. No schema migration, auto-start,
-//! or permission expansion. MCP stays 11/0 — this command is CLI-only.
+//! or permission expansion. MCP stays 20/0 (contract v2.2) — this command is CLI-only.
 
 use wpmmcc_protocol::{
     AgentAdapterStatus, AgentRunRecord, AgentRunStatus, PortLease, RemoteDeployBriefSummary,

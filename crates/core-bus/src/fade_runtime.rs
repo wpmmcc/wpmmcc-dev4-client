@@ -24,14 +24,16 @@ use uuid::Uuid;
 use wpmmcc_pm_engine::fs_atomic::{AtomicWriteOptions, atomic_write_bytes_with_options};
 use wpmmcc_pm_engine::{atomic_write_bytes, atomic_write_json};
 use wpmmcc_protocol::{
-    CommandError, CommandRequest, ErrorCode, FadeAction, FadeAppUninstallPreview, FadeApplication,
-    FadeAssetEnvelope, FadeAssetType, FadeAuthorizationCheckInput, FadeConnectionState,
-    FadeDeployment, FadeDeviceRecord, FadeLegacyMigrationReport, FadeLicenseState, FadeOrgRole,
-    FadeOrgMemberGrant, FadeQueuedTask, FadeRelease, FadeRevocationOrder, FadeRevocationState,
-    FadeTemplateCatalogEntry, FadeTemplateSourceScope, FadeWorkspace, FadeWorkspaceType,
-    OrgTemplatePolicyDto, OrgTemplateReviewReq, OrgTemplateSubmitReq, PERSONAL_WORKSPACE_ID,
-    ProjectMode, ProjectProfile, SignedOrgOfflineLease, WpmmccProject, evaluate_fade_authorization,
-    evaluate_q08_app_to_project_conversion,
+    CodeBaseline, CommandError, CommandRequest, ErrorCode, FadeAction, FadeAppUninstallPreview,
+    FadeApplication, FadeAssetEnvelope, FadeAssetType, FadeAuthorizationCheckInput,
+    FadeConnectionState, FadeDeployment, FadeDeviceRecord, FadeLegacyMigrationReport,
+    FadeLicenseState, FadeOrgMemberGrant, FadeOrgRole, FadeQueuedTask, FadeRelease,
+    FadeRevocationOrder, FadeRevocationState, FadeTemplateCatalogEntry, FadeTemplateSourceScope,
+    FadeWorkspace, FadeWorkspaceType, OrgTemplatePolicyDto, OrgTemplateReviewReq,
+    OrgTemplateSubmitReq, PERSONAL_WORKSPACE_ID, ProjectMode, ProjectProfile,
+    SignedOrgOfflineLease, WpmmccProject, evaluate_fade_authorization,
+    evaluate_q08_app_to_project_conversion, member_can_view_org_app,
+    spdx_license_allows_derivation,
 };
 
 use crate::{CallerContext, CommandBus};
@@ -387,14 +389,161 @@ fn stop_owned_process(deployment_id: &str, expected_pid: Option<u32>) -> Result<
     Ok(true)
 }
 
+fn is_executable_binary_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_executable_in_dir(dir: &Path, name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let candidates = [
+        format!("{name}.exe"),
+        format!("{name}.cmd"),
+        format!("{name}.bat"),
+        name.to_string(),
+    ];
+    #[cfg(not(windows))]
+    let candidates = [name.to_string()];
+
+    for cand in candidates {
+        let p = dir.join(cand);
+        if is_executable_binary_file(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn resolve_container_engine_bin(name: &str, extra_bin_dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in extra_bin_dirs {
+        if let Some(found) = find_executable_in_dir(dir, name) {
+            return Some(found);
+        }
+    }
+    if let Some(env_bin) = std::env::var_os("WPMMCC_BIN_DIR")
+        && !env_bin.is_empty()
+        && let Some(found) = find_executable_in_dir(Path::new(&env_bin), name)
+    {
+        return Some(found);
+    }
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            if let Some(found) = find_executable_in_dir(&dir, name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn probe_live_container_engine_sync_with_bins(
+    extra_bin_dirs: &[PathBuf],
+) -> Option<(String, String)> {
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+    let empty_env = BTreeMap::new();
+    let local_docker_host =
+        wpmmcc_env_providers::process_mgr::resolve_verified_local_docker_host(&empty_env);
+
+    for bin_name in ["docker", "podman"] {
+        let Some(resolved) = resolve_container_engine_bin(bin_name, extra_bin_dirs) else {
+            continue;
+        };
+        let mut cmd = Command::new(&resolved);
+        wpmmcc_env_providers::process_mgr::sanitize_std_child_env(&mut cmd, &empty_env);
+        if let Some(ref host) = local_docker_host {
+            cmd.env("DOCKER_HOST", host);
+        }
+        cmd.arg("info")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let Ok(mut child) = cmd.spawn() else {
+            continue;
+        };
+        let stdout_handle = child.stdout.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break None,
+            }
+        };
+        let stdout_bytes = stdout_handle
+            .and_then(|jh| jh.join().ok())
+            .unwrap_or_default();
+        if let Some(st) = status
+            && st.success()
+        {
+            let first = String::from_utf8_lossy(&stdout_bytes)
+                .lines()
+                .next()
+                .unwrap_or("connected")
+                .trim()
+                .to_string();
+            return Some((resolved.to_string_lossy().into_owned(), first));
+        }
+    }
+    None
+}
+
 /// `F03-01`: Probe whether a REAL local container engine daemon (`docker` or `podman`) is connected and responsive.
+/// Resolves across `WPMMCC_BIN_DIR` + `PATH`, sanitizes Docker env to local-only `DOCKER_HOST`, and enforces a 3s timeout.
 pub fn probe_live_container_engine() -> Option<(String, String)> {
-    for bin in ["docker", "podman"] {
-        if let Ok(out) = Command::new(bin)
-            .arg("info")
+    probe_live_container_engine_sync_with_bins(&[])
+}
+
+/// Async non-blocking variant of `probe_live_container_engine` (`B03`): resolves binaries across
+/// `extra_bin_dirs` + `WPMMCC_BIN_DIR` + `PATH` inside `tokio::task::spawn_blocking`, sanitizes
+/// child env via `sanitize_local_docker_child_env`, and enforces a strict 3-second timeout.
+pub(crate) async fn probe_live_container_engine_with_bins(
+    extra_bin_dirs: Vec<PathBuf>,
+) -> Option<(String, String)> {
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+    let candidates = tokio::task::spawn_blocking(move || {
+        ["docker", "podman"]
+            .into_iter()
+            .filter_map(|name| resolve_container_engine_bin(name, &extra_bin_dirs))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .ok()?;
+    let empty_env = BTreeMap::new();
+    for resolved in candidates {
+        let mut cmd = tokio::process::Command::new(&resolved);
+        wpmmcc_env_providers::process_mgr::sanitize_local_docker_child_env(&mut cmd, &empty_env);
+        cmd.arg("info")
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()
+            .kill_on_drop(true);
+        if let Ok(Ok(out)) = tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await
             && out.status.success()
         {
             let first = String::from_utf8_lossy(&out.stdout)
@@ -403,7 +552,7 @@ pub fn probe_live_container_engine() -> Option<(String, String)> {
                 .unwrap_or("connected")
                 .trim()
                 .to_string();
-            return Some((bin.to_string(), first));
+            return Some((resolved.to_string_lossy().into_owned(), first));
         }
     }
     None
@@ -1197,11 +1346,20 @@ pub(crate) fn compute_template_source_origin(entry: &FadeTemplateCatalogEntry) -
     }
 }
 
-/// C03: Honest per-app capability metadata for `FadeAppsCenter` (`fade_app_list`).
+/// C03 / B04: Honest per-app capability metadata for `FadeAppsCenter` (`fade_app_list`) and workspace search.
 pub(crate) fn compute_fade_app_capabilities(
     app: &FadeApplication,
     deployments: &[FadeDeployment],
     projects: &[FadeProjectRecord],
+) -> Value {
+    compute_fade_app_capabilities_inner(app, deployments, projects, None)
+}
+
+fn compute_fade_app_capabilities_inner(
+    app: &FadeApplication,
+    deployments: &[FadeDeployment],
+    projects: &[FadeProjectRecord],
+    bus: Option<&CommandBus>,
 ) -> Value {
     let app_deps: Vec<&FadeDeployment> = deployments
         .iter()
@@ -1226,20 +1384,70 @@ pub(crate) fn compute_fade_app_capabilities(
                 notes.push("当前应用尚未生成部署实例，无可备份的运行数据。".into());
                 false
             } else {
-                if requires_deployment_selection {
-                    notes.push(format!(
-                        "当前应用共有 {deployment_count} 个部署实例，备份时必须显式指定 deployment_id。"
-                    ));
+                let template_backed = app
+                    .source_template_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|tid| {
+                        bus.is_none_or(|b| b.resolve_template_compose_recipe(tid).is_some())
+                    });
+                let has_supported_compose_dep = app_deps.iter().any(|d| {
+                    matches!(
+                        d.driver_kind.as_str(),
+                        "docker_compose" | "remote_ssh_compose"
+                    )
+                });
+                if template_backed && has_supported_compose_dep {
+                    if requires_deployment_selection {
+                        notes.push(format!(
+                            "当前应用共有 {deployment_count} 个部署实例，备份时必须显式指定 deployment_id。"
+                        ));
+                    }
+                    true
+                } else {
+                    notes.push(
+                        "当前部署未使用受管模板容器卷（如项目产出本地服务或非模板部署），不支持容器数据卷备份。"
+                            .into(),
+                    );
+                    false
                 }
-                true
             }
         }
     };
 
-    let can_open_source_project = app
+    let can_open_source_project = match app
         .source_project_id
         .as_deref()
-        .is_some_and(|pid| projects.iter().any(|p| p.envelope.asset_id == pid));
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(spid) => {
+            let proj_rec = projects.iter().find(|p| p.envelope.asset_id == spid);
+            let in_partition = proj_rec.is_some();
+            let dir_exists = if let Some(root_p) = app
+                .source_project_root_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Path::new(root_p).is_dir()
+            } else {
+                proj_rec.is_some_and(|p| Path::new(&p.project_dir).is_dir())
+            };
+            let in_index = match bus {
+                Some(b) => b.index.get_project(spid).ok().flatten().is_some(),
+                None => true,
+            };
+            if in_partition && dir_exists && in_index {
+                true
+            } else {
+                notes.push("来源开发项目已被删除或本地目录不存在，无法直接打开源项目。".into());
+                false
+            }
+        }
+        None => false,
+    };
 
     let can_derive_project = match app.app_type {
         wpmmcc_protocol::FadeAppType::Shortcut | wpmmcc_protocol::FadeAppType::DataConnection => {
@@ -1258,7 +1466,9 @@ pub(crate) fn compute_fade_app_capabilities(
             {
                 notes.push("该应用缺少可编辑源码包，不支持从运行态派生开发项目 (Q08)。".into());
                 false
-            } else if !app.license_allows_modification {
+            } else if !app.license_allows_modification
+                || !spdx_license_allows_derivation(&app.license_spdx)
+            {
                 notes.push(format!(
                     "当前许可证 `{}` 不允许二次修改或派生开发项目 (Q08)。",
                     app.license_spdx
@@ -1281,11 +1491,295 @@ pub(crate) fn compute_fade_app_capabilities(
 }
 
 fn license_allows_modification(lic: &str) -> bool {
-    let lower = lic.trim().to_ascii_lowercase();
-    !(lower.is_empty()
-        || lower == "unlicensed"
-        || lower.contains("no-modify")
-        || lower.contains("proprietary"))
+    spdx_license_allows_derivation(lic)
+}
+
+const MAX_DERIVE_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_DERIVE_ARCHIVE_FILES: usize = 50_000;
+
+struct ValidatedDeriveArchiveEntry {
+    rel_path: PathBuf,
+    bytes: Vec<u8>,
+    mode: u32,
+}
+
+struct DeriveTempDirGuard(Option<PathBuf>);
+
+impl DeriveTempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for DeriveTempDirGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+}
+
+fn slugify_derive_dir_name(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "derived-project".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Pre-validate a `.tar.gz` release archive completely in memory BEFORE touching any destination directory or DB row.
+/// Rejects corrupt gzip/tar, symlinks, hardlinks, device nodes/FIFOs, absolute or `..` paths,
+/// oversized archives, empty archives, and archives containing zero substantive source files.
+fn prevalidate_and_read_derive_tar_gz(
+    archive_bytes: &[u8],
+) -> Result<Vec<ValidatedDeriveArchiveEntry>, CommandError> {
+    if archive_bytes.len() < 2 || archive_bytes[..2] != [0x1F, 0x8B] {
+        return Err(fade_err(
+            ErrorCode::ValidationFailed,
+            "源码归档包格式非法（必须为有效的 .tar.gz 压缩包）",
+            "请先发布或确认完整的 .tar.gz 源码归档包。",
+        ));
+    }
+
+    let mut dec = flate2::read::GzDecoder::new(archive_bytes)
+        .take(MAX_DERIVE_ARCHIVE_UNCOMPRESSED_BYTES + 1);
+    let mut raw_tar_bytes = Vec::new();
+    dec.read_to_end(&mut raw_tar_bytes).map_err(|e| {
+        fade_err(
+            ErrorCode::ValidationFailed,
+            format!("源码归档包 gzip 解压失败或已损坏: {e}"),
+            "",
+        )
+    })?;
+    if raw_tar_bytes.len() as u64 > MAX_DERIVE_ARCHIVE_UNCOMPRESSED_BYTES {
+        return Err(fade_err(
+            ErrorCode::ValidationFailed,
+            "源码归档包解压体积超过安全上限，已拒绝派生",
+            "",
+        ));
+    }
+    if raw_tar_bytes.is_empty() {
+        return Err(fade_err(
+            ErrorCode::ValidationFailed,
+            "源码归档包为空，不包含可派生的项目文件",
+            "",
+        ));
+    }
+
+    let mut archive = tar::Archive::new(raw_tar_bytes.as_slice());
+    let entries = archive.entries().map_err(|e| {
+        fade_err(
+            ErrorCode::ValidationFailed,
+            format!("源码归档包 tar 结构损坏: {e}"),
+            "",
+        )
+    })?;
+
+    let mut validated: Vec<ValidatedDeriveArchiveEntry> = Vec::new();
+    let mut substantive_source_files = 0usize;
+    let mut total_file_bytes = 0u64;
+
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| {
+            fade_err(
+                ErrorCode::ValidationFailed,
+                format!("源码归档包包含损坏条目: {e}"),
+                "",
+            )
+        })?;
+        let etype = entry.header().entry_type();
+        if etype.is_symlink() || etype.is_hard_link() {
+            return Err(fade_err(
+                ErrorCode::GuardrailPathOutOfSandbox,
+                "源码归档包包含禁止的符号链接或硬链接条目，已拒绝派生",
+                "",
+            ));
+        }
+        if !etype.is_file() && !etype.is_dir() {
+            return Err(fade_err(
+                ErrorCode::GuardrailPathOutOfSandbox,
+                "源码归档包包含禁止的设备节点或特殊文件条目，已拒绝派生",
+                "",
+            ));
+        }
+
+        let raw_path_bytes = entry.path_bytes();
+        if raw_path_bytes.contains(&0)
+            || raw_path_bytes.contains(&b'\\')
+            || raw_path_bytes.starts_with(b"/")
+        {
+            return Err(fade_err(
+                ErrorCode::GuardrailPathOutOfSandbox,
+                "拦截源码归档包中的非法路径或绝对路径条目",
+                "",
+            ));
+        }
+        let rel_path = entry
+            .path()
+            .map_err(|e| {
+                fade_err(
+                    ErrorCode::ValidationFailed,
+                    format!("源码归档包条目路径非法: {e}"),
+                    "",
+                )
+            })?
+            .into_owned();
+        if rel_path.is_absolute()
+            || rel_path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Err(fade_err(
+                ErrorCode::GuardrailPathOutOfSandbox,
+                format!("拦截源码归档包路径越界条目: {}", rel_path.display()),
+                "",
+            ));
+        }
+
+        let rel_clean: PathBuf = rel_path
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+            .collect();
+        if rel_clean.as_os_str().is_empty() || etype.is_dir() {
+            continue;
+        }
+
+        if validated.len() >= MAX_DERIVE_ARCHIVE_FILES {
+            return Err(fade_err(
+                ErrorCode::ValidationFailed,
+                "源码归档包文件数量超过安全上限，已拒绝派生",
+                "",
+            ));
+        }
+
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf).map_err(|e| {
+            fade_err(
+                ErrorCode::ValidationFailed,
+                format!("读取源码归档文件内容失败: {e}"),
+                "",
+            )
+        })?;
+        total_file_bytes = total_file_bytes.saturating_add(buf.len() as u64);
+        if total_file_bytes > MAX_DERIVE_ARCHIVE_UNCOMPRESSED_BYTES {
+            return Err(fade_err(
+                ErrorCode::ValidationFailed,
+                "源码归档包内容总大小超过安全上限，已拒绝派生",
+                "",
+            ));
+        }
+
+        let file_name = rel_clean
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if !matches!(file_name, ".DS_Store" | "Thumbs.db") {
+            substantive_source_files += 1;
+        }
+        let raw_mode = entry.header().mode().unwrap_or(0o644);
+        let safe_mode = if raw_mode & 0o111 != 0 { 0o755 } else { 0o644 };
+        validated.push(ValidatedDeriveArchiveEntry {
+            rel_path: rel_clean,
+            bytes: buf,
+            mode: safe_mode,
+        });
+    }
+
+    if validated.is_empty() || substantive_source_files == 0 {
+        return Err(fade_err(
+            ErrorCode::ValidationFailed,
+            "源码归档包为空或不含任何可编辑源码文件，已拒绝派生",
+            "",
+        ));
+    }
+
+    Ok(validated)
+}
+
+fn normalize_path_for_conflict_check(path: &Path) -> Result<PathBuf, CommandError> {
+    let absolute = std::path::absolute(path).map_err(|e| {
+        fade_err(
+            ErrorCode::InvalidParams,
+            format!("无法解析目标目录路径: {e}"),
+            "",
+        )
+    })?;
+    if absolute
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(fade_err(
+            ErrorCode::GuardrailPathOutOfSandbox,
+            "目标目录路径禁止包含 `..` 越界片段",
+            "",
+        ));
+    }
+    if let Some(existing_ancestor) = absolute.ancestors().find(|p| p.exists()) {
+        let canon_ancestor = fs::canonicalize(existing_ancestor).map_err(|e| {
+            fade_err(
+                ErrorCode::InvalidParams,
+                format!("无法规范化目标路径父目录: {e}"),
+                "",
+            )
+        })?;
+        let suffix = absolute.strip_prefix(existing_ancestor).map_err(|e| {
+            fade_err(
+                ErrorCode::InvalidParams,
+                format!("计算目标目录相对路径失败: {e}"),
+                "",
+            )
+        })?;
+        Ok(canon_ancestor.join(suffix))
+    } else {
+        Ok(absolute)
+    }
+}
+
+fn ensure_no_symlink_components_under(base: &Path, target: &Path) -> Result<(), CommandError> {
+    if let Ok(rel) = target.strip_prefix(base) {
+        let mut cursor = base.to_path_buf();
+        for comp in rel.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                cursor.push(seg);
+                let meta = fs::symlink_metadata(&cursor).map_err(|_| {
+                    fade_err(
+                        ErrorCode::ValidationFailed,
+                        format!("源码归档文件不存在或不可访问: {}", target.display()),
+                        "",
+                    )
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(fade_err(
+                        ErrorCode::GuardrailPathOutOfSandbox,
+                        format!("拒绝读取符号链接源码归档路径: {}", cursor.display()),
+                        "",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn resolve_project_publish_license(
@@ -1447,6 +1941,19 @@ fn build_deterministic_release_tar_gz(package_root: &Path) -> Result<(Vec<u8>, S
 }
 
 impl CommandBus {
+    pub(crate) async fn probe_live_container_engine_async(&self) -> Option<(String, String)> {
+        probe_live_container_engine_with_bins(self.extra_bin_dirs()).await
+    }
+
+    pub(crate) fn compute_fade_app_capabilities_checked(
+        &self,
+        app: &FadeApplication,
+        deployments: &[FadeDeployment],
+        projects: &[FadeProjectRecord],
+    ) -> Value {
+        compute_fade_app_capabilities_inner(app, deployments, projects, Some(self))
+    }
+
     pub(crate) fn compute_template_installability(
         &self,
         entry: &FadeTemplateCatalogEntry,
@@ -1829,6 +2336,7 @@ impl CommandBus {
             "running" => ("running", 50),
             "following_up" => ("running", 75),
             "review_needed" | "changes_requested" => ("running", 85),
+            "merged_pending_acceptance" => ("running", 90),
             "paused" => ("paused", 80),
             "resolved" => ("succeeded", 100),
             _ => ("running", 50),
@@ -2640,9 +3148,10 @@ impl CommandBus {
                         ws_clone.org_server_url.as_ref(),
                         reg.org_tokens.get(&ws_clone.workspace_id),
                     ) {
-                        let client = reqwest::Client::new();
-                        if let Ok(resp) = client
-                            .post(format!("{}/v1/channel/revocations", url))
+                        let base = url.trim_end_matches('/');
+                        if let Ok(client) = Self::build_org_http_client(base, 8)
+                            && let Ok(resp) = client
+                            .post(format!("{base}/v1/channel/revocations"))
                             .bearer_auth(tok)
                             .json(&json!({
                                 "member_id": member_id,
@@ -2690,9 +3199,9 @@ impl CommandBus {
                     let failed = || fade_err(ErrorCode::EnvUnavailable,
                         "本机已锁定，但频道后台未确认注销", "请在频道后台核对并撤销该设备会话。");
                     let url = updated_ws.org_server_url.as_deref().ok_or_else(failed)?;
-                    let client = reqwest::Client::builder().timeout(Duration::from_secs(4))
-                        .redirect(reqwest::redirect::Policy::none()).build().map_err(|_| failed())?;
-                    let response = client.post(format!("{}/v1/channel/auth/logout", url.trim_end_matches('/')))
+                    let base = url.trim_end_matches('/');
+                    let client = Self::build_org_http_client(base, 4).map_err(|_| failed())?;
+                    let response = client.post(format!("{base}/v1/channel/auth/logout"))
                         .bearer_auth(tok).send().await.map_err(|_| failed())?;
                     if !response.status().is_success() {
                         return Err(failed());
@@ -3034,7 +3543,11 @@ impl CommandBus {
                 }
                 let mut app_capabilities = serde_json::Map::new();
                 for app in &part.applications {
-                    let cap = compute_fade_app_capabilities(app, &part.deployments, &part.projects);
+                    let cap = self.compute_fade_app_capabilities_checked(
+                        app,
+                        &part.deployments,
+                        &part.projects,
+                    );
                     app_capabilities.insert(app.app_id.clone(), cap);
                 }
                 let targets = self.app_target_choices(&reg, &ws_id, caller);
@@ -3523,7 +4036,17 @@ impl CommandBus {
                     }
                 };
                 let has_source = fixture && tpl.template_id != "tpl_closed_binary_appliance";
-                let src_archive_opt = has_source.then(|| app_dir.join("_fade_http_runner.py").to_string_lossy().into_owned());
+                let (src_archive_opt, digest) = if has_source {
+                    let (fixture_tar_bytes, _) = build_deterministic_release_tar_gz(&app_dir)?;
+                    let fixture_sha = sha256_bytes(&fixture_tar_bytes);
+                    let fixture_archive = app_dir.join("fixture-source.tar.gz");
+                    atomic_write_bytes(&fixture_archive, &fixture_tar_bytes).map_err(|e| {
+                        fade_err(ErrorCode::InternalError, format!("写入测试源码归档失败: {e}"), "")
+                    })?;
+                    (Some(fixture_archive.to_string_lossy().into_owned()), fixture_sha)
+                } else {
+                    (None, digest)
+                };
                 let owner_id = ws
                     .organization_id
                     .clone()
@@ -3561,7 +4084,7 @@ impl CommandBus {
                     source_archive_path: src_archive_opt,
                     has_source_code: has_source,
                     license_spdx: tpl.license_spdx.clone(),
-                    license_allows_modification: has_source && tpl.template_id == "tpl_official_wordpress_site",
+                    license_allows_modification: has_source && license_allows_modification(&tpl.license_spdx),
                     active_release_id: Some(rel_id.clone()),
                     shortcut_spec: None,
                     data_connection_spec: None,
@@ -3809,13 +4332,18 @@ impl CommandBus {
                                 "请选择已有应用 ID，或留空 app_id 并提供 app_name 以新建应用。",
                             )
                         })?;
-                    if let Some(spid) = part.applications[idx].source_project_id.as_deref()
-                        && spid != project_id.trim()
+                    let existing = &part.applications[idx];
+                    if existing.app_type != wpmmcc_protocol::FadeAppType::ProjectOutput
+                        || existing.source_project_id.as_deref() != Some(project_id.trim())
                     {
                         return Err(fade_err(
-                            ErrorCode::AuthScopeViolation,
-                            format!("应用 `{aid}` 已绑定至其他项目 `{spid}`，禁止跨项目覆盖发布"),
-                            "",
+                            ErrorCode::ValidationFailed,
+                            format!(
+                                "应用 `{aid}` 类型为 `{:?}` 或未绑定当前项目 `{}`，禁止覆盖发布至非本项目产出应用",
+                                existing.app_type,
+                                project_id.trim()
+                            ),
+                            "请选择由当前项目产出的 ProjectOutput 应用，或留空 app_id 以发布为新应用。",
                         ));
                     }
                     Some(idx)
@@ -4066,7 +4594,33 @@ impl CommandBus {
                             .iter()
                             .any(|d| d.app_id == app.app_id && d.driver_kind.starts_with("fixture_"))
                     });
-                if !fixture && matches!(action_trimmed, "migrate" | "rollback") {
+                let has_migration_rollback_target = app_opt.as_ref().is_some_and(|app| {
+                    part.direct_moves.get(&app.app_id).is_some_and(|dm| {
+                        let target_dep = deployment_id
+                            .as_deref()
+                            .and_then(|did| {
+                                part.deployments
+                                    .iter()
+                                    .find(|d| d.deployment_id == did && d.app_id == app.app_id)
+                            })
+                            .or_else(|| part.deployments.iter().find(|d| d.app_id == app.app_id));
+                        release_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_none()
+                            && (dm.phase != direct_move::DirectMovePhase::Completed
+                                || target_dep.is_some_and(|d| {
+                                    d.release_id == dm.target_release
+                                        && d.previous_release_id.as_ref()
+                                            == Some(&dm.original.release_id)
+                                }))
+                    })
+                });
+                if !fixture
+                    && (action_trimmed == "migrate"
+                        || (action_trimmed == "rollback" && has_migration_rollback_target))
+                {
                     let app = app_opt
                         .clone()
                         .ok_or_else(|| fade_err(ErrorCode::InvalidParams, "应用不存在", ""))?;
@@ -4171,6 +4725,7 @@ impl CommandBus {
                         action.trim(),
                         "deploy"
                             | "upgrade"
+                            | "rollback"
                             | "uninstall_preview"
                             | "uninstall"
                             | "probe_health"
@@ -4194,6 +4749,63 @@ impl CommandBus {
                             driver_kind.as_deref(),
                         )
                         .await;
+                }
+                if !fixture && action.trim() == "rollback" {
+                    let target_dep = deployment_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|did| {
+                            part.deployments
+                                .iter()
+                                .find(|d| d.deployment_id == did && d.app_id == app.app_id)
+                        })
+                        .or_else(|| {
+                            let matching: Vec<&FadeDeployment> = part
+                                .deployments
+                                .iter()
+                                .filter(|d| d.app_id == app.app_id)
+                                .collect();
+                            if matching.len() == 1 {
+                                Some(matching[0])
+                            } else {
+                                None
+                            }
+                        })
+                        .cloned()
+                        .ok_or_else(|| {
+                            fade_err(
+                                ErrorCode::InvalidParams,
+                                "回滚必须指定有效的 deployment_id",
+                                "",
+                            )
+                        })?;
+                    let prev_rel_id = release_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| target_dep.previous_release_id.clone())
+                        .ok_or_else(|| {
+                            fade_err(ErrorCode::InvalidParams, "无历史版本可回滚", "")
+                        })?;
+                    let mut out = self
+                        .deploy_or_upgrade_production_app(
+                            &reg,
+                            &ws,
+                            &mut part,
+                            &app,
+                            Some(&target_dep.deployment_id),
+                            Some(&prev_rel_id),
+                            Some(&target_dep.target_host_id),
+                            Some(host_port.unwrap_or(target_dep.host_port)),
+                            driver_kind.as_deref(),
+                        )
+                        .await?;
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("rolled_back".into(), json!(true));
+                    }
+                    return Ok(out);
                 }
                 if !fixture && matches!(action.trim(), "probe_health" | "start" | "stop" | "uninstall") {
                     let uses_bundled_compose = app
@@ -4266,7 +4878,9 @@ impl CommandBus {
                         let drv = driver_kind.unwrap_or_else(|| "fixture_http".into());
                         let sim_unhealthy = drv == "fixture_unhealthy";
 
-                        if drv == "docker_compose" && probe_live_container_engine().is_none() {
+                        if drv == "docker_compose"
+                            && self.probe_live_container_engine_async().await.is_none()
+                        {
                             return Err(fade_err(
                                 ErrorCode::EnvUnavailable,
                                 "本地容器引擎不可达，部署被诚实阻断 (F03-01)",
@@ -4762,8 +5376,24 @@ impl CommandBus {
                 workspace_id,
                 app_id,
                 new_project_name,
+                target_dir,
+                release_id,
             } => {
-                let mut part = self.load_workspace_partition(&workspace_id)?;
+                let ws_id = workspace_id.trim();
+                let clean_name = new_project_name.trim();
+                if clean_name.is_empty()
+                    || clean_name == "."
+                    || clean_name == ".."
+                    || clean_name.chars().any(char::is_control)
+                {
+                    return Err(fade_err(
+                        ErrorCode::InvalidParams,
+                        "派生项目名称不能为空或包含非法字符",
+                        "请提供有效的新项目名称。",
+                    ));
+                }
+
+                let mut part = self.load_workspace_partition(ws_id)?;
                 let app = part
                     .applications
                     .iter()
@@ -4771,11 +5401,30 @@ impl CommandBus {
                     .cloned()
                     .ok_or_else(|| fade_err(ErrorCode::InvalidParams, "应用不存在", ""))?;
 
+                let ws_opt = reg
+                    .workspaces
+                    .iter()
+                    .find(|w| w.workspace_id == ws_id)
+                    .cloned();
+                if let Some(ref ws_chk) = ws_opt
+                    && ws_chk.workspace_type == FadeWorkspaceType::Organization
+                    && !reg
+                        .member_grants
+                        .get(ws_id)
+                        .is_some_and(|mg| member_can_view_org_app(mg, &app))
+                {
+                    return Err(fade_err(
+                        ErrorCode::AuthScopeViolation,
+                        "Q08_PERMISSION_DENIED: 当前频道成员无权查看或派生目标应用 (O-03)",
+                        "请向频道管理员申请目标应用访问与项目创建权限。",
+                    ));
+                }
+
                 let auth_res = self
                     .check_workspace_auth(
                         &reg,
-                        &workspace_id,
-                        None,
+                        ws_id,
+                        Some(app.envelope.clone()),
                         FadeAction::ProjectCreate,
                         caller,
                         false,
@@ -4791,45 +5440,444 @@ impl CommandBus {
                     ));
                 }
 
-                let ws = reg
-                    .workspaces
-                    .iter()
-                    .find(|w| w.workspace_id == workspace_id.trim())
-                    .cloned()
-                    .unwrap();
-                if !cfg!(test) || !part.deployments.iter().any(|d| d.app_id == app.app_id && d.driver_kind == "fixture_http") {
-                    return Err(fade_err(ErrorCode::ValidationFailed, "缺少可核验的源码包，不能生成替代项目", ""));
-                }
-                let pid = format!("proj_from_{}", &app.app_id[5.min(app.app_id.len())..]);
-                let pdir = self
-                    .fade_workspace_dir(&ws.workspace_id)
-                    .join("projects")
-                    .join(&pid);
-                fs::create_dir_all(pdir.join("src"))
-                    .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                let ws = ws_opt.ok_or_else(|| {
+                    fade_err(ErrorCode::AuthScopeViolation, "目标工作空间不存在", "")
+                })?;
 
+                // 3. Resolve target release (explicit `release_id`, else latest matching release in `part.releases` for `app_id`)
+                let explicit_rel_id = release_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let target_release = if let Some(rid) = explicit_rel_id {
+                    let found = part
+                        .releases
+                        .iter()
+                        .find(|r| r.release_id == rid && r.app_id == app.app_id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            fade_err(
+                                ErrorCode::InvalidParams,
+                                format!("指定版本 `{rid}` 不存在于应用 `{}`", app.app_id),
+                                "",
+                            )
+                        })?;
+                    Some(found)
+                } else {
+                    part.releases
+                        .iter()
+                        .rev()
+                        .find(|r| r.app_id == app.app_id)
+                        .cloned()
+                };
+
+                let ws_dir = self.fade_workspace_dir(&ws.workspace_id);
+                let archive_path = if let Some(ref rel) = target_release
+                    && explicit_rel_id.is_some()
+                {
+                    let canonical_rel_archive = ws_dir
+                        .join("release-artifacts")
+                        .join(&app.app_id)
+                        .join(&rel.version)
+                        .join(format!("{}.tar.gz", rel.artifact_sha256));
+                    if canonical_rel_archive.exists() {
+                        canonical_rel_archive
+                    } else if app.active_release_id.as_deref() == Some(rel.release_id.as_str())
+                        && let Some(ref raw) = app.source_archive_path
+                        && !raw.trim().is_empty()
+                    {
+                        PathBuf::from(raw.trim())
+                    } else {
+                        canonical_rel_archive
+                    }
+                } else {
+                    let raw = app
+                        .source_archive_path
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            fade_err(
+                                ErrorCode::ValidationFailed,
+                                "缺少可核验的源码归档路径，无法派生项目",
+                                "",
+                            )
+                        })?;
+                    PathBuf::from(raw)
+                };
+
+                // Reject path traversal & symlinks; archive MUST reside inside workspace's managed `release-artifacts/` or `apps/`
+                if archive_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(fade_err(
+                        ErrorCode::GuardrailPathOutOfSandbox,
+                        "源码归档路径包含非法越界片段 (`..`)",
+                        "",
+                    ));
+                }
+                let archive_meta = fs::symlink_metadata(&archive_path).map_err(|_| {
+                    fade_err(
+                        ErrorCode::ValidationFailed,
+                        format!("源码归档文件不存在或不可读取: {}", archive_path.display()),
+                        "请重新发布项目以生成有效的源码归档包。",
+                    )
+                })?;
+                if archive_meta.file_type().is_symlink() || !archive_meta.is_file() {
+                    return Err(fade_err(
+                        ErrorCode::GuardrailPathOutOfSandbox,
+                        "源码归档必须是受管普通文件，禁止符号链接或目录",
+                        "",
+                    ));
+                }
+                ensure_no_symlink_components_under(&ws_dir, &archive_path)?;
+                let canon_archive = fs::canonicalize(&archive_path).map_err(|e| {
+                    fade_err(
+                        ErrorCode::ValidationFailed,
+                        format!("规范化源码归档路径失败: {e}"),
+                        "",
+                    )
+                })?;
+                let managed_bases: Vec<PathBuf> = [
+                    ws_dir.join("release-artifacts"),
+                    ws_dir.join("apps"),
+                ]
+                .into_iter()
+                .filter_map(|p| fs::canonicalize(&p).ok())
+                .collect();
+                if !managed_bases
+                    .iter()
+                    .any(|base| canon_archive.starts_with(base))
+                {
+                    return Err(fade_err(
+                        ErrorCode::GuardrailPathOutOfSandbox,
+                        "源码归档必须位于当前工作空间受管 release-artifacts 或 apps 目录内",
+                        "",
+                    ));
+                }
+
+                // Read archive bytes & verify SHA-256 against target release (fail closed!)
+                let archive_bytes = fs::read(&canon_archive).map_err(|e| {
+                    fade_err(
+                        ErrorCode::ValidationFailed,
+                        format!("读取源码归档失败: {e}"),
+                        "",
+                    )
+                })?;
+                if let Some(ref rel) = target_release {
+                    let expected_sha = rel.artifact_sha256.trim();
+                    if !expected_sha.is_empty() && sha256_bytes(&archive_bytes) != expected_sha {
+                        return Err(fade_err(
+                            ErrorCode::CorruptTrustStore,
+                            "源码归档包 SHA-256 校验失败，拒绝从被篡改的制品派生开发项目",
+                            "请核查制品完整性或重新发布项目版本。",
+                        ));
+                    }
+                }
+
+                // 4. Pre-validate `.tar.gz` completely in memory BEFORE touching any destination directory or DB row!
+                let validated_entries = prevalidate_and_read_derive_tar_gz(&archive_bytes)?;
+
+                // 5. Generate unique project_id and resolve & validate destination `target_dir`
+                let pid = format!("proj_{}", Uuid::new_v4().simple());
+                let pid_short = &pid[5..13];
+                let base_slug = slugify_derive_dir_name(clean_name);
+
+                let existing_claim_roots: Vec<PathBuf> = self
+                    .project_claims(&reg)?
+                    .into_iter()
+                    .filter_map(|p| ownership::root_key(&p.project_dir))
+                    .collect();
+                let existing_index_roots: Vec<PathBuf> = self
+                    .index
+                    .list_projects()
+                    .map_err(crate::pm_err_to_cmd_err)?
+                    .into_iter()
+                    .filter_map(|p| ownership::root_key(&p.root_path))
+                    .collect();
+                let collides_with_existing_project = |norm: &Path| -> bool {
+                    existing_claim_roots
+                        .iter()
+                        .chain(existing_index_roots.iter())
+                        .any(|root| norm == root || norm.starts_with(root) || root.starts_with(norm))
+                };
+
+                let default_base_dir = if ws.workspace_type == FadeWorkspaceType::Personal {
+                    self.profile.effective_projects_dir()
+                } else {
+                    ws_dir.join("projects")
+                };
+
+                let explicit_target = target_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let dest_dir = if let Some(raw_target) = explicit_target {
+                    if raw_target.chars().any(char::is_control) {
+                        return Err(fade_err(
+                            ErrorCode::InvalidParams,
+                            "目标目录包含非法控制字符",
+                            "",
+                        ));
+                    }
+                    let raw_path = PathBuf::from(raw_target);
+                    if raw_path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err(fade_err(
+                            ErrorCode::GuardrailPathOutOfSandbox,
+                            "目标目录禁止包含 `..` 路径越界片段",
+                            "",
+                        ));
+                    }
+                    if raw_path.is_absolute() {
+                        raw_path
+                    } else {
+                        default_base_dir.join(raw_path)
+                    }
+                } else {
+                    let primary = default_base_dir.join(&base_slug);
+                    let primary_occupied = fs::symlink_metadata(&primary).is_ok()
+                        || normalize_path_for_conflict_check(&primary)
+                            .is_ok_and(|n| collides_with_existing_project(&n));
+                    if primary_occupied {
+                        default_base_dir.join(format!("{base_slug}-{pid_short}"))
+                    } else {
+                        primary
+                    }
+                };
+
+                // Check existing target dir: MUST NOT be a file/symlink or non-empty directory!
+                let mut existed_as_empty_dir = false;
+                match fs::symlink_metadata(&dest_dir) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(fade_err(
+                                ErrorCode::ValidationFailed,
+                                format!("目标路径已存在且不是空目录: {}", dest_dir.display()),
+                                "请指定一个新的空目录或尚不存在的目录。",
+                            ));
+                        }
+                        let mut rd = fs::read_dir(&dest_dir).map_err(|e| {
+                            fade_err(
+                                ErrorCode::ValidationFailed,
+                                format!("检查目标目录失败: {e}"),
+                                "",
+                            )
+                        })?;
+                        if rd.next().is_some() {
+                            return Err(fade_err(
+                                ErrorCode::ValidationFailed,
+                                format!(
+                                    "目标目录 `{}` 已存在且非空，禁止覆盖派生",
+                                    dest_dir.display()
+                                ),
+                                "请更换空目录或新目录后重试。",
+                            ));
+                        }
+                        existed_as_empty_dir = true;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(fade_err(
+                            ErrorCode::ValidationFailed,
+                            format!("无法检查目标目录状态: {e}"),
+                            "",
+                        ));
+                    }
+                }
+
+                let norm_dest = normalize_path_for_conflict_check(&dest_dir)?;
+                if collides_with_existing_project(&norm_dest) {
+                    return Err(fade_err(
+                        ErrorCode::ValidationFailed,
+                        format!(
+                            "目标目录 `{}` 与已有项目归属路径冲突",
+                            dest_dir.display()
+                        ),
+                        "请指定与现有项目不重叠的目标目录。",
+                    ));
+                }
+
+                if ws.workspace_type == FadeWorkspaceType::Personal {
+                    self.check_personal_destination(&dest_dir)?;
+                } else {
+                    let all_ws_root = self.fade_root_dir().join("workspaces");
+                    let all_ws_canon =
+                        fs::canonicalize(&all_ws_root).unwrap_or(all_ws_root);
+                    let this_ws_canon =
+                        fs::canonicalize(&ws_dir).unwrap_or_else(|_| ws_dir.clone());
+                    if norm_dest.starts_with(&all_ws_canon)
+                        && !norm_dest.starts_with(&this_ws_canon)
+                    {
+                        return Err(fade_err(
+                            ErrorCode::GuardrailPathOutOfSandbox,
+                            "目标目录禁止越界进入其他工作空间受管目录",
+                            "",
+                        ));
+                    }
+                }
+
+                // 6. Stage extraction in temp dir on same filesystem with automatic Drop cleanup guard
+                let dest_parent = dest_dir.parent().ok_or_else(|| {
+                    fade_err(ErrorCode::InvalidParams, "目标目录缺少有效父目录", "")
+                })?;
+                fs::create_dir_all(dest_parent).map_err(|e| {
+                    fade_err(
+                        ErrorCode::InternalError,
+                        format!("创建目标父目录失败: {e}"),
+                        "",
+                    )
+                })?;
+                let staging_dir = dest_parent.join(format!(
+                    ".wpmmcc-derive-staging-{}",
+                    Uuid::new_v4().simple()
+                ));
+                fs::create_dir_all(&staging_dir).map_err(|e| {
+                    fade_err(
+                        ErrorCode::InternalError,
+                        format!("创建派生暂存目录失败: {e}"),
+                        "",
+                    )
+                })?;
+                let mut staging_guard = DeriveTempDirGuard::new(staging_dir.clone());
+
+                let extracted_file_count = validated_entries.len();
+                for entry in &validated_entries {
+                    let out_path = staging_dir.join(&entry.rel_path);
+                    if let Some(parent) = out_path.parent() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            fade_err(
+                                ErrorCode::InternalError,
+                                format!("创建解压子目录失败: {e}"),
+                                "",
+                            )
+                        })?;
+                    }
+                    atomic_write_bytes(&out_path, &entry.bytes).map_err(|e| {
+                        fade_err(
+                            ErrorCode::InternalError,
+                            format!("写入派生源码文件失败: {e}"),
+                            "",
+                        )
+                    })?;
+                    #[cfg(unix)]
+                    if entry.mode & 0o111 != 0 {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(
+                            &out_path,
+                            fs::Permissions::from_mode(entry.mode),
+                        );
+                    }
+                }
+
+                // Scaffold/update `wpmmcc.json` with fresh `project_id`, `new_project_name`, and `CodeBaseline`
                 let now = Utc::now().to_rfc3339();
+                let rel_ver = target_release
+                    .as_ref()
+                    .map(|r| r.version.clone())
+                    .unwrap_or_else(|| "1.0.0".into());
+                let prev_meta = fs::read_to_string(staging_dir.join("wpmmcc.json"))
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<WpmmccProject>(&s).ok());
                 let wpmmcc_proj = WpmmccProject {
                     schema_version: "1.0".into(),
                     project_id: pid.clone(),
-                    slug: pid.replace('_', "-"),
-                    name: new_project_name.trim().to_string(),
-                    profile: ProjectProfile::Web,
-                    mode: ProjectMode::DevLocal,
-                    governance_level: "soft".into(),
+                    slug: base_slug.clone(),
+                    name: clean_name.to_string(),
+                    profile: prev_meta
+                        .as_ref()
+                        .map(|m| m.profile)
+                        .unwrap_or(ProjectProfile::Web),
+                    mode: prev_meta
+                        .as_ref()
+                        .map(|m| m.mode)
+                        .unwrap_or(ProjectMode::DevLocal),
+                    governance_level: prev_meta
+                        .as_ref()
+                        .map(|m| m.governance_level.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "soft_advisory".into()),
                     created_at: now.clone(),
                     spec_frozen: false,
-                    code_baseline: None,
+                    code_baseline: Some(CodeBaseline {
+                        marked_at: now.clone(),
+                        source: "app_derive".into(),
+                        template_id: Some(app.app_id.clone()),
+                        template_version: Some(rel_ver.clone()),
+                        note: Some(format!(
+                            "Derived from application `{}` ({})",
+                            app.name, app.app_id
+                        )),
+                    }),
                 };
-                atomic_write_json(&pdir.join("wpmmcc.json"), &wpmmcc_proj)
-                    .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
+                atomic_write_json(&staging_dir.join("wpmmcc.json"), &wpmmcc_proj).map_err(|e| {
+                    fade_err(
+                        ErrorCode::InternalError,
+                        format!("写入派生项目 wpmmcc.json 失败: {e}"),
+                        "",
+                    )
+                })?;
 
-                let rel_ver = app
-                    .active_release_id
-                    .as_ref()
-                    .and_then(|rid| part.releases.iter().find(|r| &r.release_id == rid))
-                    .map(|r| r.version.clone())
-                    .unwrap_or_else(|| "1.0.0".into());
+                // Ensure standard project subdirectories without ever overwriting extracted source files
+                for sub in [
+                    "specs",
+                    "changes",
+                    "standards",
+                    "board",
+                    "issues",
+                    "decisions",
+                    "knowledge",
+                    "docs",
+                    ".wpmmcc-dev/checkpoints",
+                    ".wpmmcc-dev/logs",
+                    ".wpmmcc-dev/artifacts",
+                ] {
+                    let sub_path = staging_dir.join(sub);
+                    if !sub_path.exists() {
+                        fs::create_dir_all(&sub_path).map_err(|e| {
+                            fade_err(
+                                ErrorCode::InternalError,
+                                format!("初始化派生项目子目录 `{sub}` 失败: {e}"),
+                                "",
+                            )
+                        })?;
+                    }
+                }
+
+                // Atomically move staging directory to `dest_dir`
+                if existed_as_empty_dir {
+                    fs::remove_dir(&dest_dir).map_err(|e| {
+                        fade_err(
+                            ErrorCode::ValidationFailed,
+                            format!("目标空目录无法独占替换（可能已变为非空）: {e}"),
+                            "",
+                        )
+                    })?;
+                }
+                fs::rename(&staging_dir, &dest_dir).map_err(|e| {
+                    fade_err(
+                        ErrorCode::InternalError,
+                        format!("原子落位派生项目目录失败: {e}"),
+                        "",
+                    )
+                })?;
+                staging_guard.disarm();
+
+                let final_dest =
+                    fs::canonicalize(&dest_dir).unwrap_or_else(|_| dest_dir.clone());
+                let final_dest_str = final_dest.to_string_lossy().to_string();
+
+                // 7. Persist to `index.sqlite`, `part.projects`, and (for org workspaces) `granted_project_ids`.
+                // Roll back `dest_dir` AND `index.sqlite` on ANY failure so failed derivations leave ZERO files and ZERO DB rows!
+                // 8. NEVER overwrite `app.source_project_id` or `app.source_project_root_path` on the parent app!
+                if let Err(err) = self.index.upsert_project(&wpmmcc_proj, &final_dest) {
+                    let _ = fs::remove_dir_all(&dest_dir);
+                    return Err(crate::pm_err_to_cmd_err(err));
+                }
 
                 // `Q05` & `Q08`: Stays strictly inside `ws.workspace_id` and inherits org default export=false!
                 let proj_rec = FadeProjectRecord {
@@ -4839,7 +5887,7 @@ impl CommandBus {
                         organization_id: ws.organization_id.clone(),
                         asset_type: FadeAssetType::Project,
                         asset_id: pid.clone(),
-                        display_name: new_project_name.trim().to_string(),
+                        display_name: clean_name.to_string(),
                         owner_id: ws
                             .organization_id
                             .clone()
@@ -4855,22 +5903,63 @@ impl CommandBus {
                         created_at: now.clone(),
                         updated_at: now,
                     },
-                    project_dir: pdir.to_string_lossy().to_string(),
+                    project_dir: final_dest_str.clone(),
                     source_app_id: Some(app.app_id.clone()),
                     source_version: Some(rel_ver),
                 };
 
-                if let Some(a_mut) = part
-                    .applications
-                    .iter_mut()
-                    .find(|a| a.app_id == app.app_id)
-                {
-                    a_mut.source_project_id = Some(pid.clone());
-                }
                 part.projects.push(proj_rec.clone());
-                self.save_workspace_partition(&ws.workspace_id, &part)?;
+                if let Err(err) = self.save_workspace_partition(&ws.workspace_id, &part) {
+                    let _ = self.index.remove_project(&pid);
+                    let _ = fs::remove_dir_all(&dest_dir);
+                    return Err(err);
+                }
 
-                Ok(json!({ "project": proj_rec, "project_root": proj_rec.project_dir }))
+                if ws.workspace_type == FadeWorkspaceType::Organization
+                    && let Some(mg) = reg.member_grants.get_mut(&ws.workspace_id)
+                    && !mg.granted_project_ids.contains(&pid)
+                {
+                    mg.granted_project_ids.push(pid.clone());
+                    if let Err(err) = self.save_fade_registry(&reg) {
+                        part.projects.retain(|p| p.envelope.asset_id != pid);
+                        let _ = self.save_workspace_partition(&ws.workspace_id, &part);
+                        let _ = self.index.remove_project(&pid);
+                        let _ = fs::remove_dir_all(&dest_dir);
+                        return Err(err);
+                    }
+                }
+                if ws.workspace_type == FadeWorkspaceType::Organization
+                    && let (Some(org_url), Some(tok)) = (
+                        ws.org_server_url.as_deref(),
+                        reg.org_tokens.get(&ws.workspace_id),
+                    )
+                    && let Ok(http) = Self::build_org_http_client(org_url, 6)
+                {
+                    let _ = http
+                        .post(format!(
+                            "{}/v1/channel/projects",
+                            org_url.trim_end_matches('/')
+                        ))
+                        .bearer_auth(tok)
+                        .json(&json!({
+                            "project_id": pid,
+                            "name": clean_name,
+                            "remote_only": app.envelope.remote_only,
+                            "export_allowed": false,
+                        }))
+                        .send()
+                        .await;
+                }
+
+                Ok(json!({
+                    "project": proj_rec,
+                    "project_id": pid,
+                    "project_root": final_dest_str,
+                    "source_app_id": app.app_id,
+                    "source_release_id": target_release.as_ref().map(|r| r.release_id.as_str()),
+                    "source_version": proj_rec.source_version,
+                    "extracted_file_count": extracted_file_count,
+                }))
             }
 
             CommandRequest::FadeTemplateCatalogQuery {
@@ -6896,7 +7985,7 @@ impl CommandBus {
         app_id: &str,
         deployment_id: &str,
     ) -> Result<(), CommandError> {
-        let Some((bin, _)) = probe_live_container_engine() else {
+        let Some((bin, _)) = self.probe_live_container_engine_async().await else {
             return Ok(());
         };
         let empty_env = BTreeMap::new();
@@ -6988,7 +8077,8 @@ impl CommandBus {
         if port == 0 {
             return Err(fade_err(ErrorCode::InvalidParams, "必须提供有效的 host_port (1..=65535)", ""));
         }
-        if driver_kind == Some("docker_compose") && probe_live_container_engine().is_none()
+        if driver_kind == Some("docker_compose")
+            && self.probe_live_container_engine_async().await.is_none()
         {
             return Err(fade_err(
                 ErrorCode::EnvUnavailable,
@@ -7089,7 +8179,7 @@ impl CommandBus {
             let yaml = fs::read_to_string(cpath)
                 .map_err(|e| fade_err(ErrorCode::InternalError, format!("读取 Compose 文件失败: {e}"), ""))?;
             compose_app::validate_compose_recipe_security(&yaml)?;
-            if let Some((bin, _)) = probe_live_container_engine() {
+            if let Some((bin, _)) = self.probe_live_container_engine_async().await {
                 let slug = format!("wpmmcc-{}", dep_id.replace('_', "-"));
                 let cid = self
                     .start_custom_local_compose_stack(&bin, &deploy_dir, cpath, &yaml, &slug, port)
@@ -7117,11 +8207,19 @@ impl CommandBus {
             ("project_output".to_string(), Some(pid), None)
         };
 
-        let (healthy, _) = probe_local_http_health(port);
-        let health_state = if healthy || effective_driver == "docker_compose" {
+        let (healthy, probe_detail) =
+            tokio::task::spawn_blocking(move || probe_local_http_health(port))
+                .await
+                .unwrap_or_else(|e| (false, format!("probe_join_error: {e}")));
+        let health_state = if healthy {
             "business_healthy"
         } else {
             "business_unhealthy"
+        };
+        let health_err = if healthy {
+            None
+        } else {
+            Some(format!("本地 HTTP 健康探活未通过 ({probe_detail})"))
         };
         let now = Utc::now().to_rfc3339();
         let access_url = format!("http://127.0.0.1:{port}");
@@ -7139,7 +8237,7 @@ impl CommandBus {
             part.deployments[i].runtime_state = "runtime_running".into();
             part.deployments[i].business_health_state = health_state.into();
             part.deployments[i].last_health_checked_at = Some(now.clone());
-            part.deployments[i].last_error = None;
+            part.deployments[i].last_error = health_err;
             part.deployments[i].envelope.updated_at = now.clone();
         } else {
             part.deployments.push(FadeDeployment {
@@ -7173,7 +8271,7 @@ impl CommandBus {
                 container_id: engine_cid_opt,
                 attached_volume_ids: vec![format!("fvol_{}_data", app.app_id)],
                 last_health_checked_at: Some(now.clone()),
-                last_error: None,
+                last_error: health_err,
             });
         }
 
@@ -7331,7 +8429,9 @@ impl CommandBus {
                         .ok_or_else(|| fade_err(ErrorCode::ValidationFailed, "未找到部署 Compose 文件", ""))?;
                     let yaml = fs::read_to_string(&cpath)
                         .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
-                    let (bin, _) = probe_live_container_engine()
+                    let (bin, _) = self
+                        .probe_live_container_engine_async()
+                        .await
                         .ok_or_else(|| fade_err(ErrorCode::EnvUnavailable, "本机容器引擎不可达 (F03-01)", ""))?;
                     let slug = format!("wpmmcc-{}", did.replace('_', "-"));
                     let ecid = self
@@ -7342,14 +8442,21 @@ impl CommandBus {
                     let pid = spawn_project_output_local_server(&did, &deploy_dir, port, &rel_ver)?;
                     part.deployments[idx].runtime_pid = Some(pid);
                 }
-                let (healthy, _) = probe_local_http_health(port);
+                let (healthy, probe_detail) =
+                    tokio::task::spawn_blocking(move || probe_local_http_health(port))
+                        .await
+                        .unwrap_or_else(|e| (false, format!("probe_join_error: {e}")));
                 part.deployments[idx].runtime_state = "runtime_running".into();
-                part.deployments[idx].business_health_state =
-                    if healthy || part.deployments[idx].driver_kind == "docker_compose" {
-                        "business_healthy".into()
-                    } else {
-                        "business_unhealthy".into()
-                    };
+                part.deployments[idx].business_health_state = if healthy {
+                    "business_healthy".into()
+                } else {
+                    "business_unhealthy".into()
+                };
+                part.deployments[idx].last_error = if healthy {
+                    None
+                } else {
+                    Some(format!("本地 HTTP 健康探活未通过 ({probe_detail})"))
+                };
                 part.deployments[idx].last_health_checked_at = Some(now.clone());
                 part.deployments[idx].envelope.updated_at = now;
                 let cid = self.sync_app_deployment_container(
@@ -7600,7 +8707,7 @@ impl CommandBus {
                     let yaml = fs::read_to_string(cpath)
                         .map_err(|e| fade_err(ErrorCode::InternalError, e.to_string(), ""))?;
                     compose_app::validate_compose_recipe_security(&yaml)?;
-                    if let Some((bin, _)) = probe_live_container_engine() {
+                    if let Some((bin, _)) = self.probe_live_container_engine_async().await {
                         let slug = format!("wpmmcc-{}", dep_id.replace('_', "-"));
                         let ecid = self
                             .start_custom_local_compose_stack(&bin, &app_dir, cpath, &yaml, &slug, port)
@@ -7839,6 +8946,26 @@ impl CommandBus {
                 {
                     mg.granted_project_ids.push(final_pid.clone());
                     self.save_fade_registry(&reg_mut)?;
+                }
+                if let (Some(org_url), Some(tok)) = (
+                    ws.org_server_url.as_deref(),
+                    reg_mut.org_tokens.get(&ws_id),
+                ) && let Ok(http) = Self::build_org_http_client(org_url, 6)
+                {
+                    let _ = http
+                        .post(format!(
+                            "{}/v1/channel/projects",
+                            org_url.trim_end_matches('/')
+                        ))
+                        .bearer_auth(tok)
+                        .json(&json!({
+                            "project_id": final_pid,
+                            "name": proj_rec.envelope.display_name,
+                            "remote_only": false,
+                            "export_allowed": false,
+                        }))
+                        .send()
+                        .await;
                 }
 
                 Ok(json!({
@@ -8627,7 +9754,7 @@ mod tests {
         assert!(!t2_unguarded.ok, "T2 without explicit try-install confirmation must block");
 
         // 4. F03-01: When Docker/Podman daemon is down, `docker_compose` driver MUST fail honestly!
-        if probe_live_container_engine().is_none() {
+        if bus.probe_live_container_engine_async().await.is_none() {
             let p_dk = pick_free_port();
             let dk_try = bus
                 .dispatch(
@@ -8688,7 +9815,7 @@ mod tests {
             .await;
         assert!(!port_clash.ok, "Duplicate host port must be blocked");
 
-        // 6. Q08 App -> Dev Project conversion: succeeds for GPL WordPress with source, fails for closed binary without source!
+        // 6. Q08 App -> Dev Project conversion: succeeds for GPL WordPress with verifiable archive, fails for closed binary without source!
         let q08_ok = bus
             .dispatch(
                 &CallerContext::HumanUi,
@@ -8697,14 +9824,25 @@ mod tests {
                     workspace_id: "personal".into(),
                     app_id: wp_app_id.clone(),
                     new_project_name: "My WordPress Custom Theme".into(),
+                    target_dir: None,
+                    release_id: None,
                 },
             )
             .await;
-        assert!(q08_ok.ok);
+        assert!(q08_ok.ok, "q08_ok err={:?}", q08_ok.error);
         let converted_pid = q08_ok.data.unwrap()["project"]["envelope"]["asset_id"]
             .as_str()
             .unwrap()
             .to_string();
+
+        // Parent direct-installed app's source_project_id MUST remain None (never overwritten by derivation!)
+        let part_after_derive = bus.load_workspace_partition("personal").unwrap();
+        let wp_after_derive = part_after_derive
+            .applications
+            .iter()
+            .find(|a| a.app_id == wp_app_id)
+            .unwrap();
+        assert_eq!(wp_after_derive.source_project_id, None);
 
         let closed_port = pick_free_port();
         let closed_inst = bus
@@ -8735,13 +9873,16 @@ mod tests {
                     workspace_id: "personal".into(),
                     app_id: closed_app_id.clone(),
                     new_project_name: "Illegal Convert".into(),
+                    target_dir: None,
+                    release_id: None,
                 },
             )
             .await;
         assert!(!q08_denied.ok);
 
-        // 7. Publish v2.0.0 release from converted project -> upgrade to unhealthy -> distinguish `runtime_running` vs `business_unhealthy` -> rollback to v1.0.0!
-        let pub_v2 = bus
+        // 7. Publish v1.0.0 and v2.0.0 releases from derived project -> deploy -> upgrade -> real rollback -> uninstall retention!
+        let derived_port = pick_free_port();
+        let pub_v1 = bus
             .dispatch(
                 &CallerContext::HumanUi,
                 None,
@@ -8749,35 +9890,34 @@ mod tests {
                     workspace_id: "personal".into(),
                     project_id: converted_pid.clone(),
                     app_id: None,
-                    app_name: "My WordPress".into(),
-                    version: "2.0.0".into(),
-                    default_port: wp_port,
+                    app_name: "My WordPress Custom".into(),
+                    version: "1.0.0".into(),
+                    default_port: derived_port,
                     license_spdx: Some("GPL-2.0-or-later".into()),
                     license: None,
                     build_target: None,
-                    notes: Some("Broken v2".into()),
+                    notes: Some("Derived v1".into()),
                 },
             )
             .await;
-        assert!(pub_v2.ok);
-        let rel_v2_id = pub_v2.data.unwrap()["release"]["release_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        assert!(pub_v1.ok, "pub_v1 err={:?}", pub_v1.error);
+        let pub_v1_data = pub_v1.data.unwrap();
+        let derived_app_id = pub_v1_data["application_id"].as_str().unwrap().to_string();
+        let rel_v1_id = pub_v1_data["release"]["release_id"].as_str().unwrap().to_string();
 
-        let upg_bad = bus
+        let dep_v1 = bus
             .dispatch(
                 &CallerContext::HumanUi,
                 None,
                 CommandRequest::FadeAppDeployManage {
                     workspace_id: "personal".into(),
-                    action: "upgrade".into(),
-                    app_id: wp_app_id.clone(),
-                    deployment_id: Some(wp_dep_id.clone()),
-                    release_id: Some(rel_v2_id),
+                    action: "deploy".into(),
+                    app_id: derived_app_id.clone(),
+                    deployment_id: None,
+                    release_id: Some(rel_v1_id.clone()),
                     target_host_id: Some("local".into()),
-                    host_port: Some(wp_port),
-                    driver_kind: Some("fixture_unhealthy".into()),
+                    host_port: Some(derived_port),
+                    driver_kind: None,
                     backup_id: None,
                     delete_volumes: None,
                     delete_project: None,
@@ -8785,11 +9925,63 @@ mod tests {
                 },
             )
             .await;
-        assert!(upg_bad.ok);
-        let bad_dep = upg_bad.data.unwrap()["deployment"].clone();
-        assert_eq!(bad_dep["runtime_state"], "runtime_running");
-        assert_eq!(bad_dep["business_health_state"], "business_unhealthy");
+        assert!(dep_v1.ok, "dep_v1 err={:?}", dep_v1.error);
+        let derived_dep_id = dep_v1.data.unwrap()["deployment"]["deployment_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
+        let pub_v2 = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeProjectPublishRelease {
+                    workspace_id: "personal".into(),
+                    project_id: converted_pid.clone(),
+                    app_id: Some(derived_app_id.clone()),
+                    app_name: "My WordPress Custom".into(),
+                    version: "2.0.0".into(),
+                    default_port: derived_port,
+                    license_spdx: Some("GPL-2.0-or-later".into()),
+                    license: None,
+                    build_target: None,
+                    notes: Some("Derived v2".into()),
+                },
+            )
+            .await;
+        assert!(pub_v2.ok, "pub_v2 err={:?}", pub_v2.error);
+        let rel_v2_id = pub_v2.data.unwrap()["release"]["release_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let upg_v2 = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::FadeAppDeployManage {
+                    workspace_id: "personal".into(),
+                    action: "upgrade".into(),
+                    app_id: derived_app_id.clone(),
+                    deployment_id: Some(derived_dep_id.clone()),
+                    release_id: Some(rel_v2_id),
+                    target_host_id: Some("local".into()),
+                    host_port: Some(derived_port),
+                    driver_kind: None,
+                    backup_id: None,
+                    delete_volumes: None,
+                    delete_project: None,
+                    is_emergency_recovery: None,
+                },
+            )
+            .await;
+        assert!(upg_v2.ok, "upg_v2 err={:?}", upg_v2.error);
+        let upg_dep = upg_v2.data.unwrap()["deployment"].clone();
+        assert_eq!(upg_dep["runtime_state"], "runtime_running");
+        assert_eq!(upg_dep["business_health_state"], "business_healthy");
+        assert_eq!(upg_dep["previous_release_id"], rel_v1_id);
+
+        // Non-fixture version rollback MUST roll back to v1.0.0 instead of routing into move_direct_app!
         let rb_ok = bus
             .dispatch(
                 &CallerContext::HumanUi,
@@ -8797,8 +9989,8 @@ mod tests {
                 CommandRequest::FadeAppDeployManage {
                     workspace_id: "personal".into(),
                     action: "rollback".into(),
-                    app_id: wp_app_id.clone(),
-                    deployment_id: Some(wp_dep_id.clone()),
+                    app_id: derived_app_id.clone(),
+                    deployment_id: Some(derived_dep_id),
                     release_id: None,
                     target_host_id: None,
                     host_port: None,
@@ -8810,8 +10002,11 @@ mod tests {
                 },
             )
             .await;
-        assert!(rb_ok.ok);
-        assert_eq!(rb_ok.data.unwrap()["deployment"]["business_health_state"], "business_healthy");
+        assert!(rb_ok.ok, "rb_ok err={:?}", rb_ok.error);
+        let rb_data = rb_ok.data.unwrap();
+        assert_eq!(rb_data["rolled_back"], true);
+        assert_eq!(rb_data["deployment"]["release_id"], rel_v1_id);
+        assert_eq!(rb_data["deployment"]["business_health_state"], "business_healthy");
 
         // Uninstall preview & default retention of linked project + volumes (`F04-05`)
         let uninst = bus
@@ -8821,7 +10016,7 @@ mod tests {
                 CommandRequest::FadeAppDeployManage {
                     workspace_id: "personal".into(),
                     action: "uninstall".into(),
-                    app_id: wp_app_id,
+                    app_id: derived_app_id,
                     deployment_id: None,
                     release_id: None,
                     target_host_id: None,
@@ -8834,10 +10029,11 @@ mod tests {
                 },
             )
             .await;
-        assert!(uninst.ok);
+        assert!(uninst.ok, "uninst err={:?}", uninst.error);
         let manifest = uninst.data.unwrap()["manifest"].clone();
         assert_eq!(manifest["retained_source_project_id"], converted_pid);
         assert_eq!(manifest["retained_data_volume_ids"].as_array().unwrap().len(), 1);
+        stop_live_deployment_process(&wp_dep_id).unwrap();
         stop_live_deployment_process(&closed_dep_id).unwrap();
 
         // A binary that implements --version is not proof of task execution.

@@ -4496,13 +4496,19 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             },
         },
         Commands::Workflow { action } => match action {
-            WorkflowSub::List { workspace_id } => CommandRequest::WorkflowList { workspace_id },
+            WorkflowSub::List { workspace_id } => CommandRequest::WorkflowList {
+                workspace_id,
+                limit: None,
+                offset: None,
+            },
             WorkflowSub::Get {
                 workflow_id,
                 workspace_id,
             } => CommandRequest::WorkflowGet {
                 workflow_id,
                 workspace_id,
+                limit: None,
+                offset: None,
             },
             WorkflowSub::Inspect {
                 workflow_id,
@@ -7521,7 +7527,11 @@ mod tests {
         let wf_list = Cli::try_parse_from(["wpmmcc-dev", "workflow", "list"]).unwrap();
         assert!(matches!(
             build_command_request(wf_list.command).unwrap(),
-            CommandRequest::WorkflowList { workspace_id: None }
+            CommandRequest::WorkflowList {
+                workspace_id: None,
+                limit: None,
+                offset: None,
+            }
         ));
 
         let wf_insp = Cli::try_parse_from([

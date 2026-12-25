@@ -88,6 +88,73 @@ async fn refresh(ws: &FadeWorkspace, token: Option<&String>) -> Refresh {
     Refresh::Online(Box::new(me))
 }
 
+async fn request_fresh_offline_lease(
+    ws: &FadeWorkspace,
+    token: Option<&String>,
+    org_pubkey: Option<&String>,
+    device: Option<&FadeDeviceRecord>,
+) -> Option<SignedOrgOfflineLease> {
+    let (Some(url), Some(tok), Some(key), Some(member), Some(dev)) = (
+        ws.org_server_url.as_deref(),
+        token,
+        org_pubkey,
+        ws.active_member_id.as_deref(),
+        device,
+    ) else {
+        return None;
+    };
+    if !ws.offline_allowed
+        || !dev.offline_lease_allowed
+        || dev.status != "active"
+        || !matches!(
+            ws.license_state,
+            FadeLicenseState::Active | FadeLicenseState::CloudUnreachableGrace
+        )
+    {
+        return None;
+    }
+    let base = url.trim_end_matches('/');
+    let lower = base.to_ascii_lowercase();
+    let is_loopback = lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("https://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://[::1]");
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(4))
+        .redirect(reqwest::redirect::Policy::none());
+    if is_loopback {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().ok()?;
+    let resp = client
+        .post(format!("{base}/v1/channel/offline-leases/issue"))
+        .bearer_auth(tok)
+        .json(&json!({ "device_id": ws.device_id }))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    let lease = serde_json::from_value::<SignedOrgOfflineLease>(val["offline_lease"].clone()).ok()?;
+    let verify_now = Utc::now().to_rfc3339();
+    if ws.policy_version > 0
+        && lease.payload.policy_version == ws.policy_version
+        && Some(&lease.payload.organization_id) == ws.organization_id.as_ref()
+        && Some(&lease.payload.org_instance_id) == ws.org_instance_id.as_ref()
+        && lease
+            .verify_active_at(key, &ws.workspace_id, member, &ws.device_id, &verify_now)
+            .is_ok()
+    {
+        Some(lease)
+    } else {
+        None
+    }
+}
+
 fn valid_lease(reg: &PersistedFadeRegistry, ws: &FadeWorkspace, now: &str) -> bool {
     let id = &ws.workspace_id;
     let (Some(lease), Some(key), Some(member), Some(device)) = (
@@ -158,9 +225,29 @@ impl CommandBus {
                 ws.department_id = me.member.department_id.clone();
                 ws.policy_version = me.policy_version;
                 ws.offline_allowed = me.offline_allowed && ws.license_state != FadeLicenseState::ExpiredRestricted;
+                let policy_version_mismatched = reg
+                    .offline_leases
+                    .get(id)
+                    .is_some_and(|lease| lease.payload.policy_version != ws.policy_version);
                 if !valid_lease(reg, &ws, &now) {
-                    reg.offline_leases.remove(id);
-                    ws.offline_lease_expires_at = None;
+                    let refreshed_lease = if ws.offline_allowed && policy_version_mismatched {
+                        request_fresh_offline_lease(
+                            &ws,
+                            reg.org_tokens.get(id),
+                            reg.org_pubkeys.get(id),
+                            reg.device_records.get(id),
+                        )
+                        .await
+                    } else {
+                        None
+                    };
+                    if let Some(fresh) = refreshed_lease {
+                        ws.offline_lease_expires_at = Some(fresh.payload.expires_at.clone());
+                        reg.offline_leases.insert(id.to_owned(), fresh);
+                    } else {
+                        reg.offline_leases.remove(id);
+                        ws.offline_lease_expires_at = None;
+                    }
                 }
                 let latest_member = me.member.clone();
                 reg.member_grants.insert(id.to_owned(), me.member);

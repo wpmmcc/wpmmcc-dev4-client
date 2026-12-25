@@ -202,14 +202,31 @@ test("FadeAppsCenterView (C03/C05/U05/U08/U16/U17): dynamic catalog filter, zero
       app_id: "a3",
       app_type: "container_service",
       origin_kind: "direct_template",
+      source_template_id: "tpl_official_wordpress_site",
       has_source_code: true,
       source_archive_path: "/tmp/a3.tar.gz",
       license_allows_modification: true,
     },
-    [{ deployment_id: "d1" }, { deployment_id: "d2" }]
+    [
+      { deployment_id: "d1", driver_kind: "docker_compose" },
+      { deployment_id: "d2", driver_kind: "docker_compose" },
+    ]
   );
   assert.equal(multiCaps.can_backup, true);
   assert.equal(multiCaps.requires_deployment_selection, true);
+
+  const nonTemplateCaps = resolveAppCapabilities(
+    {
+      app_id: "a4",
+      app_type: "project_output",
+      origin_kind: "project_release",
+      has_source_code: true,
+      source_archive_path: "/tmp/a4.tar.gz",
+      license_allows_modification: true,
+    },
+    [{ deployment_id: "d3", driver_kind: "manual_export" }]
+  );
+  assert.equal(nonTemplateCaps.can_backup, false);
 
   // Source invariants
   const src = readSrc("views/FadeAppsCenterView.tsx");

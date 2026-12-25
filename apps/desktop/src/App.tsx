@@ -2449,6 +2449,7 @@ export default function App() {
             servicesError={servicesError}
             onSelectProjectDir={(dir) => openProjectDir(dir, "overview")}
             onProjectsChanged={() => void loadProjects()}
+            onReviewCompleted={() => setRefreshToken((n) => n + 1)}
             onProfileChanged={() => void refreshProfileInfo()}
             onNavigateView={(view) => setLocation({ kind: "project", view })}
             onGoMachine={() => {

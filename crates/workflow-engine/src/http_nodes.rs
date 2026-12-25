@@ -121,6 +121,24 @@ pub fn redact_workflow_secrets(raw: &str, extra_secrets: &[&str]) -> String {
     out
 }
 
+/// Deterministic per-(run_id, node_id) idempotency metadata attached to outbound workflow HTTP calls.
+#[derive(Debug, Clone, Copy)]
+pub struct HttpIdempotencyContext<'a> {
+    pub run_id: &'a str,
+    pub node_id: &'a str,
+}
+
+/// Construct a deterministic idempotency key stable across retries of the same `(run_id, node_id)`.
+pub fn build_node_idempotency_key(run_id: &str, node_id: &str) -> String {
+    let clean_run = run_id.trim();
+    let clean_node = node_id.trim();
+    if clean_run.starts_with("wfrun_") {
+        format!("{clean_run}:{clean_node}")
+    } else {
+        format!("wfrun_{clean_run}:{clean_node}")
+    }
+}
+
 /// Execute an outbound HTTP call for `n8n`, `node_red`, or webhook dispatch with strict SSRF &
 /// no-redirect guarantees (`reqwest::redirect::Policy::none()`).
 pub async fn execute_http_webhook_node(
@@ -130,6 +148,30 @@ pub async fn execute_http_webhook_node(
     payload: Option<&Value>,
     bearer_secret: Option<&str>,
     timeout_secs: u64,
+) -> Result<Value, WorkflowEngineError> {
+    execute_http_webhook_node_with_idempotency(
+        raw_url,
+        method_str,
+        headers,
+        payload,
+        bearer_secret,
+        timeout_secs,
+        None,
+    )
+    .await
+}
+
+/// Execute an outbound HTTP call with optional deterministic `(run_id, node_id)` idempotency headers
+/// (`Idempotency-Key`, `X-Wpmmcc-Idempotency-Key`, `X-Wpmmcc-Run-Id`, `X-Wpmmcc-Node-Id`).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_http_webhook_node_with_idempotency(
+    raw_url: &str,
+    method_str: Option<&str>,
+    headers: Option<&serde_json::Map<String, Value>>,
+    payload: Option<&Value>,
+    bearer_secret: Option<&str>,
+    timeout_secs: u64,
+    idempotency: Option<HttpIdempotencyContext<'_>>,
 ) -> Result<Value, WorkflowEngineError> {
     let url = validate_outbound_url(raw_url, UrlPolicy::ExplicitLocalOrLanAllowed)?;
     resolve_and_check_ip(&url, UrlPolicy::ExplicitLocalOrLanAllowed).await?;
@@ -159,6 +201,24 @@ pub async fn execute_http_webhook_node(
             if let Some(val_str) = v.as_str() {
                 req = req.header(k.as_str(), val_str);
             }
+        }
+    }
+    if let Some(idem) = idempotency {
+        let idem_key = build_node_idempotency_key(idem.run_id, idem.node_id);
+        let has_hdr = |target: &str| {
+            headers.is_some_and(|m| m.keys().any(|k| k.eq_ignore_ascii_case(target)))
+        };
+        if !has_hdr("idempotency-key") {
+            req = req.header("Idempotency-Key", idem_key.as_str());
+        }
+        if !has_hdr("x-wpmmcc-idempotency-key") {
+            req = req.header("X-Wpmmcc-Idempotency-Key", idem_key.as_str());
+        }
+        if !has_hdr("x-wpmmcc-run-id") {
+            req = req.header("X-Wpmmcc-Run-Id", idem.run_id.trim());
+        }
+        if !has_hdr("x-wpmmcc-node-id") {
+            req = req.header("X-Wpmmcc-Node-Id", idem.node_id.trim());
         }
     }
     if let Some(secret) = bearer_secret.map(str::trim).filter(|s| !s.is_empty()) {
@@ -193,13 +253,11 @@ pub async fn execute_http_webhook_node(
         .unwrap_or_else(|_| Value::String(redact_workflow_secrets(&resp_text, &extra_secrets)));
 
     if !status.is_success() {
-        return Err(WorkflowEngineError::NodeExecutionFailed {
-            code: wpmmcc_protocol::ErrorCode::InternalError,
-            message: redact_workflow_secrets(
-                &format!("HTTP target returned status {}: {}", status.as_u16(), parsed_body),
-                &extra_secrets,
-            ),
-        });
+        let msg = redact_workflow_secrets(
+            &format!("HTTP target returned status {}: {}", status.as_u16(), parsed_body),
+            &extra_secrets,
+        );
+        return Err(WorkflowEngineError::from_http_status(status.as_u16(), msg));
     }
 
     Ok(json!({
@@ -353,13 +411,11 @@ pub async fn execute_byo_model_decision(
     })?;
 
     if !status.is_success() {
-        return Err(WorkflowEngineError::NodeExecutionFailed {
-            code: wpmmcc_protocol::ErrorCode::InternalError,
-            message: redact_workflow_secrets(
-                &format!("BYO model endpoint returned HTTP {}: {}", status.as_u16(), raw_body),
-                &secrets,
-            ),
-        });
+        let msg = redact_workflow_secrets(
+            &format!("BYO model endpoint returned HTTP {}: {}", status.as_u16(), raw_body),
+            &secrets,
+        );
+        return Err(WorkflowEngineError::from_http_status(status.as_u16(), msg));
     }
 
     let payload: Value = serde_json::from_str(&raw_body).map_err(|e| {
@@ -509,13 +565,11 @@ pub async fn execute_byo_model_prompt(
         message: redact_workflow_secrets(&format!("BYO model response read failed: {e}"), &secrets),
     })?;
     if !status.is_success() {
-        return Err(WorkflowEngineError::NodeExecutionFailed {
-            code: wpmmcc_protocol::ErrorCode::InternalError,
-            message: redact_workflow_secrets(
-                &format!("BYO model endpoint returned HTTP {}: {}", status.as_u16(), raw_body),
-                &secrets,
-            ),
-        });
+        let msg = redact_workflow_secrets(
+            &format!("BYO model endpoint returned HTTP {}: {}", status.as_u16(), raw_body),
+            &secrets,
+        );
+        return Err(WorkflowEngineError::from_http_status(status.as_u16(), msg));
     }
     let payload: Value = serde_json::from_str(&raw_body).map_err(|e| {
         WorkflowEngineError::ValidationFailed(format!(

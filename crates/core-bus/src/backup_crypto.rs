@@ -1960,6 +1960,7 @@ impl CommandBus {
         } else {
             return Err(err_bad("还原项目备份时请指定目标目录 (target_dir)"));
         };
+        preflight_validate_restore_archive(&tar_zst_bytes, &rec.scope, &restore_root)?;
         fs::create_dir_all(&restore_root)
             .map_err(|e| err_io(format!("创建还原目标目录失败: {e}")))?;
 
@@ -2013,6 +2014,16 @@ impl CommandBus {
             restored_files_count += 1;
         }
 
+        if rec.scope == "project" {
+            let manifest_p = restore_root.join("wpmmcc.json");
+            if manifest_p.is_file()
+                && let Ok(raw) = fs::read_to_string(&manifest_p)
+                && let Ok(manifest) = serde_json::from_str::<wpmmcc_protocol::WpmmccProject>(&raw)
+            {
+                let _ = self.index.upsert_project(&manifest, &restore_root);
+            }
+        }
+
         let report = BackupRestoreReport {
             backup_id: rec.backup_id,
             scope: rec.scope,
@@ -2026,7 +2037,98 @@ impl CommandBus {
     }
 }
 
-fn validate_restore_tar_entry(
+fn is_root_wpmmcc_manifest(rel_path: &Path) -> bool {
+    let mut comps = rel_path
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir));
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(name)), None) if name == "wpmmcc.json"
+    )
+}
+
+pub(crate) fn preflight_validate_restore_archive(
+    tar_zst_bytes: &[u8],
+    scope: &str,
+    restore_root: &Path,
+) -> Result<(), CommandError> {
+    let existing_target_pid: Option<String> = if scope == "project" {
+        let target_manifest = restore_root.join("wpmmcc.json");
+        if target_manifest.is_file() {
+            let raw = fs::read_to_string(&target_manifest).map_err(|e| {
+                err_validation(format!(
+                    "读取目标目录既有 wpmmcc.json 失败（Fail-Closed）: {e}"
+                ))
+            })?;
+            let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                err_validation(format!(
+                    "解析目标目录既有 wpmmcc.json 失败（Fail-Closed）: {e}"
+                ))
+            })?;
+            parsed
+                .get("project_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let dec = zstd::Decoder::new(tar_zst_bytes)
+        .map_err(|e| err_io(format!("初始化 zstd 解压失败: {e}")))?;
+    let mut tar_a = tar::Archive::new(dec);
+    let mut archive_pid: Option<String> = None;
+
+    for entry_res in tar_a
+        .entries()
+        .map_err(|e| err_io(format!("读取备份条目失败: {e}")))?
+    {
+        let mut entry = entry_res.map_err(|e| err_io(format!("损坏的备份条目: {e}")))?;
+        let entry_type = entry.header().entry_type();
+        let rel_path = entry
+            .path()
+            .map_err(|e| err_io(format!("非法备份路径: {e}")))?
+            .into_owned();
+        validate_restore_tar_entry(entry_type, &rel_path)?;
+
+        if scope == "project" && entry_type.is_file() && is_root_wpmmcc_manifest(&rel_path) {
+            use std::io::Read as _;
+            let mut buf = Vec::new();
+            entry
+                .read_to_end(&mut buf)
+                .map_err(|e| err_io(format!("读取备份包 wpmmcc.json 失败: {e}")))?;
+            if let Ok(parsed) = serde_json::from_slice::<Value>(&buf) {
+                archive_pid = parsed
+                    .get("project_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+            }
+        }
+    }
+
+    if let (Some(target_pid), Some(bak_pid)) = (existing_target_pid.as_deref(), archive_pid.as_deref())
+        && bak_pid != target_pid
+    {
+        return Err(CommandError {
+            code: ErrorCode::ValidationFailed,
+            message: format!(
+                "BACKUP_RESTORE_PROJECT_MISMATCH: 备份归属项目 `{bak_pid}` 与目标目录既有项目 `{target_pid}` 不一致，已 Fail-Closed 拒绝跨项目覆盖"
+            ),
+            hint: "请选择原项目目录或空白新目录进行还原，避免覆盖无关项目。".into(),
+            retryable: false,
+        });
+    }
+
+    Ok(())
+}
+
+pub(crate) fn validate_restore_tar_entry(
     entry_type: tar::EntryType,
     rel_path: &Path,
 ) -> Result<(), CommandError> {

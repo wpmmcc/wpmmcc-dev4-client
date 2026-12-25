@@ -943,6 +943,8 @@ export default function IssuesAgentsTab({
               return (
                 <div
                   key={iss.issue_id}
+                  data-testid={`issue-row-${iss.issue_id}`}
+                  data-issue-status={iss.status}
                   className="rounded-xl border border-slate-100 bg-slate-50 p-3 text-xs"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -1217,6 +1219,7 @@ export default function IssuesAgentsTab({
                         <>
                           <button
                             type="button"
+                            data-testid={`issue-verify-approve-${iss.issue_id}`}
                             onClick={() => void handleVerifyIssue(iss.issue_id, true)}
                             className="rounded bg-emerald-600 px-2.5 py-1 font-medium text-white hover:bg-emerald-700"
                           >

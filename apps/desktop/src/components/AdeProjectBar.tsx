@@ -52,7 +52,7 @@ export interface AdeDiffLockSnapshot {
 }
 
 export interface AdeReviewConflictAlert {
-  kind: "diff_stale" | "main_dirty" | "partial_failed" | "generic";
+  kind: "diff_stale" | "main_dirty" | "partial_failed" | "issue_unavailable" | "merged" | "generic";
   title: string;
   summary: string;
   nextStep: string;
@@ -97,6 +97,25 @@ export function parseAdeReviewConflict(
       }
     } catch {
       // ignore non-JSON tail
+    }
+  }
+
+  for (const [code, title, summary] of [
+    ["ADE_REVIEW_ISSUE_UNAVAILABLE", "adeRevIssueUnavailable", "adeRevCheckIssue"],
+    ["ADE_LOCAL_MERGED_BUT_ACCEPTANCE_SYNC_FAILED", "adeRevSyncFailed", "adeRevSyncRecovery"],
+    ["ADE_POST_MERGE_TEST_FAILED", "adeRevTestsFailed", "adeRevTestsRecovery"],
+    ["ADE_REVIEW_ALREADY_MERGED", "adeRevAlreadyMerged", "adeRevCheckAcceptance"],
+  ] as const) {
+    if (rawCode === code || rawMsg.includes(code)) {
+      return {
+        kind: code === "ADE_REVIEW_ISSUE_UNAVAILABLE" ? "issue_unavailable" : "merged",
+        title: translate(lang, title),
+        summary: translate(lang, summary),
+        nextStep: "",
+        failedOps,
+        checkpointPath,
+        technicalDetail: rawMsg,
+      };
     }
   }
 
@@ -151,9 +170,13 @@ interface Props {
   projectDir: string;
   activeProject: IndexedProjectDto | null;
   refreshToken: number;
+  onReviewCompleted?: () => void;
 }
 
-export default function AdeProjectBar({ projectDir, activeProject, refreshToken }: Props) {
+const isAgentExecutionClosed = (status: string) =>
+  status === "resolved" || status === "merged_pending_acceptance";
+
+export default function AdeProjectBar({ projectDir, activeProject, refreshToken, onReviewCompleted }: Props) {
   const { t, lang } = useI18n();
   const [assignments, setAssignments] = useState<AdeAssignmentItem[]>([]);
   const [itemKind, setItemKind] = useState<"board_task" | "test_bug">("board_task");
@@ -165,7 +188,10 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
   const [rules, setRules] = useState("");
   const [simulateFailover, setSimulateFailover] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | { assignmentId: string; text: string } | null>(null);
+  const noticeText = typeof notice === "string" ? notice : notice && assignments.some(
+    (a) => a.assignment_id === notice.assignmentId && (a.status === "resolved" || a.status === "changes_requested")
+  ) ? null : notice?.text;
 
   // Diff review + F03 SHA lock state
   const [reviewingId, setReviewingId] = useState<string | null>(null);
@@ -413,6 +439,7 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
         const d = (res.data ?? {}) as {
           failed_ops?: string[];
           merged_files?: string[];
+          post_merge_test?: { executed: boolean; passed: boolean };
           safety_checkpoint_path?: string;
           diff_sha256?: string;
           base_sha?: string;
@@ -434,18 +461,33 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
         if (decision === "approve_merge") {
           setReviewingId(null);
           const mergedCount = d.merged_files?.length;
-          setNotice(
-            mergedCount !== undefined
-              ? `${t("v2AdeMergedMsg")} (${t("adeRevAppliedFilesLocally", { count: mergedCount })}${d.diff_sha256 ? ` · diff=${d.diff_sha256.slice(0, 12)}` : ""})`
-              : t("v2AdeMergedMsg")
-          );
+          const test = d.post_merge_test;
+          const testResult = !test
+            ? ""
+            : !test.executed
+              ? t("v2AdeTestsSkipped")
+              : test.passed ? t("v2AdeTestsPassed") : t("adeRevTestsFailed");
+          const message = [t("v2AdeMergedMsg"), testResult].filter(Boolean).join(" ");
+          setNotice({
+            assignmentId,
+            text: mergedCount !== undefined
+              ? `${message} (${t("adeRevAppliedFilesLocally", { count: mergedCount })}${d.diff_sha256 ? ` · diff=${d.diff_sha256.slice(0, 12)}` : ""})`
+              : message,
+          });
         } else {
+          setReviewingId(null);
           setNotice(t("v2AdeReviewSavedMsg"));
         }
-        await loadAssignments();
       } else {
-        setReviewConflict(parseAdeReviewConflict(res.error, lang));
+        const conflict = parseAdeReviewConflict(res.error, lang);
+        setReviewConflict(conflict);
+        if (conflict.kind !== "merged" && conflict.kind !== "partial_failed") return;
+        setReviewingId(null);
+        setPendingComments([]);
+        setReviewerNote("");
       }
+      await loadAssignments();
+      onReviewCompleted?.();
     } finally {
       setBusy(false);
     }
@@ -486,9 +528,9 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
         }
       />
 
-      {notice && (
-        <div className="mx-4 mt-3 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
-          {notice}
+      {noticeText && (
+        <div data-testid="ade-review-notice" className="mx-4 mt-3 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
+          {noticeText}
         </div>
       )}
 
@@ -503,7 +545,7 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
               <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600" />
               <span>{reviewConflict.title}</span>
             </div>
-            {activeReviewItem && (
+            {activeReviewItem && reviewConflict.kind !== "issue_unavailable" && (
               <Button
                 size="sm"
                 variant="secondary"
@@ -541,6 +583,7 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
       <div className="grid gap-2.5 px-4 py-3 md:grid-cols-6">
         <Field label={t("v2AdeKindLabel")}>
           <select
+            data-testid="ade-kind-select"
             value={itemKind}
             onChange={(e) =>
               setItemKind(e.target.value === "test_bug" ? "test_bug" : "board_task")
@@ -553,6 +596,7 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
         </Field>
         <Field label="ID">
           <input
+            data-testid="ade-item-id-input"
             type="text"
             value={itemId}
             onChange={(e) => setItemId(e.target.value)}
@@ -562,6 +606,7 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
         <div className="md:col-span-2">
           <Field label={t("v2AdeTitleLabel")}>
             <input
+              data-testid="ade-title-input"
               type="text"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
@@ -629,6 +674,8 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
             return (
               <div
                 key={a.assignment_id}
+                data-testid={`ade-assignment-row-${a.assignment_id}`}
+                data-ade-status={a.status}
                 className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs"
               >
                 <div className="flex flex-wrap items-center gap-2">
@@ -647,16 +694,16 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
                   <Badge tone="neutral">{a.assigned_agent_id}</Badge>
                   <Badge
                     tone={
-                      a.status === "resolved"
-                        ? "good"
+                      isAgentExecutionClosed(a.status)
+                        ? "neutral"
                         : a.status === "changes_requested"
                           ? "warn"
                           : "good"
                     }
                   >
-                    {a.status}
+                    {a.status === "merged_pending_acceptance" ? t("v2AdePendingAcceptance") : a.status}
                   </Badge>
-                  {a.status !== "resolved" && (
+                  {!isAgentExecutionClosed(a.status) && (
                     <Button
                       size="sm"
                       variant="secondary"
@@ -670,6 +717,7 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
                   {(filesCount > 0 || Boolean(a.diff_patch)) && (
                     <Button
                       size="sm"
+                      data-testid={`ade-review-diff-${a.assignment_id}`}
                       variant={isReviewOpen ? "primary" : "secondary"}
                       onClick={() => {
                         if (isReviewOpen) {
@@ -827,7 +875,7 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
               <Button
                 size="sm"
                 variant="secondary"
-                disabled={busy}
+                disabled={busy || isAgentExecutionClosed(activeReviewItem.status)}
                 onClick={() =>
                   void handleSubmitReview(
                     activeReviewItem.assignment_id,
@@ -840,7 +888,7 @@ export default function AdeProjectBar({ projectDir, activeProject, refreshToken 
               </Button>
               <Button
                 size="sm"
-                disabled={busy || activeReviewItem.status === "resolved"}
+                disabled={busy || isAgentExecutionClosed(activeReviewItem.status) || activeReviewItem.status === "changes_requested"}
                 onClick={() =>
                   void handleSubmitReview(
                     activeReviewItem.assignment_id,

@@ -619,10 +619,17 @@ impl CommandBus {
     }
 
     async fn count_running_stacks(&self) -> u32 {
+        self.count_running_stacks_excluding(None).await
+    }
+
+    async fn count_running_stacks_excluding(&self, exclude_project_id: Option<&str>) -> u32 {
         match self.collect_running_services().await {
             Ok((services, _)) => {
                 let mut ids = BTreeSet::new();
                 for svc in services {
+                    if exclude_project_id.is_some_and(|ex| ex == svc.summary.project_id) {
+                        continue;
+                    }
                     ids.insert(svc.summary.project_id);
                 }
                 ids.len() as u32
@@ -645,6 +652,7 @@ impl CommandBus {
         intent: FitIntent,
         requirements: FitRequirementDto,
         force: bool,
+        exclude_project_id: Option<&str>,
     ) -> Result<wpmmcc_protocol::FitDecisionDto, CommandError> {
         // Env starts need a fresh Docker probe; a warm cache can report missing_daemon
         // right after the engine becomes ready (CI live-compose / first up).
@@ -654,7 +662,9 @@ impl CommandBus {
             self.get_cached_hardware_report()
         };
         let policy = fit_engine::load_effective(&self.profile.data_dir, &hw)?;
-        let running = self.count_running_stacks().await;
+        let running = self
+            .count_running_stacks_excluding(exclude_project_id)
+            .await;
         Ok(fit_engine::evaluate(
             &hw,
             &policy,
@@ -704,7 +714,7 @@ impl CommandBus {
             requires_agents: item.requires_agents.clone(),
         };
         let decision = self
-            .evaluate_host_fit(FitIntent::SkillImport, req, force)
+            .evaluate_host_fit(FitIntent::SkillImport, req, force, None)
             .await?;
         if let Some(err) = fit_engine::decision_to_error(&decision) {
             return Err(err);
@@ -2181,6 +2191,24 @@ impl CommandBus {
         {
             return CommandEnvelope::failure(command_id, None, err, meta_elapsed(started));
         }
+        let is_workspace_lifecycle_cmd = matches!(
+            req,
+            CommandRequest::ProjectDelete { .. }
+                | CommandRequest::ProjectList
+                | CommandRequest::ProjectReindex
+                | CommandRequest::FadeWorkspaceConnectOrg { .. }
+                | CommandRequest::FadeWorkspaceDisconnect { .. }
+                | CommandRequest::FadeWorkspaceSwitch { .. }
+                | CommandRequest::FadeWorkspaceList
+                | CommandRequest::FadeRevocationSync { .. }
+        );
+        if !matches!(caller, CallerContext::AgentMcp { .. })
+            && !is_workspace_lifecycle_cmd
+            && project_dir.is_some()
+            && let Err(err) = self.require_org_project_access(caller, project_dir)
+        {
+            return CommandEnvelope::failure(command_id, None, err, meta_elapsed(started));
+        }
         if let Some(dir) = match &req {
             CommandRequest::ProjectInit { dir, .. }
             | CommandRequest::ProjectSmartInit { dir, .. }
@@ -3357,8 +3385,21 @@ impl CommandBus {
                 requirements,
                 force,
             } => {
+                let exclude_project_id = if *intent == FitIntent::EnvUp {
+                    project_dir
+                        .and_then(sandbox::find_project_root)
+                        .and_then(|root| load_project(&root).ok())
+                        .map(|p| p.project_id)
+                } else {
+                    None
+                };
                 return match self
-                    .evaluate_host_fit(*intent, requirements.clone(), *force)
+                    .evaluate_host_fit(
+                        *intent,
+                        requirements.clone(),
+                        *force,
+                        exclude_project_id.as_deref(),
+                    )
                     .await
                 {
                     Ok(decision) => ok_json(command_id, None, &decision, vec![], started),
@@ -6837,7 +6878,10 @@ impl CommandBus {
             plan.stop_and_remove_containers().await.map_err(env_err_to_cmd_err)?;
         }
         for (path, records) in native {
-            process_mgr::stop_verified_project_processes(path, records).await.map_err(env_err_to_cmd_err)?;
+            self.orchestrator
+                .stop_and_reap_project_processes(path, records)
+                .await
+                .map_err(env_err_to_cmd_err)?;
             self.stop_project_preview_proxies(path).await;
         }
         if delete_volumes {
@@ -7089,15 +7133,27 @@ impl CommandBus {
         let hw_summary = self.get_cached_hardware_report();
         let docker_readiness = hw_summary.docker_status.as_ref().map(|d| d.state.clone());
         let template_lock = read_template_lock_summary(root);
-        let has_active_staging_lease = self
-            .index
-            .find_active_remote_staging_lease(
-                &project.project_id,
-                None,
-                Utc::now().timestamp_millis(),
-            )
+        let active_remote_profile = wpmmcc_remote_deploy::config::load_remote_plan(root)
             .ok()
-            .flatten()
+            .and_then(|plan| {
+                plan.profiles
+                    .iter()
+                    .find(|p| p.profile_name == plan.active_profile)
+                    .or_else(|| plan.profiles.first())
+                    .map(|p| p.profile_name.clone())
+            });
+        let has_active_staging_lease = active_remote_profile
+            .as_deref()
+            .and_then(|active_profile| {
+                self.index
+                    .find_active_remote_staging_lease(
+                        &project.project_id,
+                        Some(active_profile),
+                        Utc::now().timestamp_millis(),
+                    )
+                    .ok()
+                    .flatten()
+            })
             .is_some();
         let remote_deploy_summary = wpmmcc_remote_deploy::config::build_brief_summary(
             root,
@@ -7226,15 +7282,27 @@ impl CommandBus {
             .index
             .list_port_leases(&project.project_id)
             .unwrap_or_default();
-        let has_active_staging_lease = self
-            .index
-            .find_active_remote_staging_lease(
-                &project.project_id,
-                None,
-                Utc::now().timestamp_millis(),
-            )
+        let active_remote_profile = wpmmcc_remote_deploy::config::load_remote_plan(root)
             .ok()
-            .flatten()
+            .and_then(|plan| {
+                plan.profiles
+                    .iter()
+                    .find(|p| p.profile_name == plan.active_profile)
+                    .or_else(|| plan.profiles.first())
+                    .map(|p| p.profile_name.clone())
+            });
+        let has_active_staging_lease = active_remote_profile
+            .as_deref()
+            .and_then(|active_profile| {
+                self.index
+                    .find_active_remote_staging_lease(
+                        &project.project_id,
+                        Some(active_profile),
+                        Utc::now().timestamp_millis(),
+                    )
+                    .ok()
+                    .flatten()
+            })
             .is_some();
         let remote_deploy_summary = wpmmcc_remote_deploy::config::build_brief_summary(
             root,
@@ -7302,8 +7370,12 @@ impl CommandBus {
         else {
             return false;
         };
-        for tid in collect_profile_target_ids(profile) {
-            let Some(tgt) = targets_store.targets.iter().find(|t| t.target_id == tid) else {
+        let current_targets = collect_profile_target_ids(profile);
+        if current_targets.is_empty() {
+            return false;
+        }
+        for tid in &current_targets {
+            let Some(tgt) = targets_store.targets.iter().find(|t| &t.target_id == tid) else {
                 return false;
             };
             if tgt.env_tier != "staging" {
@@ -7318,8 +7390,20 @@ impl CommandBus {
         ) else {
             return false;
         };
-        let allowed: Vec<String> =
-            serde_json::from_str(&lease.allowed_commands_json).unwrap_or_default();
+        if lease.revoked_at_ms.is_some() || lease.expires_at_ms <= now_ms {
+            return false;
+        }
+        let Ok(leased_targets) = serde_json::from_str::<Vec<String>>(&lease.target_ids_json) else {
+            return false;
+        };
+        if leased_targets.is_empty()
+            || !current_targets.iter().all(|t| leased_targets.contains(t))
+        {
+            return false;
+        }
+        let Ok(allowed) = serde_json::from_str::<Vec<String>>(&lease.allowed_commands_json) else {
+            return false;
+        };
         allowed.iter().any(|c| c == req.command_id())
     }
 
@@ -7605,6 +7689,30 @@ impl CommandBus {
         Ok((serde_json::to_value(proposal).unwrap(), vec![]))
     }
 
+    fn revoke_active_staging_leases_for_profile(
+        &self,
+        project_id: &str,
+        profile_name: &str,
+        now_ms: i64,
+    ) -> Result<usize, CommandError> {
+        let mut revoked_total = 0usize;
+        while let Some(active) = self
+            .index
+            .find_active_remote_staging_lease(project_id, Some(profile_name), now_ms)
+            .map_err(pm_err_to_cmd_err)?
+        {
+            let n = self
+                .index
+                .revoke_remote_staging_lease(project_id, Some(&active.lease_id), now_ms)
+                .map_err(pm_err_to_cmd_err)?;
+            if n == 0 {
+                break;
+            }
+            revoked_total += n;
+        }
+        Ok(revoked_total)
+    }
+
     fn handle_remote_plan_apply(
         &self,
         project_root: &Path,
@@ -7616,6 +7724,21 @@ impl CommandBus {
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
         let store = wpmmcc_remote_deploy::config::load_targets_store(&self.profile.data_dir)
             .map_err(remote_err_to_cmd_err)?;
+        let prev_plan = wpmmcc_remote_deploy::config::load_remote_plan(project_root).ok();
+        let touched_direct_profile = plan_profile.as_ref().map(|p| p.profile_name.clone());
+        let touched_proposal_profile = proposal_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|pid| {
+                wpmmcc_remote_deploy::config::list_pending_proposals(project_root)
+                    .ok()
+                    .and_then(|props| {
+                        props
+                            .into_iter()
+                            .find(|p| p.proposal_id == pid)
+                            .map(|p| p.plan_profile.profile_name)
+                    })
+            });
         let applied = wpmmcc_remote_deploy::config::apply_plan_change(
             project_root,
             &store,
@@ -7625,6 +7748,53 @@ impl CommandBus {
             activate_profile,
         )
         .map_err(remote_err_to_cmd_err)?;
+
+        let now_ms = Utc::now().timestamp_millis();
+        let mut profiles_to_revoke: BTreeSet<String> = BTreeSet::new();
+        if let Some(name) = touched_direct_profile {
+            profiles_to_revoke.insert(name);
+        }
+        if let Some(name) = touched_proposal_profile {
+            profiles_to_revoke.insert(name);
+        }
+        for new_prof in &applied.profiles {
+            let prev_prof = prev_plan
+                .as_ref()
+                .and_then(|p| p.profiles.iter().find(|o| o.profile_name == new_prof.profile_name));
+            let changed = match prev_prof {
+                None => true,
+                Some(old) => {
+                    old.env_tier != new_prof.env_tier
+                        || old.bindings != new_prof.bindings
+                        || old.cluster_spec != new_prof.cluster_spec
+                }
+            };
+            if changed {
+                profiles_to_revoke.insert(new_prof.profile_name.clone());
+            }
+        }
+        if let Some(ref old_plan) = prev_plan {
+            for old_prof in &old_plan.profiles {
+                if !applied
+                    .profiles
+                    .iter()
+                    .any(|p| p.profile_name == old_prof.profile_name)
+                {
+                    profiles_to_revoke.insert(old_prof.profile_name.clone());
+                }
+            }
+        }
+        for prof_name in &profiles_to_revoke {
+            let revoked = self.revoke_active_staging_leases_for_profile(
+                &project.project_id,
+                prof_name,
+                now_ms,
+            )?;
+            if revoked > 0 {
+                self.emit("remote.lease.revoked", Some(&project.project_id), prof_name);
+            }
+        }
+
         self.emit(
             "remote.plan.applied",
             Some(&project.project_id),
@@ -7836,7 +8006,14 @@ impl CommandBus {
         )
         .await
         .map_err(remote_err_to_cmd_err)?;
-        self.emit("remote.deployed", Some(&project.project_id), &rep.release_id);
+        let event_topic = if rep.ok {
+            "remote.deployed"
+        } else if rep.rolled_back {
+            "remote.rolled_back"
+        } else {
+            "remote.deploy_failed"
+        };
+        self.emit(event_topic, Some(&project.project_id), &rep.release_id);
         Ok((serde_json::to_value(rep).unwrap(), vec![]))
     }
 
@@ -7918,6 +8095,12 @@ impl CommandBus {
         let store = wpmmcc_remote_deploy::config::load_targets_store(&self.profile.data_dir)
             .map_err(remote_err_to_cmd_err)?;
         let target_ids = collect_profile_target_ids(profile);
+        if target_ids.is_empty() {
+            return Err(invalid_params(&format!(
+                "部署方案 `{}` 未绑定任何远端目标，无法授予 Staging 租约",
+                profile.profile_name
+            )));
+        }
         for tid in &target_ids {
             let tgt = store.targets.iter().find(|t| &t.target_id == tid).ok_or_else(|| {
                 invalid_params(&format!("绑定的远端目标 `{tid}` 不存在"))
@@ -7949,9 +8132,11 @@ impl CommandBus {
             expires_at_ms,
             revoked_at_ms: None,
         };
-        let _ = self
-            .index
-            .revoke_remote_staging_lease(&project.project_id, None, now_ms);
+        let _ = self.revoke_active_staging_leases_for_profile(
+            &project.project_id,
+            &profile.profile_name,
+            now_ms,
+        );
         self.index
             .insert_remote_staging_lease(&rec)
             .map_err(pm_err_to_cmd_err)?;
@@ -8804,6 +8989,62 @@ impl CommandBus {
         Ok(())
     }
 
+    async fn rollback_env_up_started(
+        &self,
+        ctx: &EnvContext,
+        recipe: &WorkspaceRecipe,
+        started_service_ids: &[String],
+    ) {
+        let mut seen_whole_compose_down: BTreeSet<(String, String)> = BTreeSet::new();
+        for svc_id in started_service_ids.iter().rev() {
+            let Some(svc) = recipe.services.iter().find(|s| &s.id == svc_id) else {
+                continue;
+            };
+            if is_compose_provider(&svc.provider)
+                && svc
+                    .compose_service
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                let compose_key = (
+                    svc.workdir.trim().to_string(),
+                    svc.compose_file
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("docker-compose.yml")
+                        .to_string(),
+                );
+                if !seen_whole_compose_down.insert(compose_key) {
+                    continue;
+                }
+            }
+            let svc_ctx = wpmmcc_env_providers::service_scoped_context(ctx, svc);
+            match self.orchestrator.try_resolve(&svc.provider) {
+                Ok(prov) => {
+                    if let Err(err) = prov.down(&svc_ctx, svc).await {
+                        tracing::warn!(
+                            service_id = %svc.id,
+                            provider = %svc.provider,
+                            error = %err,
+                            "env.up(all) rollback failed to stop newly started service"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        service_id = %svc.id,
+                        provider = %svc.provider,
+                        error = %err,
+                        "env.up(all) rollback could not resolve provider"
+                    );
+                }
+            }
+        }
+    }
+
     async fn rollback_failed_demo_env(
         &self,
         ctx: &mut EnvContext,
@@ -9067,6 +9308,7 @@ impl CommandBus {
                     FitIntent::EnvUp,
                     FitRequirementDto::default(),
                     false,
+                    Some(project.project_id.as_str()),
                 )
                 .await?;
             if let Some(err) = fit_engine::decision_to_error(&fit) {
@@ -9307,6 +9549,99 @@ impl CommandBus {
                 if action == EnvAction::Down {
                     self.stop_project_preview_proxies(root).await;
                 }
+                let mut was_running_before: BTreeSet<String> = BTreeSet::new();
+                if action == EnvAction::Up {
+                    let wt_ctx = detect_card_worktree_context(root);
+                    let effective_lease_ns = match &wt_ctx {
+                        Some((card_id, _)) => format!("{}::wt::{}", project.project_id, card_id),
+                        None => project.project_id.clone(),
+                    };
+                    let mut ports_rebound = false;
+                    for (idx, svc) in recipe.services.iter().enumerate() {
+                        let targeted = match target_trimmed {
+                            Some(raw) if raw.eq_ignore_ascii_case("all") => true,
+                            Some(raw) => svc.id == raw,
+                            None => idx == 0,
+                        };
+                        if !targeted {
+                            continue;
+                        }
+                        let is_running = if is_compose_provider(&svc.provider) {
+                            wpmmcc_env_providers::compose_service_is_running(&ctx, svc)
+                                .await
+                                .unwrap_or(false)
+                        } else {
+                            wpmmcc_env_providers::process_mgr::read_pid_record(root, &svc.id)
+                                .is_some_and(|rec| {
+                                    wpmmcc_env_providers::process_mgr::verify_pid_matches_record(
+                                        &rec,
+                                    )
+                                })
+                        };
+                        if is_running {
+                            was_running_before.insert(svc.id.clone());
+                            continue;
+                        }
+                        let rebound_port = if idx == 0
+                            && let Some((card_id, Some(base))) = &wt_ctx
+                            && self
+                                .index
+                                .find_port_lease(&project.project_id, &format!("wt:{card_id}"))
+                                .map_err(pm_err_to_cmd_err)?
+                                == Some(*base)
+                        {
+                            self.index
+                                .allocate_port_with_hint_checked(
+                                    &project.project_id,
+                                    &format!("wt:{card_id}"),
+                                    Some(*base),
+                                    true,
+                                )
+                                .map_err(pm_err_to_cmd_err)?
+                        } else {
+                            let hint = match &wt_ctx {
+                                Some((_, base)) => base.map(|b| b.saturating_add(idx as u32)),
+                                None => svc.port,
+                            };
+                            self.index
+                                .allocate_port_with_hint_checked(
+                                    &effective_lease_ns,
+                                    &svc.id,
+                                    hint,
+                                    true,
+                                )
+                                .map_err(pm_err_to_cmd_err)?
+                        };
+                        if ctx.allocated_ports.get(&svc.id).copied() != Some(rebound_port) {
+                            ctx.allocated_ports.insert(svc.id.clone(), rebound_port);
+                            let env_key =
+                                format!("WPMMCC_PORT_{}", sanitize_port_env_suffix(&svc.id));
+                            if !ctx.explicit_env_keys.contains(&env_key) {
+                                ctx.scoped_env.insert(env_key, rebound_port.to_string());
+                            }
+                            ports_rebound = true;
+                        }
+                    }
+                    if ports_rebound {
+                        let primary_port =
+                            match target_trimmed.filter(|raw| !raw.eq_ignore_ascii_case("all")) {
+                                Some(id) => ctx.allocated_ports.get(id).copied(),
+                                None => recipe
+                                    .services
+                                    .iter()
+                                    .find_map(|s| ctx.allocated_ports.get(&s.id).copied()),
+                            };
+                        if let Some(p) = primary_port {
+                            if !ctx.explicit_env_keys.contains("WPMMCC_PORT") {
+                                ctx.scoped_env
+                                    .insert("WPMMCC_PORT".to_string(), p.to_string());
+                            }
+                            if !ctx.explicit_env_keys.contains("PORT") {
+                                ctx.scoped_env.insert("PORT".to_string(), p.to_string());
+                            }
+                        }
+                    }
+                }
                 let exec_id = if let Some(op_id) = operation_id {
                     let eid = format!("exec_{}", Uuid::new_v4().simple());
                     let has_compose = recipe.services.iter().any(|s| is_compose_provider(&s.provider));
@@ -9334,10 +9669,15 @@ impl CommandBus {
                     let action_str = if action == EnvAction::Up { "up" } else { "down" };
                     let mut service_results = Vec::with_capacity(recipe.services.len());
                     let mut required_failures: Vec<(String, CommandError)> = Vec::new();
+                    let mut started_service_ids: Vec<String> = Vec::new();
                     let mut seen_whole_compose_down: BTreeSet<(String, String)> = BTreeSet::new();
 
                     for svc in &recipe.services {
                         if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                            if action == EnvAction::Up && !started_service_ids.is_empty() {
+                                self.rollback_env_up_started(&ctx, &recipe, &started_service_ids)
+                                    .await;
+                            }
                             // Err path cannot return advisories; warn instead of swallow.
                             if let Some(ref eid) = exec_id
                                 && let Some(w) = record_execution_index_result(
@@ -9416,6 +9756,9 @@ impl CommandBus {
 
                         match op_res {
                             Ok(msg) => {
+                                if action == EnvAction::Up && !was_running_before.contains(&svc.id) {
+                                    started_service_ids.push(svc.id.clone());
+                                }
                                 service_results.push(serde_json::json!({
                                     "service_id": svc.id,
                                     "provider": svc.provider,
@@ -9445,12 +9788,19 @@ impl CommandBus {
                                     });
                                 } else {
                                     required_failures.push((svc.id.clone(), err));
+                                    if action == EnvAction::Up {
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
 
                     if !required_failures.is_empty() {
+                        if action == EnvAction::Up && !started_service_ids.is_empty() {
+                            self.rollback_env_up_started(&ctx, &recipe, &started_service_ids)
+                                .await;
+                        }
                         let exec_state = if required_failures
                             .iter()
                             .any(|(_, e)| e.code == ErrorCode::EnvUnavailable)
@@ -9993,6 +10343,12 @@ impl CommandBus {
         };
         if let Some(w) = self.record_project_write(root, &project.project_id, event, card_id) {
             warnings.push(w);
+        }
+        if let Err(error) = self.settle_ade_business_acceptance(root, "board_task", card_id) {
+            warnings.push(AdvisoryWarning {
+                code: "ADE_ACCEPTANCE_SYNC_FAILED".into(),
+                message: format!("看板验收已记录，但关联 Agent 任务状态同步失败: {}", error.message),
+            });
         }
         Ok((serde_json::to_value(&card).unwrap(), warnings))
     }
@@ -10565,6 +10921,21 @@ impl CommandBus {
         Ok((serde_json::to_value(&rec).unwrap(), warnings))
     }
 
+    fn read_resolvable_issue(
+        root: &Path,
+        issue_id: &str,
+    ) -> Result<(PathBuf, IssueRecord), CommandError> {
+        let path = sandbox::safe_join_in_sandbox(root, &format!("issues/{issue_id}.json"))?;
+        let rec: IssueRecord = read_json_optional(&path)
+            .ok_or_else(|| invalid_params(&format!("未找到 Issue {issue_id}")))?;
+        if rec.status == IssueStatus::Closed {
+            return Err(invalid_params(
+                "该 Issue 已由人类确认关闭，不可再标记为待复测；如需继续跟进请新建 Issue 或由人类重新打开",
+            ));
+        }
+        Ok((path, rec))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_issue_resolve(
         &self,
@@ -10577,14 +10948,7 @@ impl CommandBus {
         agent_id: Option<String>,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
         let _lock = ProjectWriteLock::acquire(root).map_err(pm_err_to_cmd_err)?;
-        let path = sandbox::safe_join_in_sandbox(root, &format!("issues/{issue_id}.json"))?;
-        let mut rec: IssueRecord = read_json_optional(&path)
-            .ok_or_else(|| invalid_params(&format!("未找到 Issue {issue_id}")))?;
-        if rec.status == IssueStatus::Closed {
-            return Err(invalid_params(
-                "该 Issue 已由人类确认关闭，不可再标记为待复测；如需继续跟进请新建 Issue 或由人类重新打开",
-            ));
-        }
+        let (path, mut rec) = Self::read_resolvable_issue(root, issue_id)?;
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         if let CallerContext::AgentMcp { session_id, .. } = caller {
@@ -10741,6 +11105,14 @@ impl CommandBus {
             self.record_project_write(root, &project.project_id, "issue.verified", issue_id)
         {
             warnings.push(w);
+        }
+        if approved
+            && let Err(error) = self.settle_ade_business_acceptance(root, "test_bug", issue_id)
+        {
+            warnings.push(AdvisoryWarning {
+                code: "ADE_ACCEPTANCE_SYNC_FAILED".into(),
+                message: format!("缺陷复测已记录，但关联 Agent 任务状态同步失败: {}", error.message),
+            });
         }
         Ok((serde_json::to_value(&rec).unwrap(), warnings))
     }
@@ -11881,6 +12253,8 @@ impl CommandBus {
                 "workflow" => {
                     let wf_req = CommandRequest::WorkflowList {
                         workspace_id: Some(ws_id.clone()),
+                        limit: None,
+                        offset: None,
                     };
                     match Box::pin(self.handle_workflow_command(caller, None, &wf_req)).await {
                         Ok(val) => {

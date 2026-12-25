@@ -280,6 +280,30 @@ test("M-13: loadPendingCliL3 out-of-order guard preserves newer items and loadin
   assert.equal(ctrl.getSnapshot().pendingCliL3Loading, false);
 });
 
+test("B01: consuming an ADE review request closes its already-open L3 confirmation", async () => {
+  const bridge = createFakeBridge();
+  const request = {
+    request_id: "req-ade-review",
+    command_id: "ade.task.review",
+    project_scope: "project",
+    project_dir: "/proj/a",
+    request_json: "{}",
+    expires_at_ms: 9999999999999,
+  };
+  let requests = [request];
+  bridge.handlers.listPendingL3CliRequests = async () => requests;
+  const ctrl = createWorkspaceSafetyController(bridge);
+  ctrl.mount();
+  await ctrl.loadPendingCliL3();
+  ctrl.handleApprovePendingCliL3(request);
+  assert.equal(ctrl.getSnapshot().pendingL3?.requestId, request.request_id);
+
+  requests = [];
+  await ctrl.loadPendingCliL3();
+  assert.equal(ctrl.getSnapshot().pendingCliL3Reqs.length, 0);
+  assert.equal(ctrl.getSnapshot().pendingL3, null);
+});
+
 test("M-13: envProfile switch clears secretKeys/secretFeedback immediately and guards out-of-order responses", async () => {
   const bridge = createFakeBridge();
   const stagingDeferred = createDeferred();

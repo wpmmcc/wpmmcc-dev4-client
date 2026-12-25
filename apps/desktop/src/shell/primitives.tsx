@@ -113,13 +113,13 @@ export function Field({
   children: ReactNode;
 }) {
   return (
-    <div className="space-y-1">
+    <label className="block space-y-1">
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-medium text-ink-700">{label}</span>
         {hint && <span className="text-[11px] text-ink-400">{hint}</span>}
       </div>
       {children}
-    </div>
+    </label>
   );
 }
 

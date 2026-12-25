@@ -992,8 +992,15 @@ impl CommandBus {
         } else {
             FadeAction::LocalRuntimeExec
         };
+        let selected_agents: Vec<String> = req
+            .target_agents
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
         self.check_workspace_auth(&reg, &ws_id, None, needed_action, caller, false)?;
-        if !req.target_agents.is_empty() {
+        if !selected_agents.is_empty() {
             self.check_workspace_auth(
                 &reg,
                 &ws_id,
@@ -1064,7 +1071,7 @@ impl CommandBus {
                     target_kind: Some(if is_remote { "remote".into() } else { "local".into() }),
                     server_id: if is_remote { req.target_host_id.clone() } else { None },
                     base_preset: Some(oss_item.recommended_preset.clone()),
-                    fallback_agent_id: req.target_agents.first().cloned(),
+                    fallback_agent_id: selected_agents.first().cloned(),
                     force_agent_assist: Some(false),
                 };
                 match Box::pin(self.handle_v2_hub_command(caller, project_dir, &install_req)).await {
@@ -1261,49 +1268,54 @@ impl CommandBus {
             warnings.push("[oss_snapshot_unavailable] 本地缺少完整 OSS 目录快照，已跳过自动化容器部署并保留清单".to_string());
         }
 
-        // 2. Mount included Skills onto selected Agents
+        // 2. Mount included Skills onto selected Agents (explicitly skipped in No-Agent mode)
         if !solution.skill_ids.is_empty() {
-            let agents = if req.target_agents.is_empty() {
-                vec!["claude-code".to_string()]
+            if selected_agents.is_empty() {
+                warnings.push(format!(
+                    "[skills_skipped_no_agent] 当前为无 Agent 模式（未选择目标 Agent），已跳过挂载 {} 个 Skill（{}），未写入任何 Agent skills 目录",
+                    solution.skill_ids.len(),
+                    solution.skill_ids.join(", ")
+                ));
             } else {
-                req.target_agents.clone()
-            };
-            for skill_id in &solution.skill_ids {
-                // Only use embedded skill_markdown when snapshot-signed content_sha256 matches exactly.
-                let signed_inline = snap_opt.as_ref().and_then(|(snap, _)| {
-                    snap.skill_items
-                        .iter()
-                        .find(|s| s.id == skill_id.trim() || s.slug == skill_id.trim())
-                        .filter(|s| {
-                            !s.skill_markdown.trim().is_empty()
-                                && sha256_hex_bytes(s.skill_markdown.as_bytes())
-                                    == s.content_sha256.trim()
-                        })
-                        .map(|s| s.skill_markdown.as_str())
-                });
-                match crate::official_skills::handle_skill_install_or_upgrade(
-                    self,
-                    caller,
-                    project_dir,
-                    skill_id,
-                    &agents,
-                    signed_inline,
-                    None,
-                    None,
-                    false,
-                )
-                .await
-                {
-                    Ok(verdict) if verdict["can_publish"].as_bool() != Some(false) => {
-                        mounted_skills.push(skill_id.clone());
+                for skill_id in &solution.skill_ids {
+                    // Only use embedded skill_markdown when snapshot-signed content_sha256 matches exactly.
+                    let signed_inline = snap_opt.as_ref().and_then(|(snap, _)| {
+                        snap.skill_items
+                            .iter()
+                            .find(|s| s.id == skill_id.trim() || s.slug == skill_id.trim())
+                            .filter(|s| {
+                                !s.skill_markdown.trim().is_empty()
+                                    && sha256_hex_bytes(s.skill_markdown.as_bytes())
+                                        == s.content_sha256.trim()
+                            })
+                            .map(|s| s.skill_markdown.as_str())
+                    });
+                    match crate::official_skills::handle_skill_install_or_upgrade(
+                        self,
+                        caller,
+                        project_dir,
+                        skill_id,
+                        &selected_agents,
+                        signed_inline,
+                        None,
+                        None,
+                        false,
+                    )
+                    .await
+                    {
+                        Ok(verdict) if verdict["can_publish"].as_bool() != Some(false) => {
+                            mounted_skills.push(skill_id.clone());
+                        }
+                        Ok(verdict) => {
+                            warnings.push(format!(
+                                "Skill `{skill_id}` 未通过安全门禁校验: {}",
+                                verdict["gate_failures"]
+                            ));
+                        }
+                        Err(e) => {
+                            warnings.push(format!("挂载 Skill `{skill_id}` 未完成: {}", e.message))
+                        }
                     }
-                    Ok(verdict) => {
-                        warnings.push(format!(
-                            "Skill `{skill_id}` 未通过安全门禁校验: {}",
-                            verdict["gate_failures"]
-                        ));
-                    }
-                    Err(e) => warnings.push(format!("挂载 Skill `{skill_id}` 未完成: {}", e.message)),
                 }
             }
         }
@@ -1324,11 +1336,18 @@ impl CommandBus {
             )?;
             wpmmcc_workflow_engine::validate_workflow_dag(&wf_def)
                 .map_err(|e| bad_req(format!("示例工作流拓扑校验失败: {e}")))?;
+            wpmmcc_workflow_engine::validate_workflow_urls(&wf_def)
+                .map_err(|e| bad_req(format!("示例工作流外呼地址校验失败: {e}")))?;
 
             let store_dir = self.v2_store_dir_for_ws(&ws_id)?;
             let workflows_dir = store_dir.join("workflows");
             fs::create_dir_all(&workflows_dir)
                 .map_err(|e| io_err(format!("创建 workflows 目录失败: {e}")))?;
+
+            // B06: Persist initial immutable v1 revision snapshot BEFORE writing live workflow file,
+            // so subsequent edits preserve the v1 snapshot (`locked_revision` remains intact).
+            let _ = self.record_workflow_revision_on_save(&ws_id, &wf_def)?;
+
             let wf_file = workflows_dir.join(format!("{wf_id}.json"));
             let wf_bytes =
                 serde_json::to_vec_pretty(&wf_def).map_err(|e| io_err(e.to_string()))?;
@@ -1372,6 +1391,88 @@ impl CommandBus {
             imported_workflow_id = Some(wf_id);
         }
 
+        // 4. B06: Read back persisted artifacts to classify Complete / Partial / Failed honestly.
+        if let Some(ref wf_id) = imported_workflow_id {
+            let wf_ok = self.v2_store_dir_for_ws(&ws_id).is_ok_and(|dir| {
+                let wf_dir = dir.join("workflows");
+                wf_dir.join(format!("{wf_id}.json")).is_file()
+                    && wf_dir.join(format!("{wf_id}.revisions.json")).is_file()
+            });
+            if !wf_ok {
+                warnings.push(format!(
+                    "[workflow_not_materialized:{wf_id}] 示例工作流文件或修订快照未能落盘校验"
+                ));
+                imported_workflow_id = None;
+            }
+        }
+        if !installed_apps.is_empty() {
+            let part_opt = self.load_workspace_partition(&ws_id).ok();
+            let ctrs_opt = self.v2_store_dir_for_ws(&ws_id).ok().and_then(|dir| {
+                crate::v2_hub::read_json_vec::<ManagedContainerRecord>(&dir.join("containers.json"))
+                    .ok()
+            });
+            let mut verified_apps = Vec::with_capacity(installed_apps.len());
+            for id in installed_apps {
+                let exists = if id.starts_with("fapp_") {
+                    part_opt
+                        .as_ref()
+                        .is_some_and(|p| p.applications.iter().any(|a| a.app_id == id))
+                } else if id.starts_with("ctr_") {
+                    ctrs_opt
+                        .as_ref()
+                        .is_some_and(|c| c.iter().any(|r| r.container_id == id))
+                } else {
+                    true
+                };
+                if exists {
+                    verified_apps.push(id);
+                } else {
+                    warnings.push(format!(
+                        "[app_not_materialized:{id}] 应用或容器 `{id}` 回读校验未命中持久化记录"
+                    ));
+                }
+            }
+            installed_apps = verified_apps;
+        }
+
+        let materialized_any = !installed_apps.is_empty()
+            || !mounted_skills.is_empty()
+            || imported_workflow_id.is_some();
+        if !materialized_any {
+            let detail = if warnings.is_empty() {
+                "未请求或未能落地任何应用、Skill 或示例工作流".to_string()
+            } else {
+                warnings.join("; ")
+            };
+            return Err(CommandError {
+                code: ErrorCode::EnvUnavailable,
+                message: format!(
+                    "行业解决方案 `{}` 安装失败（0 个组件落地）：{detail}",
+                    solution.name
+                ),
+                hint: "请检查官方目录快照、本地容器引擎、目标 Agent 或启用示例工作流导入后重试。"
+                    .to_string(),
+                retryable: true,
+            });
+        }
+
+        let expected_apps = solution.oss_project_ids.len();
+        let expected_skills = if selected_agents.is_empty() {
+            0
+        } else {
+            solution.skill_ids.len()
+        };
+        let expected_workflow = req.install_sample_workflow
+            && solution
+                .sample_workflow_json
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let is_complete = installed_apps.len() >= expected_apps
+            && mounted_skills.len() >= expected_skills
+            && (!expected_workflow || imported_workflow_id.is_some())
+            && warnings.is_empty();
+        let install_status = if is_complete { "complete" } else { "partial" };
+
         let result = IndustrySolutionInstallResult {
             ok: true,
             solution_id: solution.solution_id,
@@ -1381,7 +1482,11 @@ impl CommandBus {
             imported_workflow_id,
             warnings,
         };
-        serde_json::to_value(result).map_err(|e| io_err(e.to_string()))
+        let mut out_val = serde_json::to_value(result).map_err(|e| io_err(e.to_string()))?;
+        if let Some(obj) = out_val.as_object_mut() {
+            obj.insert("install_status".to_string(), json!(install_status));
+        }
+        Ok(out_val)
     }
 }
 

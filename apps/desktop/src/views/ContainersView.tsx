@@ -829,6 +829,7 @@ export default function ContainersView({
           </div>
           <select
             data-testid="containers-host-filter"
+            aria-label={t("ctrOpsAllHostsOpt")}
             value={hostFilter}
             onChange={(e) => setHostFilter(e.target.value)}
             className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
@@ -843,6 +844,7 @@ export default function ContainersView({
           </select>
           <select
             data-testid="containers-status-filter"
+            aria-label={t("ctrOpsAllStatusesOpt")}
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
             className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
@@ -856,6 +858,7 @@ export default function ContainersView({
           </select>
           <select
             data-testid="containers-app-filter"
+            aria-label={t("ctrOpsAllAppsOpt")}
             value={appFilter}
             onChange={(e) => setAppFilter(e.target.value)}
             className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"

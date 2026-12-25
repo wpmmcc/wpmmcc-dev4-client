@@ -1220,10 +1220,15 @@ impl CommandBus {
             }
             req_port
         } else {
+            let leased_ports = if t_kind == "local" {
+                self.index.list_all_leased_ports().unwrap_or_default()
+            } else {
+                std::collections::HashSet::new()
+            };
             let mut p = 18100u16;
             loop {
                 let local_free = t_kind != "local" || StdTcpListener::bind(("127.0.0.1", p)).is_ok();
-                if !used_ports.contains(&p) && local_free {
+                if !used_ports.contains(&p) && !leased_ports.contains(&p) && local_free {
                     break p;
                 }
                 p = p.checked_add(1).ok_or_else(|| bad_req("没有可用的容器端口"))?;
@@ -1564,23 +1569,42 @@ impl CommandBus {
                 )
                 .map_err(|e| io_err(format!("写入容器 Compose 文件失败: {e}")))?;
                 let compose_str = compose_path.to_string_lossy().into_owned();
-                let up_out = run_local_engine_cmd(
+                let up_res = run_local_engine_cmd(
                     &bin,
                     &["compose", "-p", &container_name, "-f", &compose_str, "up", "-d"],
                     Duration::from_secs(180),
                 )
-                .await?;
-                if !up_out.status.success() {
-                    let _ = fs::remove_dir_all(&local_compose_dir);
-                    return Err(CommandError {
-                        code: ErrorCode::EnvUnavailable,
-                        message: format!(
-                            "本机 Compose 启动失败: {}",
-                            String::from_utf8_lossy(&up_out.stderr).trim()
-                        ),
-                        hint: "请检查 Compose 配置与端口占用。".into(),
-                        retryable: true,
-                    });
+                .await;
+                match up_res {
+                    Ok(up_out) if up_out.status.success() => {}
+                    Ok(up_out) => {
+                        let _ = run_local_engine_cmd(
+                            &bin,
+                            &["compose", "-p", &container_name, "-f", &compose_str, "down"],
+                            Duration::from_secs(30),
+                        )
+                        .await;
+                        let _ = fs::remove_dir_all(&local_compose_dir);
+                        return Err(CommandError {
+                            code: ErrorCode::EnvUnavailable,
+                            message: format!(
+                                "本机 Compose 启动失败: {}",
+                                String::from_utf8_lossy(&up_out.stderr).trim()
+                            ),
+                            hint: "请检查 Compose 配置与端口占用。".into(),
+                            retryable: true,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = run_local_engine_cmd(
+                            &bin,
+                            &["compose", "-p", &container_name, "-f", &compose_str, "down"],
+                            Duration::from_secs(30),
+                        )
+                        .await;
+                        let _ = fs::remove_dir_all(&local_compose_dir);
+                        return Err(err);
+                    }
                 }
                 let ps_out = run_local_engine_cmd(
                     &bin,
@@ -5130,6 +5154,11 @@ impl CommandBus {
                 prefer_remote_download,
                 passphrase,
             } => {
+                self.enforce_v2_active_workspace_auth(
+                    caller,
+                    FadeAction::BackupRestore,
+                    None,
+                )?;
                 let (report, encryption_format, decrypted) = self
                     .restore_backup_phase2d_aware(
                         project_dir,
@@ -5180,14 +5209,34 @@ impl CommandBus {
             CommandRequest::ProjectResourceBindingsGet {
                 project_dir: req_proj_dir,
             } => {
-                let root = req_proj_dir
+                self.enforce_v2_active_workspace_auth(
+                    caller,
+                    FadeAction::ProjectReadMeta,
+                    None,
+                )?;
+                let raw_root = req_proj_dir
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from)
                     .or_else(|| project_dir.map(Path::to_path_buf))
                     .ok_or_else(|| bad_req("读取项目资源绑定需要提供 project_dir"))?;
-                let bindings_path = root.join(".wpmmcc-dev").join("resource-bindings.json");
+                let root = crate::sandbox::find_project_root(&raw_root).ok_or_else(|| {
+                    CommandError {
+                        code: ErrorCode::ProjectNotFound,
+                        message: format!(
+                            "目标目录不是有效的 WPMMCC 项目（缺少 wpmmcc.json）: {}",
+                            raw_root.display()
+                        ),
+                        hint: "请先初始化项目或选择包含 wpmmcc.json 的项目目录。".into(),
+                        retryable: false,
+                    }
+                })?;
+                let project = crate::load_project(&root)?;
+                let bindings_path = crate::sandbox::safe_join_in_sandbox(
+                    &root,
+                    ".wpmmcc-dev/resource-bindings.json",
+                )?;
                 let mut dto = if bindings_path.is_file() {
                     let raw = fs::read_to_string(&bindings_path)
                         .map_err(|e| io_err(format!("读取 resource-bindings.json 失败: {e}")))?;
@@ -5197,28 +5246,43 @@ impl CommandBus {
                     wpmmcc_protocol::ProjectResourceBindingsDto::default()
                 };
                 dto.project_dir = root.to_string_lossy().to_string();
-                if dto.project_id.is_none()
-                    && let Ok(p) = crate::load_project(&root)
-                {
-                    dto.project_id = Some(p.project_id);
+                if dto.project_id.is_none() {
+                    dto.project_id = Some(project.project_id);
                 }
                 Ok(json!({ "bindings": dto }))
             }
             CommandRequest::ProjectResourceBindingsSave { bindings } => {
-                let root = if !bindings.project_dir.trim().is_empty() {
+                self.enforce_v2_active_workspace_auth(
+                    caller,
+                    FadeAction::ProjectDevWrite,
+                    None,
+                )?;
+                let raw_root = if !bindings.project_dir.trim().is_empty() {
                     PathBuf::from(bindings.project_dir.trim())
                 } else if let Some(p) = project_dir {
                     p.to_path_buf()
                 } else {
                     return Err(bad_req("保存项目资源绑定需要提供 project_dir"));
                 };
-                if !root.is_dir() {
+                if !raw_root.is_dir() {
                     return Err(bad_req(format!(
                         "项目目录不存在: {}",
-                        root.display()
+                        raw_root.display()
                     )));
                 }
-                let meta_dir = root.join(".wpmmcc-dev");
+                let root = crate::sandbox::find_project_root(&raw_root).ok_or_else(|| {
+                    CommandError {
+                        code: ErrorCode::ProjectNotFound,
+                        message: format!(
+                            "目标目录不是有效的 WPMMCC 项目（缺少 wpmmcc.json），已拒绝写入资源绑定: {}",
+                            raw_root.display()
+                        ),
+                        hint: "仅允许在包含 wpmmcc.json 的有效项目目录中保存资源绑定。".into(),
+                        retryable: false,
+                    }
+                })?;
+                let project = crate::load_project(&root)?;
+                let meta_dir = crate::sandbox::safe_join_in_sandbox(&root, ".wpmmcc-dev")?;
                 fs::create_dir_all(&meta_dir)
                     .map_err(|e| io_err(format!("创建 .wpmmcc-dev 目录失败: {e}")))?;
                 let dedup = |items: &[String]| -> Vec<String> {
@@ -5231,9 +5295,13 @@ impl CommandBus {
                     }
                     out
                 };
-                let project_id = bindings.project_id.clone().or_else(|| {
-                    crate::load_project(&root).ok().map(|p| p.project_id)
-                });
+                let project_id = bindings
+                    .project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or(Some(project.project_id));
                 let saved = wpmmcc_protocol::ProjectResourceBindingsDto {
                     project_dir: root.to_string_lossy().to_string(),
                     project_id,
@@ -5243,7 +5311,10 @@ impl CommandBus {
                     server_ids: dedup(&bindings.server_ids),
                     updated_at: Utc::now().to_rfc3339(),
                 };
-                let bindings_path = meta_dir.join("resource-bindings.json");
+                let bindings_path = crate::sandbox::safe_join_in_sandbox(
+                    &root,
+                    ".wpmmcc-dev/resource-bindings.json",
+                )?;
                 atomic_write_json(&bindings_path, &saved)
                     .map_err(|e| io_err(format!("保存 resource-bindings.json 失败: {e}")))?;
                 Ok(json!({ "bindings": saved }))

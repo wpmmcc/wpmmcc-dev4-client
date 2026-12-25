@@ -95,6 +95,8 @@ export default function EnvironmentView({
   const [smartOverwriteModal, setSmartOverwriteModal] = useState(false);
   const [matchingContinuation, setMatchingContinuation] = useState<DeployContinuationTicket | null>(null);
   const [localContinuationOpen, setLocalContinuationOpen] = useState(false);
+  const projectDirRef = useRef(projectDir);
+  projectDirRef.current = projectDir;
 
   const projectRunning = useMemo(() => {
     if (!activeProject) return [];
@@ -166,7 +168,12 @@ export default function EnvironmentView({
           }).assignments ?? [];
         const normDir = projectDir.trim().replace(/[\\/]+$/, "");
         const hit = assignments.find((a) => {
-          if (a.status === "resolved" || !a.continuation_ticket) return false;
+          if (
+            a.status === "resolved" ||
+            a.status === "merged_pending_acceptance" ||
+            !a.continuation_ticket
+          )
+            return false;
           const tk = a.continuation_ticket;
           const dirMatch =
             Boolean(normDir) &&
@@ -186,6 +193,13 @@ export default function EnvironmentView({
   }, [projectDir, origin, activeProject?.project_id, refreshToken]);
 
   useEffect(() => {
+    setSmartArchetype(null);
+    setSmartCaps([]);
+    setSmartFeedback(null);
+    setSmartOverwriteModal(false);
+  }, [projectDir]);
+
+  useEffect(() => {
     if (activeProject?.profile) {
       setSmartProfile(activeProject.profile as ProjectProfile);
     }
@@ -198,24 +212,29 @@ export default function EnvironmentView({
       if (!cancelled && res.ok && res.data && typeof res.data === "object") {
         const rep = res.data as CapabilityCatalogReportDto;
         setCatalog(rep);
-        const defaultArch = rep.archetypes.find((a) => a.profile === smartProfile);
-        if (defaultArch && !smartArchetype) {
-          setSmartArchetype(defaultArch.archetype_id);
-          setSmartCaps(defaultArch.default_capabilities ?? []);
-        }
       }
     });
     return () => {
       cancelled = true;
     };
+  }, [smartOpen, catalog]);
+
+  useEffect(() => {
+    if (!smartOpen || !catalog || smartArchetype) return;
+    const defaultArch = catalog.archetypes.find((a) => a.profile === smartProfile);
+    if (defaultArch) {
+      setSmartArchetype(defaultArch.archetype_id);
+      setSmartCaps(defaultArch.default_capabilities ?? []);
+    }
   }, [smartOpen, catalog, smartProfile, smartArchetype]);
 
   const applySmartConfigure = async (overwrite: boolean) => {
-    if (!projectDir.trim()) return;
+    const targetDir = projectDir;
+    if (!targetDir.trim()) return;
     setSmartBusy(true);
     setSmartFeedback(null);
     try {
-      const res = await dispatch(projectDir, {
+      const res = await dispatch(targetDir, {
         command: "template_smart_configure",
         params: {
           input: {
@@ -223,12 +242,13 @@ export default function EnvironmentView({
             profile: smartProfile,
             archetype: smartArchetype,
             capabilities: smartCaps,
-            scan_dir: projectDir,
+            scan_dir: targetDir,
             include_compose: true,
           },
           overwrite,
         },
       });
+      if (projectDirRef.current !== targetDir) return;
       if (res.ok && res.data && typeof res.data === "object" && "plan" in res.data) {
         const out = res.data as { plan: ContainerSynthesisPlanDto };
         setSmartOverwriteModal(false);
@@ -247,7 +267,9 @@ export default function EnvironmentView({
         setSmartFeedback(t("safetyTplSmartError", { message: res.error?.message ?? "" }));
       }
     } finally {
-      setSmartBusy(false);
+      if (projectDirRef.current === targetDir) {
+        setSmartBusy(false);
+      }
     }
   };
 

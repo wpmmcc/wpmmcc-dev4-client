@@ -1205,6 +1205,16 @@ impl EnvOrchestrator {
             })
     }
 
+    pub async fn stop_and_reap_project_processes(
+        &self,
+        project_root: &Path,
+        records: Vec<process_mgr::ServicePidRecord>,
+    ) -> Result<(), EnvError> {
+        self.pm
+            .stop_and_reap_project_processes(project_root, records)
+            .await
+    }
+
     pub async fn status(&self, ctx: &EnvContext, recipe: &WorkspaceRecipe) -> Vec<ServiceHealth> {
         self.status_with_probe_observer(ctx, recipe, |_, _| {})
             .await
@@ -3904,6 +3914,26 @@ async fn run_compose_subcommand(
         None
     };
 
+    // B03: Before `up -d`, inspect existing running containers (`compose -p <proj> ps -q`)
+    // so if 0 containers existed beforehand and `up -d` fails mid-way, we roll back partially
+    // created containers/networks via `compose down` (strictly WITHOUT `-v`, preserving volumes).
+    let had_existing_containers = if up {
+        let mut ps_cmd = compose_command(Some("__wpmmcc_ps__"));
+        ps_cmd.args(["ps", "-q"]);
+        if let Some(admission) = &budget {
+            admission.pin(&mut ps_cmd);
+        }
+        ps_cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
+        match tokio::time::timeout(Duration::from_secs(15), ps_cmd.output()).await {
+            Ok(Ok(ps_out)) if ps_out.status.success() => String::from_utf8_lossy(&ps_out.stdout)
+                .lines()
+                .any(|line| !line.trim().is_empty()),
+            _ => true,
+        }
+    } else {
+        true
+    };
+
     // RUN-02: after validate_compose_security, `up` must feed the already-validated model via
     // stdin (`-f -`) for both budget and non-budget paths — never re-open on-disk compose files.
     let launch_input = compose_launch_input(up, model.is_some());
@@ -3962,16 +3992,27 @@ async fn run_compose_subcommand(
             if up { "up" } else { "down" },
             log.excerpt.trim()
         ))
-    } else if looks_like_container_unavailable(&combined, "") {
-        Err(EnvError::Unavailable(format!(
-            "容器引擎不可用或状态未知（blocked）：{engine_name} compose 执行失败：{}",
-            log.excerpt.trim()
-        )))
     } else {
-        Err(EnvError::Exec(format!(
-            "{engine_name} compose 执行失败: {}",
-            log.excerpt.trim()
-        )))
+        if up && !had_existing_containers {
+            let mut down_cmd = compose_command(Some("__wpmmcc_down__"));
+            down_cmd.arg("down");
+            if let Some(admission) = &budget {
+                admission.pin(&mut down_cmd);
+            }
+            down_cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
+            let _ = tokio::time::timeout(Duration::from_secs(30), down_cmd.output()).await;
+        }
+        if looks_like_container_unavailable(&combined, "") {
+            Err(EnvError::Unavailable(format!(
+                "容器引擎不可用或状态未知（blocked）：{engine_name} compose 执行失败：{}",
+                log.excerpt.trim()
+            )))
+        } else {
+            Err(EnvError::Exec(format!(
+                "{engine_name} compose 执行失败: {}",
+                log.excerpt.trim()
+            )))
+        }
     }
 }
 
@@ -7686,6 +7727,124 @@ exit 0
         assert!(calls.contains("pull nginx:alpine"));
         assert!(calls.contains("pull swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/nginx:alpine"));
         assert!(calls.contains("tag swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/nginx:alpine nginx:alpine"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn b03_compose_up_failure_rolls_back_without_volumes_only_when_zero_preexisting_containers()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("b03-compose-rollback");
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let compose_path = dir.join("compose.yaml");
+        fs::write(
+            &compose_path,
+            "services:\n  web:\n    image: nginx:alpine\n",
+        )
+        .unwrap();
+        let args_log = dir.join("docker.log");
+        let existing_flag = dir.join("existing.flag");
+        let docker_bin = bin.join("docker");
+        fs::write(
+            &docker_bin,
+            format!(
+                r#"#!/bin/sh
+echo "CMD:$*" >> "{log}"
+if [ "$1" = "compose" ] && [ "$2" = "version" ]; then
+  echo "Docker Compose version v2.29.0"
+  exit 0
+fi
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+  echo "sha256:cached"
+  exit 0
+fi
+for a in "$@"; do
+  if [ "$a" = "config" ]; then
+    echo '{{"name":"wpmmcc-proj_b03_rb","services":{{"web":{{"image":"nginx:alpine"}}}}}}'
+    exit 0
+  fi
+  if [ "$a" = "ps" ]; then
+    if [ -f "{flag}" ]; then
+      echo "abcdef1234567890"
+    fi
+    exit 0
+  fi
+  if [ "$a" = "up" ]; then
+    echo "Error response from daemon: port is already allocated" >&2
+    exit 1
+  fi
+  if [ "$a" = "down" ]; then
+    echo "rolled back"
+    exit 0
+  fi
+done
+exit 0
+"#,
+                log = args_log.display(),
+                flag = existing_flag.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&docker_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut scoped_env = BTreeMap::new();
+        scoped_env.insert("PATH".to_string(), bin.to_string_lossy().to_string());
+        let ctx = EnvContext {
+            project_id: "proj_b03_rb".into(),
+            project_root: dir.clone(),
+            scoped_env,
+            allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
+        };
+        let spec = ServiceSpec {
+            id: "stack".into(),
+            label: "Stack".into(),
+            provider: "docker-compose".into(),
+            workdir: ".".into(),
+            prepare_cmd: None,
+            start_cmd: None,
+            health_url: None,
+            compose_file: Some("compose.yaml".into()),
+            compose_service: None,
+            models: vec![],
+            optional: false,
+            port: None,
+            runtimes: BTreeMap::new(),
+            exec_allowlist: Vec::new(),
+            extensions: BTreeMap::new(),
+            extra_unknown_fields: BTreeMap::new(),
+        };
+
+        // Case 1: 0 containers existed before `up -d` -> failure triggers `compose down` (NO `-v`).
+        let err1 = run_compose_subcommand(&ctx, &spec, true)
+            .await
+            .expect_err("failed up -d must return Err");
+        assert!(err1.to_string().contains("port is already allocated"), "err1={err1}");
+        let log1 = fs::read_to_string(&args_log).unwrap();
+        assert!(log1.contains("ps -q"), "log1={log1}");
+        assert!(log1.contains("-p wpmmcc-proj_b03_rb down"), "log1={log1}");
+        assert!(
+            !log1.contains("down -v") && !log1.contains("--volumes"),
+            "rollback down must preserve named volumes: {log1}"
+        );
+
+        // Case 2: Existing container was already running -> failure must NOT run `compose down`.
+        fs::write(&args_log, "").unwrap();
+        fs::write(&existing_flag, "1").unwrap();
+        let err2 = run_compose_subcommand(&ctx, &spec, true)
+            .await
+            .expect_err("failed up -d must return Err");
+        assert!(err2.to_string().contains("port is already allocated"), "err2={err2}");
+        let log2 = fs::read_to_string(&args_log).unwrap();
+        assert!(log2.contains("ps -q"), "log2={log2}");
+        assert!(
+            !log2.contains(" down"),
+            "must NOT run compose down when containers already existed before up -d: {log2}"
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

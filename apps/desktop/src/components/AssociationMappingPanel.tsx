@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { KeyRound, Link2, RefreshCw, Unlink } from "lucide-react";
 import type { ProjectResourceBindingsDto_Serialize } from "../bindings";
 import { useI18n } from "../i18n";
@@ -73,8 +73,16 @@ export default function AssociationMappingPanel({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    setPersistedResourceBindings(null);
+    setNote(null);
+    setError(null);
+  }, [projectDir]);
 
   const load = async () => {
+    const seq = ++loadSeqRef.current;
     if (seedTargets || seedPlan) {
       const plan = seedPlan;
       setTargets(seedTargets ? [...seedTargets] : []);
@@ -97,6 +105,10 @@ export default function AssociationMappingPanel({
       setTargets([]);
       setPlanReport(null);
       setDraftBindings([]);
+      setPersistedResourceBindings(null);
+      setNote(null);
+      setError(null);
+      setLoading(false);
       return;
     }
 
@@ -111,6 +123,7 @@ export default function AssociationMappingPanel({
           params: { project_dir: dir },
         }).catch(() => null),
       ]);
+      if (seq !== loadSeqRef.current) return;
       setPlanReport(plan);
       setTargets(list);
       const profile =
@@ -118,11 +131,12 @@ export default function AssociationMappingPanel({
         plan?.profiles?.[0] ??
         emptyProfile();
       let nextBindings = [...(profile.bindings ?? [])];
+      let nextPersisted: ProjectResourceBindingsDto_Serialize | null = null;
       if (resBindRes?.ok && resBindRes.data && typeof resBindRes.data === "object") {
         const dto = (resBindRes.data as { bindings?: ProjectResourceBindingsDto_Serialize })
           .bindings;
         if (dto) {
-          setPersistedResourceBindings(dto);
+          nextPersisted = dto;
           for (const sid of dto.server_ids ?? []) {
             if (!nextBindings.some((b) => b.target_id === sid)) {
               nextBindings = appendTargetAssociationBinding(nextBindings, sid, {
@@ -134,6 +148,7 @@ export default function AssociationMappingPanel({
           }
         }
       }
+      setPersistedResourceBindings(nextPersisted);
       setDraftBindings(nextBindings);
       setDraftMeta({
         strategy: profile.strategy ?? "compose_ssh",
@@ -141,14 +156,20 @@ export default function AssociationMappingPanel({
         tls_mode: profile.tls_mode ?? "off",
       });
     } catch (e) {
+      if (seq !== loadSeqRef.current) return;
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
     void load();
+    return () => {
+      loadSeqRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectDir, refreshToken, seedTargets, seedPlan]);
 
@@ -165,6 +186,7 @@ export default function AssociationMappingPanel({
   const persistServerBindings = async (nextServerIds: string[], changedId: string) => {
     const dir = projectDir.trim();
     if (!dir || seedTargets || seedPlan || (!isTauriRuntime() && !hasUiBridge())) return;
+    const saveSeq = loadSeqRef.current;
     const payload = {
       project_dir: dir,
       project_id: persistedResourceBindings?.project_id ?? planReport?.project_id ?? null,
@@ -177,6 +199,7 @@ export default function AssociationMappingPanel({
       command: "project_resource_bindings_save",
       params: { bindings: payload },
     }).catch(() => null);
+    if (saveSeq !== loadSeqRef.current) return;
     if (saveRes?.ok) {
       const saved =
         (saveRes.data as { bindings?: ProjectResourceBindingsDto_Serialize } | null)?.bindings ??

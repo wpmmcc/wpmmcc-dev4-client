@@ -1381,6 +1381,8 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	workspace_id: string,
 	app_id: string,
 	new_project_name: string,
+	target_dir?: string | null,
+	release_id?: string | null,
 } } | { command: "fade_template_catalog_query"; params: {
 	workspace_id: string,
 	resource_kind?: string | null,
@@ -1495,9 +1497,13 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	workspace_id?: string | null,
 } } | { command: "workflow_list"; params: {
 	workspace_id?: string | null,
+	limit?: number | null,
+	offset?: number | null,
 } } | { command: "workflow_get"; params: {
 	workflow_id: string,
 	workspace_id?: string | null,
+	limit?: number | null,
+	offset?: number | null,
 } } | { command: "workflow_save"; params: {
 	definition: WorkflowDefinition_Deserialize,
 } } | { command: "workflow_delete"; params: {
@@ -2423,6 +2429,8 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	workspace_id: string,
 	app_id: string,
 	new_project_name: string,
+	target_dir: string | null,
+	release_id: string | null,
 } } | { command: "fade_template_catalog_query"; params: {
 	workspace_id: string,
 	resource_kind: string | null,
@@ -2537,9 +2545,13 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	workspace_id: string | null,
 } } | { command: "workflow_list"; params: {
 	workspace_id: string | null,
+	limit: number | null,
+	offset: number | null,
 } } | { command: "workflow_get"; params: {
 	workflow_id: string,
 	workspace_id: string | null,
+	limit: number | null,
+	offset: number | null,
 } } | { command: "workflow_save"; params: {
 	definition: WorkflowDefinition_Serialize,
 } } | { command: "workflow_delete"; params: {

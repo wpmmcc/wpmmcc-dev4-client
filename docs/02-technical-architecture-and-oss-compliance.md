@@ -19,7 +19,7 @@ flowchart TB
     subgraph L1["1. 四端零业务薄壳层 (Thin Surfaces)"]
         UI["Tauri 2 桌面端\n(React + TS + shadcn/ui + tauri-specta)"]
         CLI["wpmmcc-dev CLI\n(clap + --json + --profile)"]
-        MCP["wpmmcc-dev-mcp\n(官方 rmcp: stdio-first · 11 L0-L2 / 0 L3)"]
+        MCP["wpmmcc-dev-mcp\n(官方 rmcp: stdio-first · 20 L0-L2 / 0 L3 · v2.2)"]
         Portal["官网与创作者管理台\n(apps/web-portal)"]
     end
 

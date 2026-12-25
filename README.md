@@ -13,10 +13,18 @@ pnpm install --frozen-lockfile
 pnpm test
 pnpm build
 cargo check --workspace --locked
+cargo build --locked -p wpmmcc-desktop -p wpmmcc-app-cli -p wpmmcc-app-mcp --bins
+cargo test --locked -p wpmmcc-desktop --lib
 cargo test --locked -p wpmmcc-protocol --lib
 ```
 
+GitHub Actions 在 push、PR 或手动运行时，由 Windows、macOS、Linux 的 x64 和 arm64 runner 分别核对 Rust 主机架构，直接编译、链接和测试。开发验证不调用 Tauri 打包、不使用 Windows 或 macOS 签名证书、不公证、不发布。此流程不替代原生窗口验收或正式更新包校验。
+
 桌面 CI 在本仓运行完整的前端测试，官网组件由官网仓独立验证。共享 crate 和注册表在这里修改；源提交通过验证后，官网和频道仓各自用 `scripts/shared_crates.py sync --from` 指向该检出并核对副本。
+
+## 本机模拟部署
+
+编译上述调试二进制后运行 `python3 -B scripts/run-remote-agent-broker-e2e.py --docker-node`。需要本机 Docker、Compose 和本地缓存的 `nginx:1.27-alpine`，不拉取镜像。CLI 和桌面测试桥使用临时配置，回环 mock 模拟第三方面板；通过 staging 租约才启动独立 Compose 项目。检查容器内 HTTP、撤销后原实例不变和退出清理。容器没有外部网络、宿主端口和目录挂载。省略参数只验证 mock 协议，不运行容器。两者均不代表真实主机部署或原生窗口验收。
 
 ## 身份边界
 

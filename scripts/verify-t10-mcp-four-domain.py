@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """T10 · adapter / four-domain MCP first slice (minimal).
 
-Guarantees for this slice (does NOT expand MCP tool count):
-  - `wpmmcc-dev-mcp --self-check` stays 11 L0–L2 tools / 0 L3.
+Guarantees for this slice (does NOT expand MCP tool count beyond contract v2.2):
+  - `wpmmcc-dev-mcp --self-check` stays 20 L0–L2 tools / 0 L3 (contract v2.2).
   - Cross-project scope rejection unit coverage:
       * manage_operation operation-id jail
       * wrong-window cwd/dir mismatch (BriefGet + BoardUpsert)
@@ -41,11 +41,20 @@ EXPECTED_TOOLS = frozenset(
         "vcs_checkpoint",
         "prepare_release_artifacts",
         "manage_operation",
+        "ade_task_list",
+        "ade_task_claim",
+        "ade_task_progress",
+        "ade_task_submit",
+        "deploy_recipe_submit",
+        "data_connection_list",
+        "data_connection_invoke",
+        "workflow_inspect",
+        "workflow_trigger",
     }
 )
 
 CARGO_TEST_FILTERS = (
-    "mcp_registers_exactly_eleven_tools_and_zero_l3_tools",
+    "mcp_registers_zero_l3_tools_and_all_v22_tools",
     "wave2_mcp_manage_operation_get_wait_cancel_and_cross_project_jail",
     "t10_mcp_wrong_window_rejects_cross_project_dir",
 )
@@ -110,14 +119,16 @@ def assert_self_check(payload: dict) -> list[str]:
     issues: list[str] = []
     if not payload.get("ok"):
         issues.append("self-check ok!=true")
+    if payload.get("mcp_contract_version") != "2.2":
+        issues.append(f"mcp_contract_version={payload.get('mcp_contract_version')} want 2.2")
     tools = payload.get("tools") or []
-    if len(tools) != 11:
-        issues.append(f"tool_count={len(tools)} want 11")
+    if len(tools) != 20:
+        issues.append(f"tool_count={len(tools)} want 20")
     if set(tools) != EXPECTED_TOOLS:
         issues.append(f"tool set mismatch: got={sorted(tools)}")
     if payload.get("l3_exposed"):
         issues.append("l3_exposed=true")
-    if payload.get("tool_count") != 11:
+    if payload.get("tool_count") != 20:
         issues.append(f"payload tool_count={payload.get('tool_count')}")
     return issues
 
@@ -149,7 +160,7 @@ def write_evidence(*, result: str, notes: list[str], limits: list[str], counts: 
         suite="t10-mcp-four-domain",
         result=result,
         limits=limits,
-        versions={"harness": "app-mcp-self-check+unit", "mcp_contract": "2.1"},
+        versions={"harness": "app-mcp-self-check+unit", "mcp_contract": "2.2"},
         run_link="scripts/verify-t10-mcp-four-domain.py",
         counts=counts,
         notes=notes,
@@ -192,12 +203,12 @@ def main() -> int:
             path = write_evidence(
                 result="pass",
                 notes=[
-                    "stdio MCP self-check 11/0 preserved",
+                    "stdio MCP self-check 20/0 preserved (contract v2.2)",
                     "cross-project: operation-id jail + wrong-window BriefGet/BoardUpsert",
                 ],
                 limits=REMAINING_ADAPTER_WORK,
                 counts={
-                    "mcp_tools": 11,
+                    "mcp_tools": 20,
                     "mcp_l3": 0,
                     "unit_filters": len(CARGO_TEST_FILTERS),
                 },
@@ -211,7 +222,7 @@ def main() -> int:
                 ],
                 limits=REMAINING_ADAPTER_WORK
                 + ["Evidence does not prove live Claude Code/Codex sessions"],
-                counts={"mcp_tools": 11, "mcp_l3": 0},
+                counts={"mcp_tools": 20, "mcp_l3": 0},
             )
         print(path)
 

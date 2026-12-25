@@ -4655,6 +4655,10 @@ pub enum CommandRequest {
         workspace_id: String,
         app_id: String,
         new_project_name: String,
+        #[serde(default)]
+        target_dir: Option<String>,
+        #[serde(default)]
+        release_id: Option<String>,
     },
     FadeTemplateCatalogQuery {
         workspace_id: String,
@@ -4854,11 +4858,19 @@ pub enum CommandRequest {
     WorkflowList {
         #[serde(default)]
         workspace_id: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+        #[serde(default)]
+        offset: Option<u32>,
     },
     WorkflowGet {
         workflow_id: String,
         #[serde(default)]
         workspace_id: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+        #[serde(default)]
+        offset: Option<u32>,
     },
     WorkflowSave {
         definition: WorkflowDefinition,
@@ -6446,7 +6458,7 @@ mod tests {
             .iter()
             .filter_map(|d| d.mcp_tool_name)
             .collect();
-        assert!(mcp_tools.len() >= 11, "MCP tools must retain >= 11 L0-L2 tools");
+        assert_eq!(mcp_tools.len(), 20, "MCP tools must equal exact 20 L0-L2 tools");
         assert_eq!(
             ALL_COMMAND_DESCRIPTORS
                 .iter()
@@ -6561,7 +6573,7 @@ mod tests {
             .iter()
             .filter_map(|d| d.mcp_tool_name)
             .collect();
-        assert!(mcp_tools.len() >= 11);
+        assert_eq!(mcp_tools.len(), 20);
         assert_eq!(
             ALL_COMMAND_DESCRIPTORS
                 .iter()
@@ -7574,6 +7586,8 @@ mod tests {
                 workspace_id: "personal".into(),
                 app_id: "app_1".into(),
                 new_project_name: "App Dev".into(),
+                target_dir: None,
+                release_id: None,
             },
             CommandRequest::FadeTemplateCatalogQuery {
                 workspace_id: "personal".into(),
@@ -7733,10 +7747,16 @@ mod tests {
                 arguments: serde_json::json!({}),
                 workspace_id: None,
             },
-            CommandRequest::WorkflowList { workspace_id: None },
+            CommandRequest::WorkflowList {
+                workspace_id: None,
+                limit: None,
+                offset: None,
+            },
             CommandRequest::WorkflowGet {
                 workflow_id: "wf_1".into(),
                 workspace_id: None,
+                limit: None,
+                offset: None,
             },
             CommandRequest::WorkflowSave {
                 definition: WorkflowDefinition {
@@ -8159,12 +8179,12 @@ mod tests {
             other => panic!("expected TemplatePack with migrations, got {other:?}"),
         }
 
-        // Strictly 0 L3 MCP tools, >= 11 L0-L2 MCP tools (Phase 2A contract v2.2)
+        // Strictly 0 L3 MCP tools, exact 20 L0-L2 MCP tools (Phase 2A contract v2.2)
         let mcp_tools: BTreeSet<&str> = ALL_COMMAND_DESCRIPTORS
             .iter()
             .filter_map(|d| d.mcp_tool_name)
             .collect();
-        assert!(mcp_tools.len() >= 11);
+        assert_eq!(mcp_tools.len(), 20);
         assert_eq!(
             ALL_COMMAND_DESCRIPTORS
                 .iter()
@@ -8182,7 +8202,7 @@ mod tests {
             .iter()
             .filter_map(|d| d.mcp_tool_name)
             .collect();
-        assert!(mcp_tools.len() >= 11);
+        assert_eq!(mcp_tools.len(), 20);
         assert!(mcp_tools.contains("manage_operation"));
         let l3_mcp_count = ALL_COMMAND_DESCRIPTORS
             .iter()
@@ -8966,5 +8986,67 @@ mod tests {
             vec!["mcp_gateway", "bastion", "workflow", "git_governance", "org_templates"]
         );
         assert!(v2_round.verify_signature(None).is_ok());
+    }
+
+    #[test]
+    fn b04_b06_additive_command_fields_preserve_legacy_json_compat() {
+        // Legacy FadeAppConvertToProject without target_dir/release_id
+        let legacy_derive: CommandRequest = serde_json::from_str(
+            r#"{"command":"fade_app_convert_to_project","params":{"workspace_id":"personal","app_id":"fapp_1","new_project_name":"My Dev"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_derive,
+            CommandRequest::FadeAppConvertToProject {
+                workspace_id: "personal".into(),
+                app_id: "fapp_1".into(),
+                new_project_name: "My Dev".into(),
+                target_dir: None,
+                release_id: None,
+            }
+        );
+
+        let extended_derive: CommandRequest = serde_json::from_str(
+            r#"{"command":"fade_app_convert_to_project","params":{"workspace_id":"personal","app_id":"fapp_1","new_project_name":"My Dev","target_dir":"/tmp/my-dev","release_id":"frel_1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            extended_derive,
+            CommandRequest::FadeAppConvertToProject {
+                workspace_id: "personal".into(),
+                app_id: "fapp_1".into(),
+                new_project_name: "My Dev".into(),
+                target_dir: Some("/tmp/my-dev".into()),
+                release_id: Some("frel_1".into()),
+            }
+        );
+
+        // Legacy WorkflowList & WorkflowGet without limit/offset
+        let legacy_wf_list: CommandRequest = serde_json::from_str(
+            r#"{"command":"workflow_list","params":{"workspace_id":"personal"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_wf_list,
+            CommandRequest::WorkflowList {
+                workspace_id: Some("personal".into()),
+                limit: None,
+                offset: None,
+            }
+        );
+
+        let legacy_wf_get: CommandRequest = serde_json::from_str(
+            r#"{"command":"workflow_get","params":{"workflow_id":"wf_1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_wf_get,
+            CommandRequest::WorkflowGet {
+                workflow_id: "wf_1".into(),
+                workspace_id: None,
+                limit: None,
+                offset: None,
+            }
+        );
     }
 }

@@ -194,13 +194,12 @@ export default function AppChrome({
           mock_service_url: simMode.mock_service_url ?? null,
         },
       });
-      const next: SimulationModeState =
-        res.ok && res.data && typeof res.data === "object"
-          ? (res.data as SimulationModeState)
-          : { enabled: false, mock_service_url: simMode.mock_service_url ?? null };
-      setSimMode(next);
-      if (typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("wpmmcc:simulation-mode-changed", { detail: next }));
+      if (res.ok && res.data && typeof res.data === "object") {
+        const next = res.data as SimulationModeState;
+        setSimMode(next);
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("wpmmcc:simulation-mode-changed", { detail: next }));
+        }
       }
     } finally {
       setDisablingSim(false);

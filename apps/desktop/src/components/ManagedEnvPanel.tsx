@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link2, Unlink } from "lucide-react";
 import { useI18n } from "../i18n";
 import { dispatch } from "../services/bridge";
@@ -39,18 +39,26 @@ export default function ManagedEnvPanel({
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [unbindOpen, setUnbindOpen] = useState(() => Boolean(unbindConfirmOpen));
+  const contextKeyRef = useRef(`${projectDir}::${pid}`);
+  contextKeyRef.current = `${projectDir}::${pid}`;
 
   useEffect(() => {
-    if (initialEnvProjectId !== undefined) return;
-    if (!pid) return;
-    setEnvProjectId((prev) => (prev.trim() ? prev : pid));
-  }, [pid, initialEnvProjectId]);
+    if (initialEnvProjectId === undefined) {
+      setEnvProjectId(pid);
+    }
+    setFeedback(null);
+    setBusy(false);
+    if (unbindConfirmOpen === undefined) {
+      setUnbindOpen(false);
+    }
+  }, [projectDir, pid, initialEnvProjectId, unbindConfirmOpen]);
 
   const envId = envProjectId.trim();
   const canAct = Boolean(projectDir.trim() && pid && envId);
 
   const runBind = async () => {
     if (!canAct) return;
+    const reqCtx = contextKeyRef.current;
     setBusy(true);
     setFeedback(null);
     try {
@@ -65,6 +73,7 @@ export default function ManagedEnvPanel({
           lease_namespace: defaultLeaseNamespace(envId),
         },
       });
+      if (contextKeyRef.current !== reqCtx) return;
       if (res.ok) {
         setFeedback(t("managedEnvBindOk", { env: envId, project: pid }));
       } else {
@@ -75,18 +84,22 @@ export default function ManagedEnvPanel({
         );
       }
     } catch (e) {
+      if (contextKeyRef.current !== reqCtx) return;
       setFeedback(
         t("managedEnvActionFail", {
           message: e instanceof Error ? e.message : String(e),
         })
       );
     } finally {
-      setBusy(false);
+      if (contextKeyRef.current === reqCtx) {
+        setBusy(false);
+      }
     }
   };
 
   const runUnbind = async () => {
     if (!canAct) return;
+    const reqCtx = contextKeyRef.current;
     setBusy(true);
     setFeedback(null);
     try {
@@ -99,6 +112,7 @@ export default function ManagedEnvPanel({
           delete_volumes: MANAGED_ENV_UNBIND_DELETE_VOLUMES,
         },
       });
+      if (contextKeyRef.current !== reqCtx) return;
       setUnbindOpen(false);
       if (res.ok) {
         const removed =
@@ -119,6 +133,7 @@ export default function ManagedEnvPanel({
         );
       }
     } catch (e) {
+      if (contextKeyRef.current !== reqCtx) return;
       setUnbindOpen(false);
       setFeedback(
         t("managedEnvActionFail", {
@@ -126,7 +141,9 @@ export default function ManagedEnvPanel({
         })
       );
     } finally {
-      setBusy(false);
+      if (contextKeyRef.current === reqCtx) {
+        setBusy(false);
+      }
     }
   };
 

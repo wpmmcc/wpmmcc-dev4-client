@@ -97,7 +97,9 @@ export default function HomeView({
 }: Props) {
   const { locale, t } = useI18n();
   const [selectedProjId, setSelectedProjId] = useState("");
-  const [workspaceApps, setWorkspaceApps] = useState<FadeApplicationDto[]>([]);
+  const [workspaceApps, setWorkspaceApps] = useState<
+    Array<FadeApplicationDto & { app_type?: string }>
+  >([]);
   const [targetAppId, setTargetAppId] = useState<string>("__new__");
   const [customAppName, setCustomAppName] = useState("");
   const [releaseVersion, setReleaseVersion] = useState("1.0.0");
@@ -117,6 +119,19 @@ export default function HomeView({
     .slice(0, 6);
   const effectiveProjId = selectedProjId || projects[0]?.project_id || "";
   const selectedProjectObj = projects.find((p) => p.project_id === effectiveProjId) ?? null;
+  const publishableApps = workspaceApps.filter(
+    (app) => app.app_type === "project_output" && app.source_project_id === effectiveProjId
+  );
+  const effectiveTargetAppId =
+    targetAppId !== "__new__" && publishableApps.some((app) => app.app_id === targetAppId)
+      ? targetAppId
+      : "__new__";
+
+  useEffect(() => {
+    if (targetAppId !== "__new__" && !publishableApps.some((app) => app.app_id === targetAppId)) {
+      setTargetAppId("__new__");
+    }
+  }, [effectiveProjId, workspaceApps, targetAppId]);
 
   useEffect(() => {
     if (mode !== "projects" || !hasLocalBridgeRuntime()) return;
@@ -151,10 +166,10 @@ export default function HomeView({
     if (!effectiveProjId) return;
     const targetProj = projects.find((p) => p.project_id === effectiveProjId);
     const portNum = Number(releasePort) || 18920;
-    const explicitAppId = targetAppId !== "__new__" ? targetAppId : null;
+    const explicitAppId = effectiveTargetAppId !== "__new__" ? effectiveTargetAppId : null;
     const chosenAppName =
       explicitAppId != null
-        ? workspaceApps.find((a) => a.app_id === explicitAppId)?.name
+        ? publishableApps.find((a) => a.app_id === explicitAppId)?.name
         : customAppName.trim() || targetProj?.name || effectiveProjId;
     setActionBusy(true);
     setActionErr(null);
@@ -373,19 +388,19 @@ export default function HomeView({
               <select
                 data-testid="fade-project-publish-target-app-select"
                 aria-label={t("fadeProjPublishTargetAppLabel")}
-                value={targetAppId}
+                value={effectiveTargetAppId}
                 onChange={(e) => setTargetAppId(e.target.value)}
                 className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
               >
                 <option value="__new__">{t("fadeProjPublishCreateNewApp")}</option>
-                {workspaceApps.map((app) => (
+                {publishableApps.map((app) => (
                   <option key={app.app_id} value={app.app_id}>
                     {app.name} ({app.app_id})
                   </option>
                 ))}
               </select>
 
-              {targetAppId === "__new__" && (
+              {effectiveTargetAppId === "__new__" && (
                 <input
                   type="text"
                   data-testid="fade-project-publish-app-name-input"

@@ -211,8 +211,13 @@ export function resolveAppCapabilities(
   const appType = resolveAppType(app);
   const deploymentCount = appDeployments.length;
   const isContainerOrOutput = appType === "container_service" || appType === "project_output";
+  const hasSupportedComposeDep =
+    Boolean(app.source_template_id?.trim()) &&
+    appDeployments.some(
+      (d) => d.driver_kind === "docker_compose" || d.driver_kind === "remote_ssh_compose"
+    );
   return {
-    can_backup: isContainerOrOutput && deploymentCount > 0,
+    can_backup: isContainerOrOutput && hasSupportedComposeDep,
     can_open_source_project: Boolean(
       app.source_project_root_path?.trim() || app.source_project_id
     ),
@@ -394,6 +399,12 @@ export default function FadeAppsCenterView({
   const [grantAccessMode, setGrantAccessMode] = useState<"read_only" | "read_write">("read_only");
   const [grantAllowedTools, setGrantAllowedTools] = useState("");
   const [grantModalError, setGrantModalError] = useState<string | null>(null);
+
+  // Derive Dev Project modal state (`fade_app_convert_to_project`)
+  const [deriveModalApp, setDeriveModalApp] = useState<TypedFadeApplicationDto | null>(null);
+  const [deriveProjectName, setDeriveProjectName] = useState("");
+  const [deriveTargetDir, setDeriveTargetDir] = useState("");
+  const [deriveModalError, setDeriveModalError] = useState<string | null>(null);
   const [releases, setReleases] = useState<FadeReleaseDto[]>([]);
   const [deployments, setDeployments] = useState<FadeDeploymentDto[]>([]);
   const [backups, setBackups] = useState<FadeAppBackupRecordDto[]>([]);
@@ -1029,25 +1040,44 @@ export default function FadeAppsCenterView({
     await executeDeployAction(action, appId, host, port, dep, opts);
   };
 
-  const handleConvertToProject = async (app: FadeApplicationDto) => {
+  const openDeriveModal = (app: TypedFadeApplicationDto) => {
+    const displayName = app.name || app.envelope.display_name;
+    setDeriveModalApp(app);
+    setDeriveProjectName(`${displayName}-dev`);
+    setDeriveTargetDir("");
+    setDeriveModalError(null);
+  };
+
+  const handleSubmitDeriveProject = async () => {
+    if (!deriveModalApp) return;
+    const cleanName = deriveProjectName.trim();
+    if (!cleanName) {
+      setDeriveModalError(t("fadeAppsDeriveNameRequiredErr"));
+      return;
+    }
+    const cleanTargetDir = deriveTargetDir.trim();
     setBusy(true);
+    setDeriveModalError(null);
     setErrorBanner(null);
     setErrorTechnicalDetail(null);
     setNoticeBanner(null);
     try {
-      const displayName = app.name || app.envelope.display_name;
       const res = await dispatch(null, {
         command: "fade_app_convert_to_project",
         params: {
           workspace_id: activeWorkspace.workspace_id,
-          app_id: app.app_id,
-          new_project_name: `${displayName}-dev`,
+          app_id: deriveModalApp.app_id,
+          new_project_name: cleanName,
+          target_dir: cleanTargetDir || null,
         },
       });
       if (!res.ok) {
+        setDeriveModalError(formatHumanErrorText(res.error, lang));
         showHumanError(res.error);
         return;
       }
+      setDeriveModalApp(null);
+      setDeriveModalError(null);
       onProjectsChanged();
       const dataObj = (res.data ?? {}) as {
         project_root?: string;
@@ -1630,6 +1660,7 @@ export default function FadeAppsCenterView({
           <div className="grid gap-2.5 md:grid-cols-5">
             <select
               data-testid="fade-apps-template-select"
+              aria-label={t("fadeAppsDirectInstallTitle")}
               value={templateId}
               onChange={(e) => {
                 const nextId = e.target.value;
@@ -1684,6 +1715,7 @@ export default function FadeAppsCenterView({
             />
             <select
               data-testid="fade-apps-driver-select"
+              aria-label="Install driver"
               value={installDriver}
               disabled
               className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
@@ -2500,6 +2532,18 @@ export default function FadeAppsCenterView({
                           </label>
                         </div>
                       )}
+                      {Array.isArray(caps.capability_notes) && caps.capability_notes.length > 0 && (
+                        <ul
+                          data-testid={`fade-app-capability-notes-${app.app_id}`}
+                          className="mt-1 space-y-0.5 rounded-lg border border-ink-100 bg-ink-50/70 px-2.5 py-1.5 text-[11px] text-ink-600"
+                        >
+                          {caps.capability_notes.map((note, idx) => (
+                            <li key={`${app.app_id}-cap-note-${idx}`} className="leading-snug">
+                              {note}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -2670,9 +2714,7 @@ export default function FadeAppsCenterView({
                               <span>{t("fadeAppsRestoreBtn")}</span>
                             </Button>
                           )}
-                          {(caps.can_open_source_project ||
-                            Boolean(app.source_project_root_path?.trim()) ||
-                            Boolean(app.source_project_id)) && (
+                          {caps.can_open_source_project && (
                             <Button
                               size="sm"
                               variant="secondary"
@@ -2690,7 +2732,7 @@ export default function FadeAppsCenterView({
                               variant="secondary"
                               data-testid={`fade-app-convert-btn-${app.app_id}`}
                               disabled={busy}
-                              onClick={() => void handleConvertToProject(app)}
+                              onClick={() => openDeriveModal(app)}
                             >
                               <Code2 className="h-3.5 w-3.5" />
                               <span>{t("fadeAppsConvertDevBtn")}</span>
@@ -3272,6 +3314,101 @@ export default function FadeAppsCenterView({
               >
                 <KeyRound className="h-3.5 w-3.5" />
                 <span>{t("dataConnGrantSaveBtn")}</span>
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Derive Dev Project Modal (`fade_app_convert_to_project`) */}
+      {deriveModalApp && (
+        <div
+          data-testid="fade-app-derive-modal"
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-ink-950/55 p-4 backdrop-blur-[1px]"
+        >
+          <div className="w-full max-w-md space-y-3.5 rounded-2xl border border-ink-200 bg-white p-5 text-xs shadow-2xl">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-ink-900">
+                  {t("fadeAppsDeriveModalTitle", {
+                    name: deriveModalApp.name || deriveModalApp.envelope.display_name,
+                  })}
+                </h3>
+                <div className="mt-0.5 font-mono text-[10px] text-ink-500">
+                  {deriveModalApp.app_id} · {deriveModalApp.license_spdx}
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label={t("close")}
+                onClick={() => {
+                  setDeriveModalError(null);
+                  setDeriveModalApp(null);
+                }}
+                className="rounded-lg p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="text-[11px] leading-relaxed text-ink-600">
+              {t("fadeAppsDeriveModalDesc")}
+            </p>
+
+            {deriveModalError && (
+              <div
+                role="alert"
+                data-testid="fade-app-derive-modal-error"
+                className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 break-words"
+              >
+                {deriveModalError}
+              </div>
+            )}
+
+            <Field label={t("fadeAppsDeriveProjectNameLabel")}>
+              <input
+                type="text"
+                data-testid="fade-app-derive-name-input"
+                value={deriveProjectName}
+                onChange={(e) => setDeriveProjectName(e.target.value)}
+                placeholder={t("fadeAppsDeriveProjectNamePlaceholder")}
+                className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
+              />
+            </Field>
+
+            <Field label={t("fadeAppsDeriveTargetDirLabel")}>
+              <input
+                type="text"
+                data-testid="fade-app-derive-target-dir-input"
+                value={deriveTargetDir}
+                onChange={(e) => setDeriveTargetDir(e.target.value)}
+                placeholder={t("fadeAppsDeriveTargetDirPlaceholder")}
+                className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 font-mono text-xs"
+              />
+              <p className="mt-1 text-[10px] text-ink-500">{t("fadeAppsDeriveTargetDirHint")}</p>
+            </Field>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  setDeriveModalError(null);
+                  setDeriveModalApp(null);
+                }}
+              >
+                <span>{t("cancelBtn")}</span>
+              </Button>
+              <Button
+                size="sm"
+                data-testid="fade-app-derive-submit-btn"
+                disabled={busy || !deriveProjectName.trim()}
+                onClick={() => void handleSubmitDeriveProject()}
+              >
+                <Code2 className="h-3.5 w-3.5" />
+                <span>{t("fadeAppsDeriveConfirmBtn")}</span>
               </Button>
             </div>
           </div>

@@ -28,7 +28,7 @@ flowchart LR
         S3["wpmmcc-release/SKILL.md\n(发版前检查与 DEPLOY.md 规范)"]
     end
 
-    subgraph L3["Layer 3：wpmmcc-dev-mcp (rmcp stdio-first · 11 L0-L2) + wpmmcc-dev CLI"]
+    subgraph L3["Layer 3：wpmmcc-dev-mcp (rmcp stdio-first · 20 L0-L2 · v2.2) + wpmmcc-dev CLI"]
         M1["stdio 通道：~/.wpmmcc-dev/bin/wpmmcc-dev-mcp\n(全局安装 · 按 cwd 自动锁定 project_id · 0 L3)"]
         M2["CLI 通道：wpmmcc-dev --json\n(脚本/终端直调 · 同源 Owner 路由)"]
     end

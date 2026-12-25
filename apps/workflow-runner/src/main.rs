@@ -22,15 +22,17 @@ use tokio::sync::watch;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 use wpmmcc_protocol::{ErrorCode, WorkflowDefinition, WorkflowNode, WorkflowNodeKind, WorkflowRunRecord};
+use wpmmcc_workflow_engine::http_nodes::{
+    HttpIdempotencyContext, build_node_idempotency_key, execute_http_webhook_node_with_idempotency,
+};
 use wpmmcc_workflow_engine::ssrf::{
     UrlPolicy, build_ssrf_safe_http_client, resolve_and_check_ip, validate_outbound_url,
 };
 use wpmmcc_workflow_engine::{
     ByoModelRuntimeSpec, NodeExecutionContext, RuntimeDataConnectionSpec, WorkflowEngineError,
-    WorkflowNodeExecutor, execute_builtin_node, execute_byo_model_prompt,
-    execute_http_webhook_node, execute_workflow, redact_workflow_secrets,
-    render_skill_instructions, validate_host_placement, validate_workflow_dag,
-    validate_workflow_urls,
+    WorkflowNodeExecutor, execute_builtin_node, execute_byo_model_prompt, execute_workflow,
+    redact_workflow_secrets, render_skill_instructions, validate_host_placement,
+    validate_workflow_dag, validate_workflow_urls,
 };
 
 #[derive(Debug, Parser)]
@@ -73,6 +75,19 @@ struct ActiveRunHandle {
 #[derive(Debug, Clone, Default)]
 struct RunRevisionMeta {
     definition_sha256: Option<String>,
+    revision_id: Option<String>,
+}
+
+/// Backwards-compatible on-disk wrapper for `runs/{run_id}.json` that preserves
+/// `definition_sha256` & `revision_id` across runner restarts while remaining readable
+/// from legacy plain `WorkflowRunRecord` JSON files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedRunRecord {
+    #[serde(flatten)]
+    record: WorkflowRunRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    definition_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     revision_id: Option<String>,
 }
 
@@ -131,6 +146,7 @@ struct RunnerState {
     active_runs: Arc<Mutex<HashMap<String, ActiveRunHandle>>>,
     persistence_warnings: Arc<Mutex<HashMap<String, String>>>,
     run_revisions: Arc<Mutex<HashMap<String, RunRevisionMeta>>>,
+    run_io_lock: Arc<Mutex<()>>,
 }
 
 impl RunnerState {
@@ -150,6 +166,7 @@ impl RunnerState {
             active_runs: Arc::new(Mutex::new(HashMap::new())),
             persistence_warnings: Arc::new(Mutex::new(HashMap::new())),
             run_revisions: Arc::new(Mutex::new(HashMap::new())),
+            run_io_lock: Arc::new(Mutex::new(())),
         };
         state.load_and_reconcile_disk_state();
         state
@@ -182,29 +199,58 @@ impl RunnerState {
 
         if let Ok(entries) = fs::read_dir(&runs_dir) {
             let mut map = self.runs.lock().unwrap();
+            let mut rev_map = self.run_revisions.lock().unwrap();
             let now = Utc::now().to_rfc3339();
             for entry in entries.flatten() {
                 if entry.path().extension().and_then(|e| e.to_str()) == Some("json")
                     && let Ok(raw) = fs::read_to_string(entry.path())
-                    && let Ok(mut rec) = serde_json::from_str::<WorkflowRunRecord>(&raw)
+                    && let Ok(mut persisted) = serde_json::from_str::<PersistedRunRecord>(&raw)
                 {
-                    if matches!(rec.status.as_str(), "running" | "queued" | "cancelling") {
-                        rec.status = "failed".to_string();
-                        rec.error_code = Some("InterruptedByRestart".to_string());
-                        rec.error_message = Some("runner restarted during execution".to_string());
-                        rec.finished_at = Some(now.clone());
-                        if let Err(e) = write_json_file_no_secrets(&entry.path(), &rec) {
+                    if matches!(
+                        persisted.record.status.as_str(),
+                        "running" | "queued" | "cancelling"
+                    ) {
+                        persisted.record.status = "failed".to_string();
+                        persisted.record.error_code = Some("InterruptedByRestart".to_string());
+                        persisted.record.error_message =
+                            Some("runner restarted during execution".to_string());
+                        persisted.record.finished_at = Some(now.clone());
+                        if let Err(e) = write_json_file_no_secrets(&entry.path(), &persisted) {
                             warn!(
-                                run_id = %rec.run_id,
+                                run_id = %persisted.record.run_id,
                                 error = %e,
                                 "failed to rewrite reconciled interrupted run on startup"
                             );
                         }
                     }
-                    map.insert(rec.run_id.clone(), rec);
+                    if persisted.definition_sha256.is_some() || persisted.revision_id.is_some() {
+                        rev_map.insert(
+                            persisted.record.run_id.clone(),
+                            RunRevisionMeta {
+                                definition_sha256: persisted.definition_sha256,
+                                revision_id: persisted.revision_id,
+                            },
+                        );
+                    }
+                    map.insert(persisted.record.run_id.clone(), persisted.record);
                 }
             }
         }
+    }
+
+    fn load_run_from_disk(&self, run_id: &str) -> Option<(WorkflowRunRecord, RunRevisionMeta)> {
+        let dir = self.data_dir.as_ref()?;
+        let safe_id = sanitize_file_id(run_id)?;
+        let path = dir.join("runs").join(format!("{safe_id}.json"));
+        let raw = fs::read_to_string(path).ok()?;
+        let persisted: PersistedRunRecord = serde_json::from_str(&raw).ok()?;
+        Some((
+            persisted.record,
+            RunRevisionMeta {
+                definition_sha256: persisted.definition_sha256,
+                revision_id: persisted.revision_id,
+            },
+        ))
     }
 
     fn persist_workflow(&self, wf: &WorkflowDefinition) -> Result<(), String> {
@@ -218,18 +264,33 @@ impl RunnerState {
             .map_err(|e| format!("failed to persist workflow '{}' to {}: {e}", wf.workflow_id, path.display()))
     }
 
-    fn persist_run(&self, run: &WorkflowRunRecord) -> Result<(), String> {
+    fn persist_run_with_meta(
+        &self,
+        run: &WorkflowRunRecord,
+        rev_meta: Option<&RunRevisionMeta>,
+    ) -> Result<(), String> {
         let Some(dir) = &self.data_dir else {
             return Ok(());
         };
         let safe_id = sanitize_file_id(&run.run_id)
             .ok_or_else(|| format!("invalid run_id '{}' for disk persistence", run.run_id))?;
         let path = dir.join("runs").join(format!("{safe_id}.json"));
-        write_json_file_no_secrets(&path, run)
+        let persisted = PersistedRunRecord {
+            record: run.clone(),
+            definition_sha256: rev_meta.and_then(|m| m.definition_sha256.clone()),
+            revision_id: rev_meta.and_then(|m| m.revision_id.clone()),
+        };
+        write_json_file_no_secrets(&path, &persisted)
             .map_err(|e| format!("failed to persist run '{}' to {}: {e}", run.run_id, path.display()))
     }
 
+    fn persist_run(&self, run: &WorkflowRunRecord) -> Result<(), String> {
+        let rev_meta = self.run_revisions.lock().unwrap().get(&run.run_id).cloned();
+        self.persist_run_with_meta(run, rev_meta.as_ref())
+    }
+
     fn record_terminal_run(&self, run_id: &str, final_rec: &WorkflowRunRecord) -> Option<String> {
+        let _io_guard = self.run_io_lock.lock().unwrap();
         let warning = match self.persist_run(final_rec) {
             Ok(()) => {
                 self.persistence_warnings.lock().unwrap().remove(run_id);
@@ -436,7 +497,14 @@ impl WorkflowNodeExecutor for RemoteNodeExecutor {
                     )?;
                     resolve_and_check_ip(&url, UrlPolicy::ExplicitLocalOrLanAllowed).await?;
                     let client = build_ssrf_safe_http_client(timeout_secs)?;
-                    let mut req = client.post(url).json(&rpc_body);
+                    let idem_key = build_node_idempotency_key(ctx.run_id, &node.node_id);
+                    let mut req = client
+                        .post(url)
+                        .header("Idempotency-Key", idem_key.as_str())
+                        .header("X-Wpmmcc-Idempotency-Key", idem_key.as_str())
+                        .header("X-Wpmmcc-Run-Id", ctx.run_id)
+                        .header("X-Wpmmcc-Node-Id", node.node_id.as_str())
+                        .json(&rpc_body);
                     let secrets = [rt_dc.secret_token.as_str()];
                     if !rt_dc.secret_token.trim().is_empty() {
                         if rt_dc.auth_mode.eq_ignore_ascii_case("api_key") {
@@ -464,10 +532,10 @@ impl WorkflowNodeExecutor for RemoteNodeExecutor {
                     let body: Value =
                         serde_json::from_str(&scrubbed_txt).unwrap_or_else(|_| json!({ "raw": scrubbed_txt }));
                     if !status.is_success() {
-                        return Err(WorkflowEngineError::NodeExecutionFailed {
-                            code: ErrorCode::InternalError,
-                            message: format!("personal MCP HTTP {}: {}", status.as_u16(), body),
-                        });
+                        return Err(WorkflowEngineError::from_http_status(
+                            status.as_u16(),
+                            format!("personal MCP HTTP {}: {}", status.as_u16(), body),
+                        ));
                     }
                     return Ok(body);
                 }
@@ -497,7 +565,14 @@ impl WorkflowNodeExecutor for RemoteNodeExecutor {
                     validate_outbound_url(&rpc_url_raw, UrlPolicy::ExplicitLocalOrLanAllowed)?;
                 resolve_and_check_ip(&rpc_url, UrlPolicy::ExplicitLocalOrLanAllowed).await?;
                 let client = build_ssrf_safe_http_client(timeout_secs)?;
-                let mut req = client.post(rpc_url).json(&rpc_body);
+                let idem_key = build_node_idempotency_key(ctx.run_id, &node.node_id);
+                let mut req = client
+                    .post(rpc_url)
+                    .header("Idempotency-Key", idem_key.as_str())
+                    .header("X-Wpmmcc-Idempotency-Key", idem_key.as_str())
+                    .header("X-Wpmmcc-Run-Id", ctx.run_id)
+                    .header("X-Wpmmcc-Node-Id", node.node_id.as_str())
+                    .json(&rpc_body);
                 if let Some(tok) = self.org_auth_bearer.as_deref() {
                     req = req.bearer_auth(tok);
                 }
@@ -513,10 +588,10 @@ impl WorkflowNodeExecutor for RemoteNodeExecutor {
                 }
                 let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
                 if !status.is_success() {
-                    return Err(WorkflowEngineError::NodeExecutionFailed {
-                        code: ErrorCode::InternalError,
-                        message: format!("org MCP gateway HTTP {}: {}", status.as_u16(), body),
-                    });
+                    return Err(WorkflowEngineError::from_http_status(
+                        status.as_u16(),
+                        format!("org MCP gateway HTTP {}: {}", status.as_u16(), body),
+                    ));
                 }
                 Ok(body)
             }
@@ -658,13 +733,17 @@ impl WorkflowNodeExecutor for RemoteNodeExecutor {
                 if let Some(raw_url) = endpoint_opt {
                     let method = interpolated_config.get("method").and_then(Value::as_str);
                     let headers = interpolated_config.get("headers").and_then(Value::as_object);
-                    let http_res = execute_http_webhook_node(
+                    let http_res = execute_http_webhook_node_with_idempotency(
                         &raw_url,
                         method,
                         headers,
                         Some(&inputs_val),
                         None,
                         timeout_secs,
+                        Some(HttpIdempotencyContext {
+                            run_id: ctx.run_id,
+                            node_id: &node.node_id,
+                        }),
                     )
                     .await?;
                     return Ok(json!({
@@ -954,7 +1033,8 @@ async fn execute_run_handler(
     let run_id = req
         .run_id
         .clone()
-        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("wfrun_{}", Uuid::new_v4().simple()));
 
     let initial_rec = WorkflowRunRecord {
@@ -972,16 +1052,69 @@ async fn execute_run_handler(
         finished_at: None,
     };
 
-    // F07 Fail-Closed: persist accepted run state BEFORE executing ANY node or side effect.
-    if let Err(e) = state.persist_run(&initial_rec) {
+    let rev_meta = RunRevisionMeta {
+        definition_sha256: req
+            .definition_sha256
+            .clone()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        revision_id: req
+            .revision_id
+            .clone()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    };
+
+    // Idempotency by run_id: atomically return existing in-memory or on-disk run record
+    // without re-executing or duplicating downstream writes.
+    let existing_opt = {
+        let mut runs_map = state.runs.lock().unwrap();
+        if let Some(existing) = runs_map.get(&run_id).cloned() {
+            Some(existing)
+        } else if let Some((disk_rec, disk_meta)) = state.load_run_from_disk(&run_id) {
+            runs_map.insert(run_id.clone(), disk_rec.clone());
+            if disk_meta.definition_sha256.is_some() || disk_meta.revision_id.is_some() {
+                state
+                    .run_revisions
+                    .lock()
+                    .unwrap()
+                    .insert(run_id.clone(), disk_meta);
+            }
+            Some(disk_rec)
+        } else {
+            // Claim the run_id slot atomically before disk write so concurrent duplicate
+            // POSTs with the same run_id cannot both execute.
+            runs_map.insert(run_id.clone(), initial_rec.clone());
+            None
+        }
+    };
+
+    if let Some(existing_rec) = existing_opt {
+        let warning = state.persistence_warnings.lock().unwrap().get(&run_id).cloned();
+        let existing_meta = state.run_revisions.lock().unwrap().get(&run_id).cloned();
+        let mut extra = serde_json::Map::new();
+        extra.insert("idempotent_replay".to_string(), json!(true));
+        let payload = run_record_json(
+            &existing_rec,
+            warning.as_deref(),
+            existing_meta.as_ref(),
+            Some(extra),
+        );
+        let status = if is_terminal_status(&existing_rec.status) {
+            StatusCode::OK
+        } else {
+            StatusCode::ACCEPTED
+        };
+        return (status, Json(payload)).into_response();
+    }
+
+    // F07 Fail-Closed: persist accepted run state (with revision metadata) BEFORE executing ANY node or side effect.
+    if let Err(e) = state.persist_run_with_meta(&initial_rec, Some(&rev_meta)) {
+        state.runs.lock().unwrap().remove(&run_id);
         error!(run_id = %run_id, error = %e, "fail-closed: refusing to execute workflow because initial persistence failed");
         return persistence_failed_response(e);
     }
 
-    let rev_meta = RunRevisionMeta {
-        definition_sha256: req.definition_sha256.clone(),
-        revision_id: req.revision_id.clone(),
-    };
     if rev_meta.definition_sha256.is_some() || rev_meta.revision_id.is_some() {
         state
             .run_revisions
@@ -992,7 +1125,6 @@ async fn execute_run_handler(
 
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let (done_tx, done_rx) = watch::channel(false);
-    state.runs.lock().unwrap().insert(run_id.clone(), initial_rec.clone());
     state.active_runs.lock().unwrap().insert(
         run_id.clone(),
         ActiveRunHandle { cancel_tx, done_rx },
@@ -1129,26 +1261,38 @@ async fn cancel_run_handler(
     let active_opt = state.active_runs.lock().unwrap().get(&run_id).cloned();
     if let Some(mut handle) = active_opt {
         let _ = handle.cancel_tx.send(true);
-        // Mark `cancelling` in memory only if still non-terminal while awaiting real stop confirmation.
-        let cancelling_snapshot = {
-            let mut map = state.runs.lock().unwrap();
-            if let Some(rec) = map.get_mut(&run_id)
-                && !is_terminal_status(&rec.status)
-            {
-                rec.status = "cancelling".to_string();
-                Some(rec.clone())
-            } else {
-                None
-            }
-        };
-        if let Some(snap) = cancelling_snapshot
-            && let Err(e) = state.persist_run(&snap)
-        {
-            warn!(run_id = %run_id, error = %e, "failed to persist cancelling transition");
-        }
+        // Mid-node `tokio::select!` cancellation usually terminates within a few milliseconds;
+        // wait briefly first so we avoid writing an intermediate `cancelling` snapshot that
+        // could race with the terminal `cancelled` write.
+        let completed_fast =
+            tokio::time::timeout(Duration::from_millis(150), handle.done_rx.wait_for(|done| *done))
+                .await
+                .is_ok();
 
-        let _ = tokio::time::timeout(Duration::from_secs(2), handle.done_rx.wait_for(|done| *done))
-            .await;
+        if !completed_fast {
+            let persist_err = {
+                let _io_guard = state.run_io_lock.lock().unwrap();
+                let cancelling_snapshot = {
+                    let mut map = state.runs.lock().unwrap();
+                    if let Some(rec) = map.get_mut(&run_id)
+                        && !is_terminal_status(&rec.status)
+                    {
+                        rec.status = "cancelling".to_string();
+                        Some(rec.clone())
+                    } else {
+                        None
+                    }
+                };
+                cancelling_snapshot.and_then(|snap| state.persist_run(&snap).err())
+            };
+            if let Some(e) = persist_err {
+                warn!(run_id = %run_id, error = %e, "failed to persist cancelling transition");
+            }
+
+            let _ =
+                tokio::time::timeout(Duration::from_secs(2), handle.done_rx.wait_for(|done| *done))
+                    .await;
+        }
 
         let latest = state
             .runs
@@ -2055,5 +2199,374 @@ mod tests {
         org_task.abort();
         personal_task.abort();
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn b06_execute_run_id_idempotency_and_restart_persists_revision_meta() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hook_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hook_hits.clone();
+        let hook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hook_addr = hook_listener.local_addr().unwrap();
+        let hook_task = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/write",
+                post(move || {
+                    let c = hits_clone.clone();
+                    async move {
+                        let count = c.fetch_add(1, Ordering::SeqCst) + 1;
+                        Json(json!({ "write_seq": count }))
+                    }
+                }),
+            );
+            let _ = axum::serve(hook_listener, app).await;
+        });
+
+        let wf = WorkflowDefinition {
+            schema_version: WORKFLOW_DEFINITION_SCHEMA_VERSION,
+            workflow_id: "wf_b06_idem".into(),
+            workspace_id: "ws_b06".into(),
+            name: "B06 Idempotency".into(),
+            description: String::new(),
+            nodes: vec![
+                WorkflowNode {
+                    node_id: "t".into(),
+                    kind: WorkflowNodeKind::TriggerManual,
+                    label: "t".into(),
+                    position_x: 0.0,
+                    position_y: 0.0,
+                    config: json!({}),
+                    timeout_secs: Some(10),
+                    retry_count: 0,
+                },
+                WorkflowNode {
+                    node_id: "hook".into(),
+                    kind: WorkflowNodeKind::N8n,
+                    label: "hook".into(),
+                    position_x: 100.0,
+                    position_y: 0.0,
+                    config: json!({
+                        "webhook_url": format!("http://127.0.0.1:{}/write", hook_addr.port()),
+                        "method": "POST",
+                        "payload": { "action": "charge" }
+                    }),
+                    timeout_secs: Some(10),
+                    retry_count: 0,
+                },
+            ],
+            edges: vec![WorkflowEdge {
+                edge_id: "e1".into(),
+                source: "t".into(),
+                target: "hook".into(),
+                source_handle: None,
+                condition_expr: None,
+            }],
+            triggers: vec![],
+            target_execution_host: "remote-runner".into(),
+            created_at: "2026-12-25T00:00:00Z".into(),
+            updated_at: "2026-12-25T00:00:00Z".into(),
+        };
+
+        let temp_root =
+            std::env::temp_dir().join(format!("wf-runner-b06-idem-{}", Uuid::new_v4().simple()));
+        let state1 = RunnerState::new(Some("tok-b06".into()), None, Some(temp_root.clone()), None);
+        let addr1 = spawn_runner(state1).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let req_body = json!({
+            "workflow": wf,
+            "run_id": "wfrun_b06_idem_1",
+            "definition_sha256": "deadbeef0123456789abcdef",
+            "revision_id": "rev_2026_12_25"
+        });
+
+        // 1) Initial execute succeeds and hits downstream webhook exactly once
+        let first_resp = client
+            .post(format!("http://{addr1}/v1/runs/execute"))
+            .bearer_auth("tok-b06")
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first_resp.status(), StatusCode::OK);
+        let first_json: Value = first_resp.json().await.unwrap();
+        assert_eq!(first_json["status"], json!("succeeded"));
+        assert_eq!(first_json["definition_sha256"], json!("deadbeef0123456789abcdef"));
+        assert_eq!(first_json["revision_id"], json!("rev_2026_12_25"));
+        assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
+
+        // 2) Duplicate POST /v1/runs/execute with same run_id returns existing record with ZERO re-execution
+        let replay_resp = client
+            .post(format!("http://{addr1}/v1/runs/execute"))
+            .bearer_auth("tok-b06")
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay_resp.status(), StatusCode::OK);
+        let replay_json: Value = replay_resp.json().await.unwrap();
+        assert_eq!(replay_json["status"], json!("succeeded"));
+        assert_eq!(replay_json["idempotent_replay"], json!(true));
+        assert_eq!(replay_json["definition_sha256"], json!("deadbeef0123456789abcdef"));
+        assert_eq!(replay_json["revision_id"], json!("rev_2026_12_25"));
+        assert_eq!(
+            hook_hits.load(Ordering::SeqCst),
+            1,
+            "duplicate run_id execute MUST NOT duplicate downstream webhook writes"
+        );
+
+        // 3) Simulate workflow-runner restart with fresh RunnerState loading from disk
+        let state2 = RunnerState::new(Some("tok-b06".into()), None, Some(temp_root.clone()), None);
+        let addr2 = spawn_runner(state2).await;
+
+        let after_restart_get = client
+            .get(format!("http://{addr2}/v1/runs/wfrun_b06_idem_1"))
+            .bearer_auth("tok-b06")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_restart_get.status(), StatusCode::OK);
+        let after_restart_json: Value = after_restart_get.json().await.unwrap();
+        assert_eq!(after_restart_json["status"], json!("succeeded"));
+        assert_eq!(
+            after_restart_json["definition_sha256"],
+            json!("deadbeef0123456789abcdef")
+        );
+        assert_eq!(after_restart_json["revision_id"], json!("rev_2026_12_25"));
+
+        // 4) Duplicate POST after restart STILL returns persisted record without re-executing
+        let post_restart_replay = client
+            .post(format!("http://{addr2}/v1/runs/execute"))
+            .bearer_auth("tok-b06")
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_restart_replay.status(), StatusCode::OK);
+        let post_restart_json: Value = post_restart_replay.json().await.unwrap();
+        assert_eq!(post_restart_json["idempotent_replay"], json!(true));
+        assert_eq!(hook_hits.load(Ordering::SeqCst), 1);
+
+        hook_task.abort();
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn b06_mid_node_cancel_aborts_slow_http_node_and_persists_cancelled() {
+        use tokio::sync::Notify;
+
+        let started = Arc::new(Notify::new());
+        let started_clone = started.clone();
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_task = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/slow",
+                post(move || {
+                    let n = started_clone.clone();
+                    async move {
+                        n.notify_one();
+                        tokio::time::sleep(Duration::from_secs(15)).await;
+                        Json(json!({ "slow_done": true }))
+                    }
+                }),
+            );
+            let _ = axum::serve(slow_listener, app).await;
+        });
+
+        let slow_wf = WorkflowDefinition {
+            schema_version: WORKFLOW_DEFINITION_SCHEMA_VERSION,
+            workflow_id: "wf_b06_cancel".into(),
+            workspace_id: "ws_b06".into(),
+            name: "B06 Slow Cancel".into(),
+            description: String::new(),
+            nodes: vec![
+                WorkflowNode {
+                    node_id: "t".into(),
+                    kind: WorkflowNodeKind::TriggerManual,
+                    label: "t".into(),
+                    position_x: 0.0,
+                    position_y: 0.0,
+                    config: json!({}),
+                    timeout_secs: Some(30),
+                    retry_count: 0,
+                },
+                WorkflowNode {
+                    node_id: "slow_hook".into(),
+                    kind: WorkflowNodeKind::N8n,
+                    label: "slow_hook".into(),
+                    position_x: 100.0,
+                    position_y: 0.0,
+                    config: json!({
+                        "webhook_url": format!("http://127.0.0.1:{}/slow", slow_addr.port()),
+                        "method": "POST",
+                        "payload": {}
+                    }),
+                    timeout_secs: Some(30),
+                    retry_count: 0,
+                },
+            ],
+            edges: vec![WorkflowEdge {
+                edge_id: "e1".into(),
+                source: "t".into(),
+                target: "slow_hook".into(),
+                source_handle: None,
+                condition_expr: None,
+            }],
+            triggers: vec![],
+            target_execution_host: "remote-runner".into(),
+            created_at: "2026-12-25T00:00:00Z".into(),
+            updated_at: "2026-12-25T00:00:00Z".into(),
+        };
+
+        let temp_root =
+            std::env::temp_dir().join(format!("wf-runner-b06-cancel-{}", Uuid::new_v4().simple()));
+        let state = RunnerState::new(Some("tok-cancel".into()), None, Some(temp_root.clone()), None);
+        let runner_addr = spawn_runner(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let accept = client
+            .post(format!("http://{runner_addr}/v1/runs/execute?async_mode=true"))
+            .bearer_auth("tok-cancel")
+            .json(&json!({
+                "workflow": slow_wf,
+                "run_id": "wfrun_b06_mid_cancel",
+                "definition_sha256": "sha_cancel_1",
+                "revision_id": "rev_cancel_1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(accept.status(), StatusCode::ACCEPTED);
+
+        // Wait until the slow HTTP node is actually in-flight
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("slow HTTP node should start");
+
+        let t0 = std::time::Instant::now();
+        let cancel_json: Value = client
+            .post(format!("http://{runner_addr}/v1/runs/wfrun_b06_mid_cancel/cancel"))
+            .bearer_auth("tok-cancel")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "mid-node cancel should abort slow HTTP call promptly, took {elapsed:?}"
+        );
+        assert_eq!(cancel_json["status"], json!("cancelled"));
+        assert_eq!(cancel_json["cancelled"], json!(true));
+        assert_eq!(cancel_json["cancel_state"], json!("cancelled"));
+        assert_eq!(cancel_json["definition_sha256"], json!("sha_cancel_1"));
+        assert_eq!(cancel_json["revision_id"], json!("rev_cancel_1"));
+        let logs = cancel_json["node_logs"].as_array().unwrap();
+        let slow_log = logs.iter().find(|l| l["node_id"] == "slow_hook").unwrap();
+        assert_eq!(slow_log["status"], json!("cancelled"));
+
+        // Verify persisted disk file is terminal `cancelled` and keeps revision metadata
+        let persisted_raw =
+            fs::read_to_string(temp_root.join("runs/wfrun_b06_mid_cancel.json")).unwrap();
+        let persisted_val: Value = serde_json::from_str(&persisted_raw).unwrap();
+        assert_eq!(persisted_val["status"], json!("cancelled"));
+        assert_eq!(persisted_val["definition_sha256"], json!("sha_cancel_1"));
+        assert_eq!(persisted_val["revision_id"], json!("rev_cancel_1"));
+
+        slow_task.abort();
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn b06_4xx_non_retryable_on_runner_remote_nodes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mcp_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = mcp_hits.clone();
+        let mcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mcp_addr = mcp_listener.local_addr().unwrap();
+        let mcp_task = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/mcp",
+                post(move || {
+                    let c = hits_clone.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            Json(json!({ "error": "invalid tool arguments" })),
+                        )
+                    }
+                }),
+            );
+            let _ = axum::serve(mcp_listener, app).await;
+        });
+
+        let wf = WorkflowDefinition {
+            schema_version: WORKFLOW_DEFINITION_SCHEMA_VERSION,
+            workflow_id: "wf_b06_4xx".into(),
+            workspace_id: "personal".into(),
+            name: "B06 4xx Fail-Fast".into(),
+            description: String::new(),
+            nodes: vec![WorkflowNode {
+                node_id: "dc".into(),
+                kind: WorkflowNodeKind::AppDataConnection,
+                label: "dc".into(),
+                position_x: 0.0,
+                position_y: 0.0,
+                config: json!({
+                    "connection_id": "conn_4xx",
+                    "tool_name": "list_items",
+                    "params": {}
+                }),
+                timeout_secs: Some(10),
+                retry_count: 3,
+            }],
+            edges: vec![],
+            triggers: vec![],
+            target_execution_host: "remote-runner".into(),
+            created_at: "2026-12-25T00:00:00Z".into(),
+            updated_at: "2026-12-25T00:00:00Z".into(),
+        };
+
+        let state = RunnerState::new(Some("tok-4xx".into()), None, None, None);
+        let runner_addr = spawn_runner(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let res: Value = client
+            .post(format!("http://{runner_addr}/v1/runs/execute"))
+            .bearer_auth("tok-4xx")
+            .json(&json!({
+                "workflow": wf,
+                "runtime_data_connections": [{
+                    "connection_id": "conn_4xx",
+                    "platform_id": "custom",
+                    "endpoint_url": format!("http://{mcp_addr}/mcp"),
+                    "auth_mode": "bearer_token",
+                    "secret_token": "tok-secret-1234",
+                    "granted_scopes": "read_only"
+                }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        assert_eq!(res["status"], json!("failed"));
+        assert_eq!(res["error_code"], json!("ValidationFailed"));
+        assert_eq!(
+            mcp_hits.load(Ordering::SeqCst),
+            1,
+            "permanent 422 MUST fail fast in 1 attempt without retrying"
+        );
+
+        mcp_task.abort();
     }
 }

@@ -35,7 +35,7 @@
 | **底座架构** | 全宿主原生多语言/DB 桌面控制台（无 Docker） | 开源跨平台全原生多栈管理（含 Ollama） | **固定 Docker + Compose v2**（兼容 Colima/OrbStack/WSL2） | 宿主 Worktree + tmux + 端口复用协调 | `devcontainer.json` 容器工作区（Docker/K8s/Cloud） | 纯云端/本地看板或 Markdown CLI 规范流程 | **固定标准 Docker Compose v2 + 宿主原生 Ollama/Mise/uv/串口双轨混编** |
 | **行业覆盖度** | Web + DB + 本地 MCP/AI 辅助 | 多语言 Web + 常规中间件 | 主攻 PHP / CMS / Node Web | 语言无关，但不自带 DB/中间件服务编排 | 依赖项目手写 DevContainer | 无环境管理能力 | **6 大业务域 × 24 套细分场景预设 + 35 个能力镜像原子** |
 | **规则与自动化** | 内置 40+ 工具点击即用，偏人工勾选 | 模块启停与配置编辑 | **选业务预设自动合成完整 Compose** | 一键为并行分支开 Worktree 防撞车 | 忠实执行固定 Dockerfile | Delta/Issue/验收工作流定义 | **硬件/OS 物理边界 + 源码扫描 + 能力目录自适应合成（禁 `:latest` / 强制配额隔离）** |
-| **Agent / MCP 管理** | 内置支持 MCP 与本地 AI 模型接口 | 偏环境面板，无 Agent 治理层 | 无内置 Agent / MCP 控制面 | **极强**：原生多终端并发调度 Claude/Codex | 无协同审批流程 | **极强**：明确“待确认/待验收/Diff”人工拍板位 | **3 层对接（`AGENTS.md` + `SKILL.md` + `stdio` MCP 11 工具 0 L3）+ `cwd` 锁项目 + `agent_runs` 审计** |
+| **Agent / MCP 管理** | 内置支持 MCP 与本地 AI 模型接口 | 偏环境面板，无 Agent 治理层 | 无内置 Agent / MCP 控制面 | **极强**：原生多终端并发调度 Claude/Codex | 无协同审批流程 | **极强**：明确“待确认/待验收/Diff”人工拍板位 | **3 层对接（`AGENTS.md` + `SKILL.md` + `stdio` MCP 20 工具 0 L3 · v2.2）+ `cwd` 锁项目 + `agent_runs` 审计** |
 | **项目管理与合作** | 单机工具，无协作网络 | 单机工具 | 团队靠 Git 提交 `.ddev/` 协同 | 面向单开发者（macOS 为主）并行多 Agent | 无独立合作方双向传输与小白审阅 | 强绑定统一团队空间，无本机运行环境传递 | **单机免费免登录 + $15/年付费独立合作 P2P（纯 Rust E2EE 直连/10Mbps 计量中转 + Delta 安全回滚快照 + 远程 L3 协助）** |
 
 ### 2.2 我们从同行在“独立合作 × 项目管理 × 环境”上学到了什么（及未直接照搬的取舍）
@@ -153,7 +153,7 @@ wpmmcc-dev 桌面壳（左 58px 全局栏 · 248px 上下文侧栏 · 44px 顶�
 
 ### 5.3 外部 Agent 对接与 MCP 管理铁律（[crates/app-mcp](file:///Users/macos/wpmmcc-dev/crates/app-mcp/src/main.rs) + [crates/agent-adapters](file:///Users/macos/wpmmcc-dev/crates/agent-adapters/src/lib.rs)）
 1. **MCP 工具上限与 0 L3 红线永久不变**：
-   * `wpmmcc-dev-mcp` (`MCP_CONTRACT_VERSION = "2.1"`) **严格保持 11 个 L0–L2 工具、0 个 L3 工具**（`get_project_brief`、`manage_spec`、`request_user_decision`、`env_control`、`update_board_card`、`submit_for_testing`、`manage_issues`、`sync_project_assets`、`vcs_checkpoint`、`prepare_release_artifacts`、正交异步管理 `manage_operation`）。
+   * `wpmmcc-dev-mcp` (`MCP_CONTRACT_VERSION = "2.2"`) **严格保持 20 个 L0–L2 工具、0 个 L3 工具**（11 个核心工具：`get_project_brief`、`manage_spec`、`request_user_decision`、`env_control`、`update_board_card`、`submit_for_testing`、`manage_issues`、`sync_project_assets`、`vcs_checkpoint`、`prepare_release_artifacts`、正交异步管理 `manage_operation`；以及 Phase 2A–2C 的 9 个 L0–L2 工具：`ade_task_list`、`ade_task_claim`、`ade_task_progress`、`ade_task_submit`、`deploy_recipe_submit`、`data_connection_list`、`data_connection_invoke`、`workflow_inspect`、`workflow_trigger`）。
    * 诸如 `hw.docker.assist`、`container.images.prune`、`project.smart_init` 等安装/全局系统/高危改动均**不接入 MCP**；Agent 只需在 `get_project_brief` 读取 `docker_readiness` 与环境摘要即可获知本机容器底座是否需要提醒人类去「本机环境」处理。
 2. **上下文最小化与三层防错机制**：
    * `AGENTS.md`（`<1.5KB`）明确划定“代码归宿主机 worktree/目录，环境调 `env_control`，禁止改容器可写层交作业”；
@@ -189,7 +189,7 @@ wpmmcc-dev 桌面壳（左 58px 全局栏 · 248px 上下文侧栏 · 44px 顶�
 |---|---|---|---|---|
 | **W6** | **安装首检与磁盘分流加固** | 1. 首次启动 C 盘余量 (`<20 GiB`) 检查与非阻塞 5 绿灯横幅（`SetupHealthBanner`）；<br>2. 新增 `hw.setup_check`（协议描述符/CoreBus/CLI；当前协议总数 128）：合并系统虚拟化、Docker 双段探测、`daemon-mirrors.json`、Agent 与默认镜像源连通探针；<br>3. 内网/国内场景一键测速与加速配置跳转；<br>4. 清理文档中历史遗留的 Podman/10 MCP/过期 i18n 数字同步 | `crates/{protocol,hw-advisor,runtime-mgr,core-bus,app-cli}/`, `apps/desktop/src/App.tsx`, `apps/desktop/src/components/SetupHealthBanner.tsx`, `apps/desktop/src/views/HomeView.tsx` | **`本地实现与回归已验证`**（待 W9 六平台真机冷启动） |
 | **W7** | **UI 布局重组与镜像缓存管理** | 1. `MachineView` 拆分为互斥 4 子 Tab（`hardware` / `docker` / `catalog` / `runtimes`）；<br>2. 新增 `container.images.list` (L0) & `container.images.prune` (L3 悬空层清理，校验本机 Socket/禁用远程 `DOCKER_HOST`)；<br>3. `EnvironmentView` 增加服务拓扑图卡与「智能规则微调 (`template.smart_configure`)」；<br>4. 新建向导能力积木实时叠加 `hwReport` 硬件红绿灯标色 | `crates/{protocol,env-providers,core-bus,app-cli}/`, `apps/desktop/src/views/{MachineView,EnvironmentView}.tsx`, `apps/desktop/src/components/OverviewTab.tsx`, `apps/desktop/src/i18n.tsx` | **`本地实现与回归已验证`** |
-| **W8** | **面向小白独立合作的协同升级** | 1. 新增 `p2p.env_check` (L0 零明文)：协作者 Pull 后比对本地缺失 Keyring 键名、Docker 就绪态与未拉取镜像；<br>2. `CloudCollabTab` 增加「协同环境齐套检查 (`env prepare`)」与「业务代码/环境配方/规范」三分组 Diff；<br>3. 看板卡增加「复制协作 Agent 提示词 (`[proj:][card:][worktree:]`)」；<br>4. MCP `get_project_brief` 补充 `docker_readiness` 只读字段（严格维持 11 工具 0 L3） | `crates/{protocol,core-bus,app-cli,app-mcp}/`, `apps/desktop/src/components/{CloudCollabTab,BoardTab}.tsx`, `apps/desktop/src/utils/capabilityCompat.ts` | **`本地实现与回归已验证`**（待外部 NAT/云端协同实跑） |
+| **W8** | **面向小白独立合作的协同升级** | 1. 新增 `p2p.env_check` (L0 零明文)：协作者 Pull 后比对本地缺失 Keyring 键名、Docker 就绪态与未拉取镜像；<br>2. `CloudCollabTab` 增加「协同环境齐套检查 (`env prepare`)」与「业务代码/环境配方/规范」三分组 Diff；<br>3. 看板卡增加「复制协作 Agent 提示词 (`[proj:][card:][worktree:]`)」；<br>4. MCP `get_project_brief` 补充 `docker_readiness` 只读字段（严格维持 0 L3 红线；当前契约 v2.2 共 20 工具，本项不新增工具） | `crates/{protocol,core-bus,app-cli,app-mcp}/`, `apps/desktop/src/components/{CloudCollabTab,BoardTab}.tsx`, `apps/desktop/src/utils/capabilityCompat.ts` | **`本地实现与回归已验证`**（待外部 NAT/云端协同实跑） |
 | **W9** | **六平台真机 Docker 实测与公开测试闭环** | 1. `verify-6platform-runner.py` 接入 `hw setup-check`，`verify-all-profile-containers.py` 接入 `[7/7] smart-init`，`run-product-qa-collab-deep.py` 接入 `p2p env-check`；<br>2. 在 GitHub Actions / 干净物理机完成 Win11 WSL2 CUDA `/dev/dxg`、macOS Colima、Linux `dialout` 串口及 Apple 公证/Azure 签名实测；<br>3. 完成生产 PG / Relay / 真实小额支付与 ICP/WAF 线上试跑 | `.github/workflows/`, `scripts/{verify-6platform-runner,verify-all-profile-containers,run-product-qa-collab-deep,public-beta-go-nogo}.py` | **脚本对齐已合入；待外部 6-OS Runner 与生产云环境实测 (`T4/T5`)** |
 
 ### 7.2 对应测试体系与门禁脚本的同步调整清单
@@ -200,7 +200,7 @@ wpmmcc-dev 桌面壳（左 58px 全局栏 · 248px 上下文侧栏 · 44px 顶�
    * `crates/protocol`：描述符总数已推进至 **131 条**（包含 `template.demo.*` / `hw.setup_check` / `container.images.list` / `container.images.prune` / `p2p.env_check` / `operation.manage` / 远程部署族等）；强制校验 **0 个 L3 工具暴露给 MCP**，且新命令严格归类 `L0Read` / `L3HumanOnly`。
    * `crates/core-bus`：`l3_commands_blocked_for_mcp_and_non_interactive_cli` 自动遍历全部声明式 L3，覆盖 `hw.docker.assist` 与 `container.images.prune`；`w6_w7_w8_setup_check_image_list_and_p2p_zero_plaintext_env_check` 验证零明文键值泄漏。
    * `crates/env-providers` & `crates/hw-advisor`：Docker 镜像 `image ls` 与 `image prune -f`（拒绝 prune 远程 `DOCKER_HOST`、严格禁止 `--all`）及 `hw.setup_check` 5 绿灯单测已合入。
-   * `crates/app-mcp`：`mcp_registers_exactly_eleven_tools_and_zero_l3_tools` 维持 **11 个工具**不变；`get_project_brief` 透出 `docker_readiness` 只读字段。
+   * `crates/app-mcp`：`mcp_registers_zero_l3_tools_and_all_v22_tools` 维持 **20 个 L0–L2 工具、0 个 L3 工具**（契约 `v2.2`）；`get_project_brief` 透出 `docker_readiness` 只读字段。
 
 2. **桌面端 AST / SSR / 并发状态测试 (`apps/desktop/tests/*.test.mjs`)**
    * **i18n 与 AST 门禁**：`tests/i18n.test.mjs` 一票否决任何 `.ts/.tsx` 硬编码中文文本与 ZH/EN 键不对齐（已更新至 **1697 键** 1:1 校验）。
@@ -214,5 +214,5 @@ wpmmcc-dev 桌面壳（左 58px 全局栏 · 248px 上下文侧栏 · 44px 顶�
 4. **静态合规审计门禁 (`scripts/public-beta-go-nogo.py`)**
    * **拟新增静态子检（Gate 02 / Gate 03 增补）**：
      1. 校检 `registry/capability-catalog.json` 零 `:latest` 标签、全部字段合法且与内置镜像源无闭源捆绑；
-     2. 校检 `docs/`、`README` 与协议常量（MCP `11` 工具、`0 L3`、最新描述符总数）之间不出现矛盾退化；
+     2. 校检 `docs/`、`README` 与协议常量（MCP `20` 工具 / 契约 `v2.2`、`0 L3`、最新描述符总数）之间不出现矛盾退化；
      3. 保持三段式诚实报告原则，仅当六平台真机 `verify-6platform-runner.py` 实测证据（含 `--evidence`）+ T5 生产实测签核完整归档后，才允许切换公开测试 Verdict。

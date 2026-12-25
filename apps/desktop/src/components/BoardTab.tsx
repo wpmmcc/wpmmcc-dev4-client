@@ -850,6 +850,8 @@ export default function BoardTab({
                   return (
                     <div
                       key={card.card_id}
+                      data-testid={`board-card-${card.card_id}`}
+                      data-board-column={col.key}
                       className="rounded-xl border border-slate-100 bg-slate-50 p-3 text-xs"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-1">

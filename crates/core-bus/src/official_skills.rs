@@ -73,7 +73,7 @@ pub(crate) fn skill_markdown(item: &OfficialSkillItemDto) -> String {
         item.when_to_use.clone()
     };
     let mcp = if item.mcp_tools.is_empty() {
-        "- (see wpmmcc-dev MCP contract v2.1 — 11 L0–L2 tools)".to_string()
+        "- (see wpmmcc-dev MCP contract v2.2 — 20 L0–L2 tools)".to_string()
     } else {
         item.mcp_tools
             .iter()
@@ -82,7 +82,7 @@ pub(crate) fn skill_markdown(item: &OfficialSkillItemDto) -> String {
             .join("\n")
     };
     let checklist = if item.verify_checklist.is_empty() {
-        "- `skill.catalog` lists this id\n- `skill.import` writes SKILL.md under `.agents/skills/`\n- MCP self-check remains 11/0".to_string()
+        "- `skill.catalog` lists this id\n- `skill.import` writes SKILL.md under `.agents/skills/`\n- MCP self-check remains 20/0".to_string()
     } else {
         item.verify_checklist
             .iter()
@@ -97,7 +97,7 @@ pub(crate) fn skill_markdown(item: &OfficialSkillItemDto) -> String {
         format!("# {}\n\n{}\n", item.name, item.description)
     };
     format!(
-        "---\nname: {}\ndescription: {}\ncompatibility: {}\n---\n\n{body}\n\n> Official skill `{id}`@{ver} from wpmmcc-dev. Do not upload custom skills through this app.\n\n## When to use\n\n{when}\n\n## MCP tools (contract v2.1)\n\n{mcp}\n\n## Verify after import (Mock)\n\n{checklist}\n\n## First steps\n\n1. Call `get_project_brief` / `wpmmcc-dev brief --summary` if a project is in scope.\n2. Follow wpmmcc-dev MCP/CLI surfaces only (no invented L3).\n",
+        "---\nname: {}\ndescription: {}\ncompatibility: {}\n---\n\n{body}\n\n> Official skill `{id}`@{ver} from wpmmcc-dev. Do not upload custom skills through this app.\n\n## When to use\n\n{when}\n\n## MCP tools (contract v2.2)\n\n{mcp}\n\n## Verify after import (Mock)\n\n{checklist}\n\n## First steps\n\n1. Call `get_project_brief` / `wpmmcc-dev brief --summary` if a project is in scope.\n2. Follow wpmmcc-dev MCP/CLI surfaces only (no invented L3).\n",
         item.name,
         item.description,
         item.compatibility,

@@ -1,5 +1,5 @@
 //! Thin `rmcp` MCP Server (`wpmmcc-dev-mcp`) locked to the startup project via `cwd`.
-//! Exposes strictly the 11 L0-L2 tools defined in DOC-05 / MCP contract 2.1 (zero L3 high-risk tools).
+//! Exposes strictly the 20 L0-L2 tools defined in DOC-05 / MCP contract 2.2 (zero L3 high-risk tools).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -259,6 +259,7 @@ fn is_long_running_mcp_request(req: &CommandRequest) -> bool {
             ..
         } | CommandRequest::ReleasePrepare { .. }
             | CommandRequest::TestSubmit { .. }
+            | CommandRequest::WorkflowTrigger { .. }
     )
 }
 
@@ -854,38 +855,46 @@ fn default_upsert() -> String {
     "upsert".to_string()
 }
 
+fn build_self_check_report(profile_name: &str) -> serde_json::Value {
+    let tools: Vec<String> = WpmmccMcpServer::tool_router()
+        .list_all()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    let registered_set: std::collections::BTreeSet<String> = tools.iter().cloned().collect();
+    let protocol_expected_set: std::collections::BTreeSet<String> =
+        wpmmcc_protocol::ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter(|d| d.permission != PermissionLevel::L3HumanOnly)
+            .filter_map(|d| d.mcp_tool_name.map(ToString::to_string))
+            .collect();
+    let l3_exposed = wpmmcc_protocol::ALL_COMMAND_DESCRIPTORS.iter().any(|d| {
+        d.permission == PermissionLevel::L3HumanOnly
+            && (d.mcp_tool_name.is_some() || registered_set.contains(d.command_id))
+    });
+    let exact_tool_parity = registered_set.len() == tools.len()
+        && registered_set == protocol_expected_set
+        && registered_set.len() == 20;
+    let contract_ok = MCP_CONTRACT_VERSION == "2.2";
+    serde_json::json!({
+        "ok": exact_tool_parity && !l3_exposed && contract_ok,
+        "mcp_contract_version": MCP_CONTRACT_VERSION,
+        "profile": profile_name,
+        "tool_count": tools.len(),
+        "expected_tool_count": protocol_expected_set.len(),
+        "tools": tools,
+        "l3_exposed": l3_exposed,
+        "exact_tool_parity": exact_tool_parity
+    })
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = McpCli::parse();
     let profile_cfg = ProfileConfig::resolve(cli.profile.as_deref());
 
     if cli.self_check {
-        let tools: Vec<String> = WpmmccMcpServer::tool_router()
-            .list_all()
-            .into_iter()
-            .map(|t| t.name.to_string())
-            .collect();
-        let l3_exposed = wpmmcc_protocol::ALL_COMMAND_DESCRIPTORS.iter().any(|d| {
-            d.permission == wpmmcc_protocol::PermissionLevel::L3HumanOnly
-                && (d.mcp_tool_name.is_some() || tools.iter().any(|t| t == d.command_id))
-        });
-        let all_mapped_non_l3 = tools.iter().all(|name| {
-            wpmmcc_protocol::ALL_COMMAND_DESCRIPTORS.iter().any(|d| {
-                d.mcp_tool_name == Some(name.as_str())
-                    && d.permission != wpmmcc_protocol::PermissionLevel::L3HumanOnly
-            })
-        });
-        println!(
-            "{}",
-            serde_json::json!({
-                "ok": tools.len() >= 11 && !l3_exposed && all_mapped_non_l3,
-                "mcp_contract_version": MCP_CONTRACT_VERSION,
-                "profile": profile_cfg.profile_name,
-                "tool_count": tools.len(),
-                "tools": tools,
-                "l3_exposed": l3_exposed
-            })
-        );
+        println!("{}", build_self_check_report(&profile_cfg.profile_name));
         return Ok(());
     }
 
@@ -964,6 +973,13 @@ mod tests {
 
         assert_eq!(registered.len(), 20);
         assert_eq!(registered, expected);
+
+        let protocol_non_l3_tools: BTreeSet<String> = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter(|d| d.permission != PermissionLevel::L3HumanOnly)
+            .filter_map(|d| d.mcp_tool_name.map(ToString::to_string))
+            .collect();
+        assert_eq!(registered, protocol_non_l3_tools);
 
         for desc in ALL_COMMAND_DESCRIPTORS {
             if desc.permission == PermissionLevel::L3HumanOnly {
@@ -2087,5 +2103,42 @@ mod tests {
 
         owner.shutdown().await;
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn b06_is_long_running_includes_workflow_trigger_and_self_check_enforces_exact_20_tools() {
+        assert!(is_long_running_mcp_request(&CommandRequest::WorkflowTrigger {
+            workflow_id: "wf_1".into(),
+            workspace_id: None,
+            inputs: serde_json::json!({}),
+            trigger_kind: Some("mcp".into()),
+        }));
+        assert!(is_long_running_mcp_request(&CommandRequest::EnvControl {
+            target_service: None,
+            action: EnvAction::Up,
+            command: None,
+        }));
+        assert!(is_long_running_mcp_request(&CommandRequest::ReleasePrepare {
+            version: "1.0.0".into(),
+            strict: false,
+        }));
+        assert!(!is_long_running_mcp_request(&CommandRequest::WorkflowInspect {
+            workflow_id: "wf_1".into(),
+            workspace_id: None,
+        }));
+        assert!(!is_long_running_mcp_request(&CommandRequest::EnvControl {
+            target_service: None,
+            action: EnvAction::Status,
+            command: None,
+        }));
+
+        let report = build_self_check_report("b06-self-check");
+        assert_eq!(report["ok"], serde_json::json!(true));
+        assert_eq!(report["mcp_contract_version"], serde_json::json!("2.2"));
+        assert_eq!(report["tool_count"], serde_json::json!(20));
+        assert_eq!(report["expected_tool_count"], serde_json::json!(20));
+        assert_eq!(report["l3_exposed"], serde_json::json!(false));
+        assert_eq!(report["exact_tool_parity"], serde_json::json!(true));
+        assert_eq!(report["tools"].as_array().unwrap().len(), 20);
     }
 }

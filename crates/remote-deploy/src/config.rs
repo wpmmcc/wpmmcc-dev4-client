@@ -456,16 +456,97 @@ pub fn validate_plan_profile(
     targets: &RemoteTargetsStore,
 ) -> Result<(), RemoteDeployError> {
     validate_identifier(&profile.profile_name, "profile_name")?;
-    validate_env_tier(&profile.env_tier)?;
+    let profile_tier = validate_env_tier(&profile.env_tier)?;
     validate_strategy(&profile.strategy)?;
+    if profile.bindings.is_empty() {
+        return Err(RemoteDeployError::InvalidParam(format!(
+            "部署方案 `{}` 至少需要绑定一个服务目标（bindings 不能为空）",
+            profile.profile_name
+        )));
+    }
     for b in &profile.bindings {
         validate_identifier(&b.service_id, "service_id")?;
         validate_identifier(&b.target_id, "target_id")?;
-        if !targets.targets.iter().any(|t| t.target_id == b.target_id) {
-            return Err(RemoteDeployError::NotFound(format!(
-                "服务 `{}` 绑定的远端目标 `{}` 未在目标清册中登记",
-                b.service_id, b.target_id
+        let target = targets
+            .targets
+            .iter()
+            .find(|t| t.target_id == b.target_id)
+            .ok_or_else(|| {
+                RemoteDeployError::NotFound(format!(
+                    "服务 `{}` 绑定的远端目标 `{}` 未在目标清册中登记",
+                    b.service_id, b.target_id
+                ))
+            })?;
+        let target_tier = validate_env_tier(&target.env_tier)?;
+        if target_tier != profile_tier {
+            return Err(RemoteDeployError::InvalidParam(format!(
+                "环境层级不匹配：方案 `{}` 为 `{profile_tier}`，禁止绑定 `{target_tier}` 层级的远端目标 `{}`（服务 `{}`）",
+                profile.profile_name, target.target_id, b.service_id
             )));
+        }
+        let target_conn = validate_connection_kind(&target.connection_kind)?;
+        let runtime_mode = b.runtime_mode.trim().to_ascii_lowercase();
+        if let Some(pd) = b
+            .panel_driver
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let requested_panel = crate::drivers::panels::PanelKind::parse(pd)?;
+            if target_conn == "ssh" || target_conn != requested_panel.id() {
+                return Err(RemoteDeployError::InvalidParam(format!(
+                    "驱动不兼容：服务 `{}` 指定 panel_driver=`{}`（{}），但目标 `{}` 的连接类型为 `{target_conn}`",
+                    b.service_id,
+                    pd,
+                    requested_panel.id(),
+                    target.target_id
+                )));
+            }
+        }
+        if (runtime_mode == "native" || runtime_mode.starts_with("native_"))
+            && target_conn != "ssh"
+        {
+            return Err(RemoteDeployError::InvalidParam(format!(
+                "驱动不兼容：服务 `{}` 使用原生模式 `{}`，目标 `{}` 必须为 `ssh` 连接类型（当前为 `{target_conn}`）",
+                b.service_id, b.runtime_mode, target.target_id
+            )));
+        }
+        if runtime_mode == "panel_managed" && target_conn == "ssh" {
+            return Err(RemoteDeployError::InvalidParam(format!(
+                "驱动不兼容：服务 `{}` 使用 `panel_managed` 模式，但目标 `{}` 的连接类型为 `ssh`",
+                b.service_id, target.target_id
+            )));
+        }
+    }
+    if let Some(ref cluster) = profile.cluster_spec {
+        let check_cluster_target = |role: &str, raw_tid: &str| -> Result<(), RemoteDeployError> {
+            let tid = validate_identifier(raw_tid, role)?;
+            let target = targets
+                .targets
+                .iter()
+                .find(|t| t.target_id == tid)
+                .ok_or_else(|| {
+                    RemoteDeployError::NotFound(format!(
+                        "集群配置 `{role}` 引用的远端目标 `{tid}` 未在目标清册中登记"
+                    ))
+                })?;
+            let target_tier = validate_env_tier(&target.env_tier)?;
+            if target_tier != profile_tier {
+                return Err(RemoteDeployError::InvalidParam(format!(
+                    "环境层级不匹配：方案 `{}` 为 `{profile_tier}`，集群 `{role}` 禁止引用 `{target_tier}` 层级的远端目标 `{tid}`",
+                    profile.profile_name
+                )));
+            }
+            Ok(())
+        };
+        if let Some(ref manager_tid) = cluster.manager_target_id {
+            check_cluster_target("cluster_spec.manager_target_id", manager_tid)?;
+        }
+        for worker_tid in &cluster.worker_target_ids {
+            check_cluster_target("cluster_spec.worker_target_ids", worker_tid)?;
+        }
+        if let Some(ref lb_tid) = cluster.lb_gateway_target_id {
+            check_cluster_target("cluster_spec.lb_gateway_target_id", lb_tid)?;
         }
     }
     // Validate DAG cycle-freeness eagerly
@@ -1007,5 +1088,230 @@ mod tests {
             validate_public_port_map(&too_many),
             Err(RemoteDeployError::InvalidParam(_))
         ));
+    }
+
+    #[test]
+    fn validate_plan_profile_enforces_bindings_tiers_drivers_and_cluster_targets() {
+        use wpmmcc_protocol::RemoteClusterSpecDto;
+
+        let make_target = |id: &str, tier: &str, kind: &str| StoredRemoteTarget {
+            target_id: id.into(),
+            display_name: id.into(),
+            env_tier: tier.into(),
+            connection_kind: kind.into(),
+            host: "198.51.100.10".into(),
+            mesh_ip: None,
+            port: if kind == "ssh" { 22 } else { 8443 },
+            os: Some("linux".into()),
+            arch: Some("amd64".into()),
+            capabilities: vec!["docker".into()],
+            labels: vec![],
+            public_port_map: BTreeMap::new(),
+            ssh_config: None,
+            panel_config: (kind != "ssh").then(|| StoredPanelConfig {
+                api_base: "https://panel.example.com".into(),
+                tls_insecure: false,
+                endpoint_id: None,
+                api_token_ref: None,
+            }),
+        };
+
+        let store = RemoteTargetsStore {
+            schema_version: "1.0".into(),
+            targets: vec![
+                make_target("stg-panel", "staging", "panel_1panel_v2"),
+                make_target("stg-ssh", "staging", "ssh"),
+                make_target("stg-worker", "staging", "ssh"),
+                make_target("prd-baota", "production", "panel_bt_aapanel"),
+                make_target("prd-ssh", "production", "ssh"),
+            ],
+        };
+
+        let make_binding = |svc: &str, tgt: &str, mode: &str, panel_driver: Option<&str>| {
+            RemoteServiceBindingDto {
+                service_id: svc.into(),
+                target_id: tgt.into(),
+                runtime_mode: mode.into(),
+                panel_driver: panel_driver.map(ToOwned::to_owned),
+                domain: None,
+                public_route: None,
+                tls_mode: None,
+                expose_policy: "public_tls".into(),
+                depends_on: vec![],
+                cross_node_env_map: BTreeMap::new(),
+            }
+        };
+
+        let base_profile = |tier: &str,
+                            strategy: &str,
+                            bindings: Vec<RemoteServiceBindingDto>,
+                            cluster_spec: Option<RemoteClusterSpecDto>| {
+            RemotePlanProfileDto {
+                profile_name: "p1".into(),
+                env_tier: tier.into(),
+                strategy: strategy.into(),
+                domain: None,
+                tls_mode: "caddy_auto".into(),
+                preserve_volumes: true,
+                preserve_remote_env: true,
+                interconnect: "tailscale_mesh_preferred".into(),
+                mirror_preset_override: None,
+                bindings,
+                cluster_spec,
+            }
+        };
+
+        // 1. Empty bindings rejected
+        let empty = base_profile("staging", "panel_connector", vec![], None);
+        assert!(matches!(
+            validate_plan_profile(&empty, &store),
+            Err(RemoteDeployError::InvalidParam(_))
+        ));
+
+        // 2. Staging profile binding production target rejected
+        let stg_to_prd = base_profile(
+            "staging",
+            "panel_connector",
+            vec![make_binding("web", "prd-baota", "panel_managed", None)],
+            None,
+        );
+        assert!(matches!(
+            validate_plan_profile(&stg_to_prd, &store),
+            Err(RemoteDeployError::InvalidParam(_))
+        ));
+
+        // 3. Production profile binding staging target rejected
+        let prd_to_stg = base_profile(
+            "production",
+            "panel_connector",
+            vec![make_binding("web", "stg-panel", "panel_managed", None)],
+            None,
+        );
+        assert!(matches!(
+            validate_plan_profile(&prd_to_stg, &store),
+            Err(RemoteDeployError::InvalidParam(_))
+        ));
+
+        // 4. Panel driver mismatch against panel target rejected
+        let wrong_panel_drv = base_profile(
+            "staging",
+            "panel_connector",
+            vec![make_binding(
+                "web",
+                "stg-panel",
+                "panel_managed",
+                Some("baota"),
+            )],
+            None,
+        );
+        assert!(matches!(
+            validate_plan_profile(&wrong_panel_drv, &store),
+            Err(RemoteDeployError::InvalidParam(_))
+        ));
+
+        // 5. Panel driver on SSH target rejected; panel_managed on SSH rejected; native on panel rejected
+        let ssh_with_panel = base_profile(
+            "staging",
+            "direct_ssh_container",
+            vec![make_binding(
+                "web",
+                "stg-ssh",
+                "docker_compose",
+                Some("1panel_v2"),
+            )],
+            None,
+        );
+        assert!(matches!(
+            validate_plan_profile(&ssh_with_panel, &store),
+            Err(RemoteDeployError::InvalidParam(_))
+        ));
+
+        let ssh_panel_managed = base_profile(
+            "staging",
+            "panel_connector",
+            vec![make_binding("web", "stg-ssh", "panel_managed", None)],
+            None,
+        );
+        assert!(matches!(
+            validate_plan_profile(&ssh_panel_managed, &store),
+            Err(RemoteDeployError::InvalidParam(_))
+        ));
+
+        let panel_native = base_profile(
+            "staging",
+            "direct_ssh_native",
+            vec![make_binding("web", "stg-panel", "native_systemd", None)],
+            None,
+        );
+        assert!(matches!(
+            validate_plan_profile(&panel_native, &store),
+            Err(RemoteDeployError::InvalidParam(_))
+        ));
+
+        // 6. Cluster target missing or tier-mismatched rejected
+        let missing_cluster_worker = base_profile(
+            "staging",
+            "multi_cluster",
+            vec![make_binding("web", "stg-ssh", "docker_compose", None)],
+            Some(RemoteClusterSpecDto {
+                mode: "docker_swarm".into(),
+                manager_target_id: Some("stg-ssh".into()),
+                worker_target_ids: vec!["ghost-worker".into()],
+                replicas: 2,
+                lb_gateway_target_id: None,
+                overlay_cidr: None,
+            }),
+        );
+        assert!(matches!(
+            validate_plan_profile(&missing_cluster_worker, &store),
+            Err(RemoteDeployError::NotFound(_))
+        ));
+
+        let mismatched_cluster_lb = base_profile(
+            "staging",
+            "multi_cluster",
+            vec![make_binding("web", "stg-ssh", "docker_compose", None)],
+            Some(RemoteClusterSpecDto {
+                mode: "docker_swarm".into(),
+                manager_target_id: Some("stg-ssh".into()),
+                worker_target_ids: vec!["stg-worker".into()],
+                replicas: 2,
+                lb_gateway_target_id: Some("prd-ssh".into()),
+                overlay_cidr: None,
+            }),
+        );
+        assert!(matches!(
+            validate_plan_profile(&mismatched_cluster_lb, &store),
+            Err(RemoteDeployError::InvalidParam(_))
+        ));
+
+        // 7. Valid matching staging panel profile & valid staging cluster profile succeed
+        let valid_panel = base_profile(
+            "staging",
+            "panel_connector",
+            vec![make_binding(
+                "web",
+                "stg-panel",
+                "panel_managed",
+                Some("1panel_v2"),
+            )],
+            None,
+        );
+        validate_plan_profile(&valid_panel, &store).unwrap();
+
+        let valid_cluster = base_profile(
+            "staging",
+            "multi_cluster",
+            vec![make_binding("web", "stg-ssh", "docker_compose", None)],
+            Some(RemoteClusterSpecDto {
+                mode: "docker_swarm".into(),
+                manager_target_id: Some("stg-ssh".into()),
+                worker_target_ids: vec!["stg-worker".into()],
+                replicas: 2,
+                lb_gateway_target_id: Some("stg-ssh".into()),
+                overlay_cidr: None,
+            }),
+        );
+        validate_plan_profile(&valid_cluster, &store).unwrap();
     }
 }

@@ -106,7 +106,8 @@ pub fn validate_workflow_dag(def: &WorkflowDefinition) -> Result<Vec<String>, Wo
 
 /// Validate host placement rules before executing a workflow.
 /// Remote hosts fail closed with `EnvUnavailable` (`WORKFLOW_NODE_HOST_INCOMPATIBLE`)
-/// when the workflow contains local-only nodes (`app_shortcut`, local `agent`, or local `agent_decision`).
+/// when the workflow contains local-only nodes (`app_container`, `container_action`,
+/// `app_shortcut`, `agent`, or `agent_decision`) that `RemoteNodeExecutor` cannot execute.
 pub fn validate_host_placement(def: &WorkflowDefinition) -> Result<(), WorkflowEngineError> {
     let host = def.target_execution_host.trim();
     if host.is_empty() || host == "local" {
@@ -123,17 +124,17 @@ pub fn validate_host_placement(def: &WorkflowDefinition) -> Result<(), WorkflowE
     Ok(())
 }
 
+/// Returns `true` for node kinds that require the local Owner host and cannot be executed
+/// inside the remote `workflow-runner` (`RemoteNodeExecutor`).
 pub fn is_local_only_node(node: &WorkflowNode) -> bool {
-    let remote_capable = node
-        .config
-        .get("remote_capable")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    match node.kind {
-        WorkflowNodeKind::AppShortcut => true,
-        WorkflowNodeKind::Agent | WorkflowNodeKind::AgentDecision => !remote_capable,
-        _ => false,
-    }
+    matches!(
+        node.kind,
+        WorkflowNodeKind::AppContainer
+            | WorkflowNodeKind::ContainerAction
+            | WorkflowNodeKind::AppShortcut
+            | WorkflowNodeKind::Agent
+            | WorkflowNodeKind::AgentDecision
+    )
 }
 
 pub fn compatible_hosts_for_workflow(def: &WorkflowDefinition) -> Vec<String> {
@@ -563,5 +564,73 @@ mod tests {
             &inputs,
             &outputs,
         ));
+    }
+
+    #[test]
+    fn host_placement_parity_rejects_local_only_nodes_on_remote_host() {
+        let mk = |id: &str, kind: WorkflowNodeKind| WorkflowNode {
+            node_id: id.into(),
+            kind,
+            label: id.into(),
+            position_x: 0.0,
+            position_y: 0.0,
+            config: json!({ "remote_capable": true }),
+            timeout_secs: Some(15),
+            retry_count: 0,
+        };
+
+        for local_kind in [
+            WorkflowNodeKind::AppContainer,
+            WorkflowNodeKind::ContainerAction,
+            WorkflowNodeKind::AppShortcut,
+            WorkflowNodeKind::Agent,
+            WorkflowNodeKind::AgentDecision,
+        ] {
+            let n = mk("local_n", local_kind);
+            assert!(
+                is_local_only_node(&n),
+                "{local_kind:?} must be classified as local-only"
+            );
+        }
+
+        for remote_kind in [
+            WorkflowNodeKind::TriggerManual,
+            WorkflowNodeKind::TriggerCron,
+            WorkflowNodeKind::TriggerWebhook,
+            WorkflowNodeKind::Condition,
+            WorkflowNodeKind::N8n,
+            WorkflowNodeKind::NodeRed,
+            WorkflowNodeKind::AppDataConnection,
+            WorkflowNodeKind::ByoModelDecision,
+            WorkflowNodeKind::Skill,
+            WorkflowNodeKind::AppProjectOutput,
+        ] {
+            let n = mk("remote_n", remote_kind);
+            assert!(
+                !is_local_only_node(&n),
+                "{remote_kind:?} must be classified as remote-capable"
+            );
+        }
+
+        let def = WorkflowDefinition {
+            schema_version: WORKFLOW_DEFINITION_SCHEMA_VERSION,
+            workflow_id: "wf_placement".into(),
+            workspace_id: "ws_1".into(),
+            name: "Placement".into(),
+            description: String::new(),
+            nodes: vec![
+                mk("t", WorkflowNodeKind::TriggerManual),
+                mk("ctr", WorkflowNodeKind::ContainerAction),
+            ],
+            edges: vec![],
+            triggers: vec![],
+            target_execution_host: "remote-runner-1".into(),
+            created_at: "2026-12-25T00:00:00Z".into(),
+            updated_at: "2026-12-25T00:00:00Z".into(),
+        };
+        let err = validate_host_placement(&def).unwrap_err();
+        assert_eq!(err.error_code(), wpmmcc_protocol::ErrorCode::EnvUnavailable);
+        assert!(err.to_string().contains("WORKFLOW_NODE_HOST_INCOMPATIBLE"));
+        assert_eq!(compatible_hosts_for_workflow(&def), vec!["local".to_string()]);
     }
 }

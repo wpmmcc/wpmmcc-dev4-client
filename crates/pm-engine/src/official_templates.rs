@@ -68,7 +68,7 @@ start_cmd = "python3 -m http.server {{port}}"
 health_url = "http://127.0.0.1:{{port}}/"
 
 [services.runtimes]
-python = "3.12"
+python = "3"
 
 [[services]]
 id = "api"
@@ -80,7 +80,7 @@ start_cmd = "python3 server.py --port {{port}}"
 health_url = "http://127.0.0.1:{{port}}/health"
 
 [services.runtimes]
-python = "3.12"
+python = "3"
 
 [[services]]
 id = "edge"
@@ -2851,6 +2851,13 @@ mod tests {
         let py = fs::read_to_string(vite_dir.join("api/server.py")).unwrap();
         assert!(py.contains("text/html; charset=utf-8"));
         assert!(py.contains("web") && py.contains("index.html"));
+        // B02/J01 offline starter: zero-dependency Python stdlib template declares major `python = "3"`
+        // so it satisfies ISS-19 runtime declaration while staying offline-runnable on any host Python 3.
+        let ws = fs::read_to_string(vite_dir.join("workspace.toml")).unwrap();
+        assert!(
+            ws.contains("python = \"3\"") && !ws.contains("python = \"3.12\""),
+            "official-web-vite-api must declare python = \"3\" without pinning 3.12: {ws}"
+        );
 
         // T8: enriched beginner charter & constitution
         let charter = fs::read_to_string(vite_dir.join("specs/charter.md")).unwrap();

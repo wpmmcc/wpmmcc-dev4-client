@@ -1224,6 +1224,31 @@ impl CommandBus {
         caller_subject_type: Option<&str>,
         caller_subject_id: Option<&str>,
     ) -> Result<Value, CommandError> {
+        self.handle_data_connection_invoke_with_idempotency(
+            caller,
+            workspace_id,
+            app_id,
+            tool_name,
+            arguments,
+            caller_subject_type,
+            caller_subject_id,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn handle_data_connection_invoke_with_idempotency(
+        &self,
+        caller: &CallerContext,
+        workspace_id: Option<&str>,
+        app_id: &str,
+        tool_name: &str,
+        arguments: &Value,
+        caller_subject_type: Option<&str>,
+        caller_subject_id: Option<&str>,
+        idempotency: Option<wpmmcc_workflow_engine::HttpIdempotencyContext<'_>>,
+    ) -> Result<Value, CommandError> {
         let tool_clean = tool_name.trim();
         if tool_clean.is_empty() {
             return Err(bad_req("tool_name 不能为空"));
@@ -1332,13 +1357,40 @@ impl CommandBus {
             )));
         }
 
+        let explicit_idem_key = idempotency
+            .map(|idem| {
+                wpmmcc_workflow_engine::build_node_idempotency_key(idem.run_id, idem.node_id)
+            })
+            .or_else(|| {
+                arguments
+                    .get("__idempotency_key")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            });
+
+        let clean_arguments = match arguments {
+            Value::Null => json!({}),
+            Value::Object(map) if map.contains_key("__idempotency_key") => {
+                let mut cloned = map.clone();
+                cloned.remove("__idempotency_key");
+                Value::Object(cloned)
+            }
+            other => other.clone(),
+        };
+
+        let rpc_id = explicit_idem_key
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+
         let rpc_payload = json!({
             "jsonrpc": "2.0",
-            "id": Uuid::new_v4().simple().to_string(),
+            "id": rpc_id,
             "method": "tools/call",
             "params": {
                 "name": tool_clean,
-                "arguments": if arguments.is_null() { json!({}) } else { arguments.clone() },
+                "arguments": clean_arguments,
             }
         });
 
@@ -1366,10 +1418,18 @@ impl CommandBus {
 
             let url = format!("{org_base}/v1/channel/mcp-gateway/{conn_id}/rpc");
             let client = build_http_client_for_url(&url, 20)?;
-            let resp = client
-                .post(&url)
-                .bearer_auth(&org_tok)
-                .json(&rpc_payload)
+            let mut gw_req = client.post(&url).bearer_auth(&org_tok).json(&rpc_payload);
+            if let Some(ref idem_key) = explicit_idem_key {
+                gw_req = gw_req
+                    .header("Idempotency-Key", idem_key.as_str())
+                    .header("X-Wpmmcc-Idempotency-Key", idem_key.as_str());
+            }
+            if let Some(idem) = idempotency {
+                gw_req = gw_req
+                    .header("X-Wpmmcc-Run-Id", idem.run_id.trim())
+                    .header("X-Wpmmcc-Node-Id", idem.node_id.trim());
+            }
+            let resp = gw_req
                 .send()
                 .await
                 .map_err(|e| CommandError {
@@ -1385,14 +1445,21 @@ impl CommandBus {
             if !status.is_success() {
                 let code = if status == reqwest::StatusCode::FORBIDDEN {
                     ErrorCode::AuthScopeViolation
+                } else if status.is_client_error()
+                    && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+                    && status != reqwest::StatusCode::UNAUTHORIZED
+                {
+                    ErrorCode::ValidationFailed
                 } else {
                     ErrorCode::EnvUnavailable
                 };
+                let retryable =
+                    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
                 return Err(CommandError {
                     code,
                     message: format!("频道 MCP 网关拒绝或失败 HTTP {}: {}", status.as_u16(), scrubbed_raw),
                     hint: "请检查频道成员 MCP 授权状态与只读/读写策略。".into(),
-                    retryable: status.is_server_error(),
+                    retryable,
                 });
             }
             let body: Value = serde_json::from_str(&scrubbed_raw)
@@ -1452,6 +1519,16 @@ impl CommandBus {
         if simulated {
             http_req = http_req.header("x-wpmmcc-simulation", "1");
         }
+        if let Some(ref idem_key) = explicit_idem_key {
+            http_req = http_req
+                .header("Idempotency-Key", idem_key.as_str())
+                .header("X-Wpmmcc-Idempotency-Key", idem_key.as_str());
+        }
+        if let Some(idem) = idempotency {
+            http_req = http_req
+                .header("X-Wpmmcc-Run-Id", idem.run_id.trim())
+                .header("X-Wpmmcc-Node-Id", idem.node_id.trim());
+        }
         if let Some(ref sec) = secret_opt {
             if spec.auth_mode == "api_key" {
                 http_req = http_req.header("x-api-key", sec.as_str());
@@ -1492,8 +1569,20 @@ impl CommandBus {
         }
 
         if !status.is_success() {
+            let code = if status == reqwest::StatusCode::FORBIDDEN {
+                ErrorCode::AuthScopeViolation
+            } else if status.is_client_error()
+                && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+                && status != reqwest::StatusCode::UNAUTHORIZED
+            {
+                ErrorCode::ValidationFailed
+            } else {
+                ErrorCode::EnvUnavailable
+            };
+            let retryable =
+                status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
             return Err(CommandError {
-                code: ErrorCode::EnvUnavailable,
+                code,
                 message: format!(
                     "MCP 平台 `{}` 返回 HTTP {}: {}",
                     spec.platform_id,
@@ -1501,7 +1590,7 @@ impl CommandBus {
                     scrubbed_text
                 ),
                 hint: "请检查平台凭据有效性及请求参数。".into(),
-                retryable: status.is_server_error(),
+                retryable,
             });
         }
 

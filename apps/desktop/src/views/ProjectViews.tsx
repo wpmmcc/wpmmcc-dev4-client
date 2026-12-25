@@ -34,6 +34,7 @@ interface Props {
   servicesError: string | null;
   onSelectProjectDir: (dir: string) => void;
   onProjectsChanged: () => void;
+  onReviewCompleted: () => void;
   onProfileChanged: () => void;
   onNavigateView: (view: ProjectViewId) => void;
   onGoMachine: () => void;
@@ -68,6 +69,7 @@ export default function ProjectViews({
   servicesError,
   onSelectProjectDir,
   onProjectsChanged,
+  onReviewCompleted,
   onProfileChanged,
   onNavigateView,
   onGoMachine,
@@ -112,6 +114,7 @@ export default function ProjectViews({
           projectDir={projectDir}
           activeProject={activeProject}
           refreshToken={refreshToken}
+          onReviewCompleted={onReviewCompleted}
         />
       )}
 

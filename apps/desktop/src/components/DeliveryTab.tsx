@@ -510,10 +510,13 @@ export default function DeliveryTab({
         return;
       }
       const d = (res.data ?? {}) as {
+        application_id?: string;
+        release?: { app_id?: string };
         application?: { app_id?: string };
         app_id?: string;
       };
-      const publishedAppId = d.application?.app_id ?? d.app_id ?? projId;
+      const publishedAppId =
+        d.application_id ?? d.release?.app_id ?? d.application?.app_id ?? d.app_id ?? projId;
       setPublishAppResult({
         ok: true,
         appId: publishedAppId,

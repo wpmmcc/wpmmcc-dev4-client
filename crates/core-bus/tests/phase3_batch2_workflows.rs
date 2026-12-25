@@ -496,6 +496,8 @@ async fn v26_f05_workflow_run_decoupled_from_manage_and_immutable_revisions() {
             None,
             CommandRequest::WorkflowList {
                 workspace_id: Some(org_ws_id.clone()),
+                limit: None,
+                offset: None,
             },
         )
         .await;
@@ -517,6 +519,8 @@ async fn v26_f05_workflow_run_decoupled_from_manage_and_immutable_revisions() {
             CommandRequest::WorkflowGet {
                 workflow_id: "wf_v26_release".into(),
                 workspace_id: Some(org_ws_id.clone()),
+                limit: None,
+                offset: None,
             },
         )
         .await;
@@ -1064,6 +1068,8 @@ async fn v27_f06_async_acceptance_real_cancel_confirmation_and_paginated_history
             CommandRequest::WorkflowGet {
                 workflow_id: "wf_v27_fast".into(),
                 workspace_id: Some(PERSONAL_WORKSPACE_ID.into()),
+                limit: None,
+                offset: None,
             },
         )
         .await
@@ -1078,6 +1084,8 @@ async fn v27_f06_async_acceptance_real_cancel_confirmation_and_paginated_history
             None,
             CommandRequest::WorkflowList {
                 workspace_id: Some(PERSONAL_WORKSPACE_ID.into()),
+                limit: None,
+                offset: None,
             },
         )
         .await

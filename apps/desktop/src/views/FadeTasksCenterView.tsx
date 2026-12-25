@@ -602,7 +602,7 @@ export default function FadeTasksCenterView({
             <div data-testid="fade-ade-protocol-tasks-panel" className="divide-y divide-ink-100">
               {adeAssignments.map((ade) => {
                 const isStateless = ade.lifecycle_mode === "stateless_followup";
-                const isResolved = ade.status === "resolved";
+                const isResolved = ade.status === "resolved" || ade.status === "merged_pending_acceptance";
                 const cat = resolveTaskCategory(ade.task_category, ade.item_kind);
                 return (
                   <div
@@ -618,7 +618,9 @@ export default function FadeTasksCenterView({
                         <Badge tone={isStateless ? "good" : "neutral"}>
                           {ade.lifecycle_mode ?? "stateful_worktree"}
                         </Badge>
-                        <Badge tone={isResolved ? "neutral" : "good"}>{ade.status}</Badge>
+                        <Badge tone={isResolved ? "neutral" : "good"}>
+                          {ade.status === "merged_pending_acceptance" ? t("v2AdePendingAcceptance") : ade.status}
+                        </Badge>
                         <Badge tone="neutral">
                           {t("fadeAdeRoundsBadge", { count: ade.followup_rounds ?? 0 })}
                         </Badge>

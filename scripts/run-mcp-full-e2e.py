@@ -9,7 +9,7 @@ Exercises:
      (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`).
   3. Strict security & surface checks: exactly the 20 L0-L2 MCP tools of contract v2.2 (0 L3 tools),
      and L3 guardrail blocking `update_board_card(column="done")` with `AUTH_HUMAN_APPROVAL_REQUIRED`.
-  4. The 11 core MCP tools + L3 PTY CLI & HumanUi governance workflows:
+  4. Core MCP tools (all 20 v2.2 L0-L2 tools verified) + L3 PTY CLI & HumanUi governance workflows:
      - `get_project_brief`
      - `vcs_checkpoint` (`status`, `create`) + L3 CLI `checkpoint restore`
      - `request_user_decision` + L3 CLI `decision resolve`
@@ -28,6 +28,7 @@ Exercises:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.server
 import json
@@ -37,6 +38,7 @@ import secrets
 import select
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -45,6 +47,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -75,6 +78,10 @@ def build_isolated_env(isolated_home: Path) -> dict[str, str]:
     no_proxy_val = ",".join(no_proxy_parts)
     env["NO_PROXY"] = no_proxy_val
     env["no_proxy"] = no_proxy_val
+    # Enforce offline local-only operation: unreachable proxy blocks any accidental external internet access
+    env["HTTP_PROXY"] = "http://127.0.0.1:1"
+    env["HTTPS_PROXY"] = "http://127.0.0.1:1"
+    env["ALL_PROXY"] = "http://127.0.0.1:1"
     return env
 
 EXPECTED_MCP_TOOLS = {
@@ -211,6 +218,31 @@ class OwnerCliDaemon:
         payload = json.loads(raw.decode("utf-8"))
         return list(payload.get("events", []))
 
+    def list_operations(
+        self,
+        project_dir: Path | None = None,
+        active_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        if not self.listen_addr or not self.token:
+            return []
+        query: dict[str, str] = {}
+        if project_dir is not None:
+            query["project_dir"] = str(project_dir)
+        if active_only:
+            query["active_only"] = "true"
+        qs = f"?{urllib.parse.urlencode(query)}" if query else ""
+        status, raw = http_request(
+            f"http://{self.listen_addr}/v1/operations{qs}",
+            headers={"Authorization": f"Bearer {self.token}"},
+            timeout=5.0,
+        )
+        if status != 200:
+            raise RuntimeError(f"GET /v1/operations failed (HTTP {status}): {raw!r}")
+        payload = json.loads(raw.decode("utf-8"))
+        if isinstance(payload, list):
+            return list(payload)
+        return list(payload.get("operations", []))
+
     def stop(self) -> None:
         if self.listen_addr and self.token:
             try:
@@ -327,6 +359,52 @@ class DesktopUiBridgeDaemon:
             raise RuntimeError(f"GET /api/ui/events failed (HTTP {status}): {raw!r}")
         payload = json.loads(raw.decode("utf-8"))
         return list(payload.get("events", []))
+
+    def list_operations(
+        self,
+        project_dir: Path | None = None,
+        active_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        query: dict[str, str] = {}
+        if project_dir is not None:
+            query["project_dir"] = str(project_dir)
+        if active_only:
+            query["active_only"] = "true"
+        qs = f"?{urllib.parse.urlencode(query)}" if query else ""
+        status, raw = http_request(
+            f"{self.base_url}/api/ui/operations{qs}",
+            headers={"X-Wpmmcc-Ui-Token": self.ui_token},
+            timeout=5.0,
+        )
+        if status != 200:
+            raise RuntimeError(f"GET /api/ui/operations failed (HTTP {status}): {raw!r}")
+        payload = json.loads(raw.decode("utf-8"))
+        if isinstance(payload, list):
+            return list(payload)
+        return list(payload.get("operations", []))
+
+    def restart_owner(self, safe_mode: bool = False) -> dict[str, Any]:
+        status, raw = http_request(
+            f"{self.base_url}/api/ui/owner/restart",
+            method="POST",
+            json_body={"safe_mode": safe_mode},
+            headers={"X-Wpmmcc-Ui-Token": self.ui_token},
+            timeout=20.0,
+        )
+        if status != 200:
+            raise RuntimeError(f"POST /api/ui/owner/restart failed (HTTP {status}): {raw!r}")
+        return json.loads(raw.decode("utf-8"))
+
+    def export_fallback_diagnostics(self) -> dict[str, Any]:
+        status, raw = http_request(
+            f"{self.base_url}/api/ui/fallback-diagnostics",
+            method="POST",
+            headers={"X-Wpmmcc-Ui-Token": self.ui_token},
+            timeout=15.0,
+        )
+        if status != 200:
+            raise RuntimeError(f"POST /api/ui/fallback-diagnostics failed (HTTP {status}): {raw!r}")
+        return json.loads(raw.decode("utf-8"))
 
     def dispatch_human_ui(self, project_dir: Path, request_obj: dict[str, Any]) -> dict[str, Any]:
         status, raw = http_request(
@@ -500,6 +578,7 @@ class McpFullE2eRunner:
         keep_temp: bool = False,
         profile_name: str | None = None,
         home_dir: Path | None = None,
+        release_desktop_bin: Path | None = None,
     ) -> None:
         target_dir = target_dir.resolve()
         self.target_dir = target_dir
@@ -507,6 +586,9 @@ class McpFullE2eRunner:
         self.cli_bin = target_dir / "wpmmcc-dev"
         self.mcp_bin = target_dir / "wpmmcc-dev-mcp"
         self.desktop_bin = target_dir / "wpmmcc-desktop"
+        self.release_desktop_bin = (
+            release_desktop_bin.expanduser().resolve() if release_desktop_bin is not None else None
+        )
         self.tmp_root = Path(tempfile.mkdtemp(prefix="wpmmcc-mcp-full-e2e-")).resolve()
         self.profile_name = (
             profile_name.strip()
@@ -522,6 +604,7 @@ class McpFullE2eRunner:
         self.isolated_home.mkdir(parents=True, exist_ok=True)
         self.profile_dir = self.isolated_home / f".wpmmcc-dev-{self.profile_name}"
         self.project_dir = self.tmp_root / "workspace-demo"
+        self.project_b_dir = self.tmp_root / "workspace-control"
         self.desktop_daemon: DesktopUiBridgeDaemon | None = None
         self.owner_daemon: OwnerCliDaemon | None = None
         self.mcp: McpStdioClient | None = None
@@ -610,6 +693,72 @@ class McpFullE2eRunner:
         if self.owner_daemon is not None:
             return self.owner_daemon.get_events()
         return []
+
+    def list_operations(
+        self,
+        project_dir: Path | None = None,
+        active_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        if self.desktop_daemon is not None:
+            return self.desktop_daemon.list_operations(project_dir=project_dir, active_only=active_only)
+        if self.owner_daemon is not None:
+            return self.owner_daemon.list_operations(project_dir=project_dir, active_only=active_only)
+        return []
+
+    def read_daemon_info(self) -> dict[str, Any]:
+        daemon_file = self.profile_dir / "daemon.json"
+        self.assert_true(daemon_file.is_file(), f"daemon.json missing at {daemon_file}")
+        return json.loads(daemon_file.read_text(encoding="utf-8"))
+
+    @staticmethod
+    def wait_pid_gone(pid: int, timeout: float = 10.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+            time.sleep(0.05)
+        return False
+
+    def terminate_profile_owner(self) -> None:
+        daemon_file = self.profile_dir / "daemon.json"
+        if not daemon_file.is_file():
+            return
+        try:
+            info = json.loads(daemon_file.read_text(encoding="utf-8"))
+            pid = int(info.get("pid") or 0)
+        except Exception:
+            return
+        if pid > 0:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                return
+            if not self.wait_pid_gone(pid, timeout=10.0):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                self.wait_pid_gone(pid, timeout=5.0)
+
+    def restart_owner_clean(self) -> dict[str, Any]:
+        if self.desktop_daemon is not None:
+            self.desktop_daemon.restart_owner(safe_mode=False)
+            return self.read_daemon_info()
+        if self.owner_daemon is not None:
+            self.owner_daemon.stop()
+            self.owner_daemon.start()
+            return self.read_daemon_info()
+        raise RuntimeError("No active daemon manager to restart owner")
+
+    @staticmethod
+    def hash_file_or_missing(path: Path) -> str:
+        if not path.is_file():
+            return "<missing>"
+        return hashlib.sha256(path.read_bytes()).hexdigest()
 
     def configure_ephemeral_web_service(self) -> int:
         web_port = reserve_loopback_port()
@@ -1122,7 +1271,13 @@ class McpFullE2eRunner:
                             "default": "default",
                         }
                     ],
-                }
+                },
+                {
+                    "id": "e2e_slow",
+                    "label": "E2E Cancellable Slow Target",
+                    "command": "python3 -c \"import time; time.sleep(30)\"",
+                    "inputs": [],
+                },
             ],
         }
         # Official templates ship run.json; asset.upsert requires expected_sha256 to overwrite.
@@ -1154,6 +1309,163 @@ class McpFullE2eRunner:
             f"CLI test run on synced run_manifest failed: {test_run_env}",
         )
         self.pass_check("MCP `sync_project_assets` (requirement/doc/knowledge/run_manifest) + CLI `test run`")
+
+        # 10b. B02/J19: Cross-surface real slow task cancellation (CLI runs -> UI/Owner tracks -> MCP cancels)
+        # + second-project isolation (MCP jailed to project A cannot query project B's operation)
+        slow_cli_cmd = [
+            str(self.cli_bin),
+            "--json",
+            "--profile",
+            self.profile_name,
+            "--project-dir",
+            str(self.project_dir),
+            "test",
+            "run",
+            "--target",
+            "e2e_slow",
+        ]
+        slow_proc = subprocess.Popen(
+            slow_cli_cmd,
+            env=build_isolated_env(self.isolated_home),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        slow_op_id = ""
+        try:
+            op_deadline = time.monotonic() + 10.0
+            while time.monotonic() < op_deadline:
+                if slow_proc.poll() is not None:
+                    out_s, err_s = slow_proc.communicate(timeout=2)
+                    raise AssertionError(
+                        f"Slow CLI test run exited unexpectedly early (rc={slow_proc.returncode}): "
+                        f"stdout={out_s!r} stderr={err_s!r}"
+                    )
+                active_ops = self.list_operations(project_dir=self.project_dir, active_only=True)
+                match = next(
+                    (
+                        op
+                        for op in active_ops
+                        if op.get("command_id") == "test.run"
+                        and op.get("state") in ("queued", "running")
+                    ),
+                    None,
+                )
+                if match and match.get("operation_id"):
+                    slow_op_id = str(match["operation_id"])
+                    break
+                time.sleep(0.1)
+            self.assert_true(
+                bool(slow_op_id),
+                f"Did not observe active test.run operation for e2e_slow within 10s",
+            )
+
+            cancel_env = self.mcp.call_tool(
+                "manage_operation",
+                {"action": "cancel", "operation_id": slow_op_id},
+            )
+            self.assert_true(
+                cancel_env.get("ok") is True
+                and (cancel_env.get("data") or {}).get("operation", {}).get("state") == "cancelled",
+                f"MCP manage_operation(cancel) failed for {slow_op_id}: {cancel_env}",
+            )
+
+            try:
+                slow_stdout, slow_stderr = slow_proc.communicate(timeout=10.0)
+            except subprocess.TimeoutExpired:
+                slow_proc.kill()
+                slow_proc.communicate(timeout=5.0)
+                raise AssertionError(
+                    f"Cancelled slow CLI test.run ({slow_op_id}) did not terminate within 10s"
+                )
+            self.assert_true(
+                slow_proc.returncode != 0,
+                f"Cancelled slow CLI test.run unexpectedly succeeded (rc=0): stdout={slow_stdout!r} stderr={slow_stderr!r}",
+            )
+
+            get_cancelled = self.mcp.call_tool(
+                "manage_operation",
+                {"action": "get", "operation_id": slow_op_id},
+            )
+            self.assert_true(
+                get_cancelled.get("ok") is True
+                and (get_cancelled.get("data") or {}).get("operation", {}).get("state") == "cancelled",
+                f"Expected manage_operation(get) == cancelled for {slow_op_id}: {get_cancelled}",
+            )
+
+            saw_cancel_evt = False
+            cancel_evt_deadline = time.monotonic() + 4.0
+            while time.monotonic() < cancel_evt_deadline:
+                for ev in self.get_daemon_events():
+                    if (
+                        isinstance(ev, dict)
+                        and ev.get("event") == "operation.cancelled"
+                        and ev.get("execution_id") == slow_op_id
+                    ):
+                        saw_cancel_evt = True
+                        break
+                if saw_cancel_evt:
+                    break
+                time.sleep(0.1)
+            self.assert_true(
+                saw_cancel_evt,
+                f"Live daemon events missing operation.cancelled for {slow_op_id}",
+            )
+        finally:
+            if slow_proc.poll() is None:
+                slow_proc.kill()
+                slow_proc.wait(timeout=5)
+
+        # Second project under the same Owner/profile: verify cross-project isolation in MCP jail
+        self.project_b_dir.mkdir(parents=True, exist_ok=True)
+        rc_b_init, b_init_env, _ = self.run_cli(
+            [
+                "init",
+                "--dir",
+                str(self.project_b_dir),
+                "--name",
+                "B02 Control Project",
+                "--project-type",
+                "web",
+                "--no-compose",
+            ],
+            project_dir=self.project_b_dir,
+        )
+        self.assert_true(
+            rc_b_init == 0 and b_init_env is not None and b_init_env.get("ok") is True,
+            f"Second project init failed: {b_init_env}",
+        )
+        rc_b_card, b_card_env, _ = self.run_cli(
+            ["board", "upsert", "--title", "Control Project Card"],
+            project_dir=self.project_b_dir,
+        )
+        self.assert_true(
+            rc_b_card == 0 and b_card_env is not None and b_card_env.get("ok") is True,
+            f"Second project board upsert failed: {b_card_env}",
+        )
+        proj_b_ops = self.list_operations(project_dir=self.project_b_dir, active_only=False)
+        proj_b_op = next(
+            (op for op in proj_b_ops if op.get("command_id") == "board.upsert" and op.get("operation_id")),
+            None,
+        )
+        self.assert_true(
+            proj_b_op is not None,
+            f"Could not locate board.upsert operation for second project: {proj_b_ops}",
+        )
+        assert proj_b_op is not None
+        cross_proj_op = self.mcp.call_tool(
+            "manage_operation",
+            {"action": "get", "operation_id": str(proj_b_op["operation_id"])},
+        )
+        self.assert_true(
+            cross_proj_op.get("ok") is False
+            and (cross_proj_op.get("error") or {}).get("code") == "AUTH_SCOPE_VIOLATION",
+            f"MCP must reject cross-project manage_operation with AUTH_SCOPE_VIOLATION, got: {cross_proj_op}",
+        )
+        self.pass_check(
+            f"Cross-surface slow `test.run` cancellation ({slow_op_id}) + two-project MCP jail isolation"
+        )
 
         # 11. Tool #8: manage_issues (CLI create -> MCP list/create/resolve -> L3 reopen -> MCP resolve -> L3 close)
         rc, iss_create_env, _ = self.run_cli(
@@ -1431,6 +1743,27 @@ class McpFullE2eRunner:
                 f"Release archive missing expected manifests: {rel_members}",
             )
 
+        # B02/J19: Plant synthetic `.env` and synthetic bearer tokens in project & profile logs to prove redaction
+        synthetic_env_secret = f"B02_RAW_ENV_SECRET_{secrets.token_hex(8)}"
+        synthetic_log_token = f"sk-b02SynthDiagToken{secrets.token_hex(8)}"
+        synthetic_prof_token = f"sk-b02ProfDiagToken{secrets.token_hex(8)}"
+        (self.project_dir / ".env").write_text(
+            f"API_KEY={synthetic_env_secret}\n",
+            encoding="utf-8",
+        )
+        proj_log_dir = self.project_dir / ".wpmmcc-dev" / "logs"
+        proj_log_dir.mkdir(parents=True, exist_ok=True)
+        (proj_log_dir / "b02-e2e.log").write_text(
+            f"INFO outbound probe Authorization: Bearer {synthetic_log_token}\n",
+            encoding="utf-8",
+        )
+        prof_log_dir = self.profile_dir / "logs"
+        prof_log_dir.mkdir(parents=True, exist_ok=True)
+        (prof_log_dir / "b02-profile.log").write_text(
+            f"WARN auth header token={synthetic_prof_token}\n",
+            encoding="utf-8",
+        )
+
         diag_archive = self.tmp_root / "diagnostics-e2e.tar.gz"
         rc, diag_env, _ = self.run_cli(
             ["diagnostics", "export", "--output", str(diag_archive)],
@@ -1441,6 +1774,10 @@ class McpFullE2eRunner:
             f"CLI diagnostics export failed: {diag_env}",
         )
         self.assert_true(
+            int((diag_env.get("data") or {}).get("redacted_entries") or 0) >= 1,
+            f"Expected redacted_entries >= 1 in diagnostics export: {diag_env}",
+        )
+        self.assert_true(
             diag_archive.is_file() and diag_archive.stat().st_size > 0,
             f"Diagnostics archive missing or empty: {diag_archive}",
         )
@@ -1449,6 +1786,30 @@ class McpFullE2eRunner:
             self.assert_true(
                 "hardware.json" in diag_members and "profile.json" in diag_members,
                 f"Diagnostics archive missing core entries: {diag_members}",
+            )
+            self.assert_true(
+                not any(".env" in m for m in diag_members),
+                f"Diagnostics archive MUST exclude .env files, got: {diag_members}",
+            )
+            saw_redacted_marker = False
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    continue
+                content = extracted.read().decode("utf-8", errors="replace")
+                self.assert_true(
+                    synthetic_env_secret not in content
+                    and synthetic_log_token not in content
+                    and synthetic_prof_token not in content,
+                    f"Diagnostics member `{member.name}` leaked synthetic secret!",
+                )
+                if "***REDACTED***" in content:
+                    saw_redacted_marker = True
+            self.assert_true(
+                saw_redacted_marker,
+                f"Expected ***REDACTED*** marker in diagnostics archive members: {diag_members}",
             )
 
         migrated_runtimes = self.tmp_root / "migrated-runtimes"
@@ -1503,6 +1864,318 @@ class McpFullE2eRunner:
         )
         self.pass_check(
             f"Live daemon received real-time completion events from `wpmmcc-dev-mcp` ({len(observed_cmds)} distinct)"
+        )
+
+        # 14b. B02/J19: Concurrent single-writer writes across Desktop UI bridge + CLI + MCP
+        daemon_before = self.read_daemon_info()
+        concurrent_titles: list[str] = ["B02 Concurrent CLI Card", "B02 Concurrent MCP Card"]
+        if self.desktop_daemon is not None:
+            concurrent_titles.append("B02 Concurrent UI Card")
+
+        def _write_cli() -> dict[str, Any]:
+            rc_c, env_c, _ = self.run_cli(
+                ["board", "upsert", "--title", "B02 Concurrent CLI Card"],
+                project_dir=self.project_dir,
+            )
+            self.assert_true(
+                rc_c == 0 and env_c is not None and env_c.get("ok") is True,
+                f"Concurrent CLI board upsert failed: {env_c}",
+            )
+            assert env_c is not None
+            return env_c
+
+        def _write_mcp() -> dict[str, Any]:
+            assert self.mcp is not None
+            env_m = self.mcp.call_tool(
+                "update_board_card",
+                {
+                    "action": "upsert",
+                    "title": "B02 Concurrent MCP Card",
+                    "column": "todo",
+                },
+            )
+            self.assert_true(
+                env_m.get("ok") is True,
+                f"Concurrent MCP update_board_card failed: {env_m}",
+            )
+            return env_m
+
+        def _write_ui() -> dict[str, Any]:
+            assert self.desktop_daemon is not None
+            env_u = self.desktop_daemon.dispatch_human_ui(
+                self.project_dir,
+                {
+                    "command": "board_upsert",
+                    "params": {
+                        "card_id": None,
+                        "title": "B02 Concurrent UI Card",
+                        "column": "todo",
+                        "note": None,
+                        "expected_revision": None,
+                        "claimed_by": None,
+                    },
+                },
+            )
+            self.assert_true(
+                env_u.get("ok") is True,
+                f"Concurrent Desktop UI board_upsert failed: {env_u}",
+            )
+            return env_u
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = [pool.submit(_write_cli), pool.submit(_write_mcp)]
+            if self.desktop_daemon is not None:
+                futs.append(pool.submit(_write_ui))
+            for fut in futs:
+                fut.result(timeout=30.0)
+
+        daemon_after = self.read_daemon_info()
+        self.assert_true(
+            daemon_after.get("instance_id") == daemon_before.get("instance_id")
+            and daemon_after.get("pid") == daemon_before.get("pid"),
+            f"Owner identity changed during concurrent writes: before={daemon_before} after={daemon_after}",
+        )
+        rc_bl, bl_env, _ = self.run_cli(["board", "list"], project_dir=self.project_dir)
+        self.assert_true(rc_bl == 0 and bl_env is not None and bl_env.get("ok") is True, f"board list failed: {bl_env}")
+        card_titles = {c.get("title") for c in (bl_env.get("data") or {}).get("cards", [])}
+        for title in concurrent_titles:
+            self.assert_true(title in card_titles, f"Missing concurrent card `{title}` in {card_titles}")
+        surface_label = "Desktop/CLI/MCP" if self.desktop_daemon is not None else "CLI/MCP"
+        self.pass_check(
+            f"Concurrent {surface_label} single-writer writes kept Owner `{daemon_after['instance_id']}` (pid={daemon_after['pid']})"
+        )
+
+        # 14c. B02/J19: Simulation mode enable -> Owner restart readback -> explicit reset -> Owner restart readback
+        sim_mock_url = "http://127.0.0.1:18999"
+        rc_s1, s1_env, _ = self.run_cli(
+            ["simulation-mode", "set", "--enabled", "--mock-service-url", sim_mock_url],
+        )
+        self.assert_true(
+            rc_s1 == 0
+            and s1_env is not None
+            and s1_env.get("ok") is True
+            and (s1_env.get("data") or {}).get("enabled") is True
+            and (s1_env.get("data") or {}).get("mock_service_url") == sim_mock_url,
+            f"simulation-mode enable failed: {s1_env}",
+        )
+        inst_before_sim_restart = self.read_daemon_info().get("instance_id")
+        inst_after_sim_on = self.restart_owner_clean().get("instance_id")
+        self.assert_true(
+            inst_after_sim_on != inst_before_sim_restart,
+            f"Owner did not restart for simulation-mode readback ({inst_before_sim_restart})",
+        )
+        rc_g1, g1_env, _ = self.run_cli(["simulation-mode", "get"])
+        self.assert_true(
+            rc_g1 == 0
+            and g1_env is not None
+            and g1_env.get("ok") is True
+            and (g1_env.get("data") or {}).get("enabled") is True
+            and (g1_env.get("data") or {}).get("mock_service_url") == sim_mock_url,
+            f"simulation-mode enabled state did not persist across restart: {g1_env}",
+        )
+        rc_s2, s2_env, _ = self.run_cli(["simulation-mode", "set"])
+        self.assert_true(
+            rc_s2 == 0
+            and s2_env is not None
+            and s2_env.get("ok") is True
+            and (s2_env.get("data") or {}).get("enabled") is False,
+            f"simulation-mode explicit reset failed: {s2_env}",
+        )
+        inst_after_sim_off = self.restart_owner_clean().get("instance_id")
+        self.assert_true(
+            inst_after_sim_off != inst_after_sim_on,
+            f"Owner did not restart for simulation-mode reset readback ({inst_after_sim_on})",
+        )
+        rc_g2, g2_env, _ = self.run_cli(["simulation-mode", "get"])
+        self.assert_true(
+            rc_g2 == 0
+            and g2_env is not None
+            and g2_env.get("ok") is True
+            and (g2_env.get("data") or {}).get("enabled") is False,
+            f"simulation-mode disabled reset did not persist across restart: {g2_env}",
+        )
+        self.pass_check("Simulation mode enable + explicit reset persisted cleanly across two Owner restarts")
+
+        # 14d. B02/J19/Handoff(J19->J01): Owner unavailable (lock held + dead health) rejects writes on ALL surfaces with ZERO bypass
+        self.terminate_profile_owner()
+        blocker_env = build_isolated_env(self.isolated_home)
+        blocker_proc = subprocess.Popen(
+            [str(self.cli_bin), "__owner", "--profile", self.profile_name],
+            env=blocker_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        assert blocker_proc.stderr is not None
+        threading.Thread(target=lambda s=blocker_proc.stderr: s.read(), daemon=True).start()
+        daemon_file = self.profile_dir / "daemon.json"
+        try:
+            b_deadline = time.monotonic() + 10.0
+            blocker_ready = False
+            while time.monotonic() < b_deadline:
+                if blocker_proc.poll() is not None:
+                    raise RuntimeError(f"Blocker __owner exited early (rc={blocker_proc.returncode})")
+                if daemon_file.is_file():
+                    try:
+                        b_info = json.loads(daemon_file.read_text(encoding="utf-8"))
+                        addr = str(b_info.get("listen_addr", "")).strip()
+                        if addr:
+                            st, _ = http_request(f"http://{addr}/health", timeout=1.0)
+                            if st == 200:
+                                blocker_ready = True
+                                break
+                    except Exception:
+                        pass
+                time.sleep(0.1)
+            self.assert_true(blocker_ready, "Timed out waiting for blocker __owner to acquire owner.lock")
+            time.sleep(0.25)
+
+            # Tamper daemon.json to a closed loopback port while blocker_proc remains alive holding owner.lock
+            tampered_info = json.loads(daemon_file.read_text(encoding="utf-8"))
+            dead_port = reserve_loopback_port()
+            tampered_info["listen_addr"] = f"127.0.0.1:{dead_port}"
+            daemon_file.write_text(json.dumps(tampered_info), encoding="utf-8")
+
+            # Plant synthetic secret in desktop shell log for fallback diagnostics redaction check
+            fallback_secret = f"sk-b02FallbackShell{secrets.token_hex(8)}"
+            (self.profile_dir / "logs").mkdir(parents=True, exist_ok=True)
+            with (self.profile_dir / "logs" / "desktop-shell.log").open("a", encoding="utf-8") as fh:
+                fh.write(f"ERROR synthetic test Authorization: Bearer {fallback_secret}\n")
+
+            watched_files = [
+                self.project_dir / "web" / "index.html",
+                self.project_dir / "wpmmcc.json",
+                self.profile_dir / "control.sqlite",
+                self.profile_dir / "control.sqlite-wal",
+                self.profile_dir / "index.sqlite",
+                self.profile_dir / "index.sqlite-wal",
+            ]
+            wpmmcc_meta_dir = self.project_dir / ".wpmmcc-dev"
+            if wpmmcc_meta_dir.is_dir():
+                for meta_file in sorted(wpmmcc_meta_dir.rglob("*")):
+                    if meta_file.is_file():
+                        watched_files.append(meta_file)
+            before_hashes = {p: self.hash_file_or_missing(p) for p in watched_files}
+
+            # 1) CLI write MUST fail closed with OWNER_UNAVAILABLE
+            rc_fail_cli, fail_cli_env, _ = self.run_cli(
+                ["board", "upsert", "--title", "B02_FORBIDDEN_WRITE_CLI"],
+                project_dir=self.project_dir,
+            )
+            self.assert_true(
+                rc_fail_cli != 0
+                and fail_cli_env is not None
+                and fail_cli_env.get("ok") is False
+                and (fail_cli_env.get("error") or {}).get("code") == "OWNER_UNAVAILABLE",
+                f"CLI write while Owner unavailable MUST fail with OWNER_UNAVAILABLE, got rc={rc_fail_cli} env={fail_cli_env}",
+            )
+
+            # 2) MCP write MUST fail closed with OWNER_UNAVAILABLE
+            fail_mcp_env = self.mcp.call_tool(
+                "update_board_card",
+                {
+                    "action": "upsert",
+                    "title": "B02_FORBIDDEN_WRITE_MCP",
+                    "column": "todo",
+                },
+            )
+            self.assert_true(
+                fail_mcp_env.get("ok") is False
+                and (fail_mcp_env.get("error") or {}).get("code") == "OWNER_UNAVAILABLE",
+                f"MCP write while Owner unavailable MUST fail with OWNER_UNAVAILABLE, got: {fail_mcp_env}",
+            )
+
+            # 3) Desktop UI bridge write MUST fail closed with OWNER_UNAVAILABLE + fallback diagnostics still works & redacts
+            if self.desktop_daemon is not None:
+                fail_ui_env = self.desktop_daemon.dispatch_human_ui(
+                    self.project_dir,
+                    {
+                        "command": "board_upsert",
+                        "params": {
+                            "card_id": None,
+                            "title": "B02_FORBIDDEN_WRITE_UI",
+                            "column": "todo",
+                            "note": None,
+                            "expected_revision": None,
+                            "claimed_by": None,
+                        },
+                    },
+                )
+                self.assert_true(
+                    fail_ui_env.get("ok") is False
+                    and (fail_ui_env.get("error") or {}).get("code") == "OWNER_UNAVAILABLE",
+                    f"Desktop UI write while Owner unavailable MUST fail with OWNER_UNAVAILABLE, got: {fail_ui_env}",
+                )
+                fb_resp = self.desktop_daemon.export_fallback_diagnostics()
+                fb_path = Path(str(fb_resp.get("path") or ""))
+                self.assert_true(
+                    fb_resp.get("ok") is True and fb_path.is_file(),
+                    f"Desktop fallback diagnostics failed while Owner unavailable: {fb_resp}",
+                )
+                fb_text = fb_path.read_text(encoding="utf-8")
+                self.assert_true(
+                    fallback_secret not in fb_text,
+                    "Fallback diagnostics leaked synthetic shell log secret!",
+                )
+                fb_json = json.loads(fb_text)
+                self.assert_true(
+                    fb_json.get("mode") == "fallback_shell_diagnostics",
+                    f"Unexpected fallback diagnostics payload: {fb_json.get('mode')}",
+                )
+
+            after_hashes = {p: self.hash_file_or_missing(p) for p in watched_files}
+            self.assert_true(
+                after_hashes == before_hashes,
+                f"Bypass write detected while Owner unavailable! before={before_hashes} after={after_hashes}",
+            )
+        finally:
+            if blocker_proc.poll() is None:
+                blocker_proc.terminate()
+                try:
+                    blocker_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    blocker_proc.kill()
+                    blocker_proc.wait(timeout=5)
+            try:
+                daemon_file.unlink()
+            except FileNotFoundError:
+                pass
+
+        # Clean recovery after Owner fault is cleared: verify none of the forbidden writes landed, committed cards intact
+        self.restart_owner_clean()
+        rc_rec, rec_env, _ = self.run_cli(["board", "list"], project_dir=self.project_dir)
+        self.assert_true(
+            rc_rec == 0 and rec_env is not None and rec_env.get("ok") is True,
+            f"Board readback after Owner fault recovery failed: {rec_env}",
+        )
+        recovered_titles = {c.get("title") for c in (rec_env.get("data") or {}).get("cards", [])}
+        for forbidden in (
+            "B02_FORBIDDEN_WRITE_CLI",
+            "B02_FORBIDDEN_WRITE_MCP",
+            "B02_FORBIDDEN_WRITE_UI",
+        ):
+            self.assert_true(
+                forbidden not in recovered_titles,
+                f"Forbidden bypass write `{forbidden}` found after recovery: {recovered_titles}",
+            )
+        for expected in concurrent_titles:
+            self.assert_true(
+                expected in recovered_titles,
+                f"Previously committed card `{expected}` lost after Owner recovery: {recovered_titles}",
+            )
+        rc_b_check, b_check_env, _ = self.run_cli(["board", "list"], project_dir=self.project_b_dir)
+        self.assert_true(
+            rc_b_check == 0
+            and b_check_env is not None
+            and b_check_env.get("ok") is True
+            and any(
+                c.get("title") == "Control Project Card"
+                for c in (b_check_env.get("data") or {}).get("cards", [])
+            ),
+            f"Second control project board card changed or missing after fault recovery: {b_check_env}",
+        )
+        self.pass_check(
+            f"Owner unavailable (lock held + dead health) rejected {surface_label} writes with ZERO bypass & recovered cleanly"
         )
 
         # Close MCP server cleanly before purging its cwd project directory
@@ -1566,6 +2239,40 @@ class McpFullE2eRunner:
         )
         self.pass_check("L3 CLI `projects delete` (keep files) -> `projects reindex` -> `projects delete --purge-files`")
 
+        # 16. Optional B02/J19: Release desktop binary MUST reject test-only flags (--ui-e2e, --ui-bridge)
+        if self.release_desktop_bin is not None:
+            self.assert_true(
+                self.release_desktop_bin.is_file(),
+                f"Release desktop binary not found: {self.release_desktop_bin}",
+            )
+            probe_report = self.tmp_root / "release-must-not-write.json"
+            for flag_args, expected_feature in (
+                (["--ui-e2e", str(probe_report)], "ui-e2e"),
+                (["--ui-e2e"], "ui-e2e"),
+                (["--ui-bridge", "127.0.0.1:0"], "ui-bridge"),
+                (["--ui-bridge"], "ui-bridge"),
+            ):
+                rel_proc = subprocess.run(
+                    [str(self.release_desktop_bin), "--profile", self.profile_name, *flag_args],
+                    env=build_isolated_env(self.isolated_home),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assert_true(
+                    rel_proc.returncode == 2 and expected_feature in rel_proc.stderr,
+                    f"Release binary MUST reject {flag_args} with rc=2 and `{expected_feature}` error, "
+                    f"got rc={rel_proc.returncode} stderr={rel_proc.stderr!r}",
+                )
+            self.assert_true(
+                not probe_report.exists(),
+                f"Release binary unexpectedly created e2e report at {probe_report}",
+            )
+            self.pass_check(
+                "Release desktop binary refused `--ui-e2e` and `--ui-bridge` (valued & bare) with exit code 2"
+            )
+
     def cleanup(self) -> None:
         if self.mcp is not None:
             self.mcp.stop()
@@ -1626,6 +2333,12 @@ def main() -> int:
         action="store_true",
         help="Preserve temporary workspace directory after run for debugging.",
     )
+    parser.add_argument(
+        "--release-desktop-bin",
+        type=Path,
+        default=None,
+        help="Optional default-feature release wpmmcc-desktop binary to verify test-only flag refusal.",
+    )
     args = parser.parse_args()
 
     runner = McpFullE2eRunner(
@@ -1633,6 +2346,7 @@ def main() -> int:
         keep_temp=args.keep_temp,
         profile_name=args.profile,
         home_dir=args.home_dir,
+        release_desktop_bin=args.release_desktop_bin,
     )
     try:
         runner.run()

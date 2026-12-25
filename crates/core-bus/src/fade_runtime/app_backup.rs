@@ -108,11 +108,106 @@ fn new_staging(path: &Path) -> Result<StagingGuard, CommandError> {
     Ok(StagingGuard(path.to_owned()))
 }
 
+fn extract_service_image_from_compose(compose_yaml: &str, service_name: &str) -> Option<String> {
+    let target_svc = service_name.trim();
+    if !target_svc.is_empty() {
+        let mut in_services = false;
+        let mut svc_indent: Option<usize> = None;
+        let mut current_service: Option<String> = None;
+        for raw_line in compose_yaml.lines() {
+            let line = raw_line.split('#').next().unwrap_or("");
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            if indent == 0 {
+                in_services = trimmed == "services:" || trimmed.starts_with("services:");
+                svc_indent = None;
+                current_service = None;
+                continue;
+            }
+            if !in_services {
+                continue;
+            }
+            let effective_svc_indent = *svc_indent.get_or_insert(indent);
+            if indent == effective_svc_indent {
+                current_service = trimmed
+                    .strip_suffix(':')
+                    .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').to_string());
+                continue;
+            }
+            if indent > effective_svc_indent
+                && current_service.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(target_svc))
+                && let Some((k, v)) = trimmed.split_once(':')
+                && k.trim() == "image"
+            {
+                let img = v.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                if !img.is_empty() && !img.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return Some(img.to_string());
+                }
+            }
+        }
+    }
+    wpmmcc_env_providers::extract_compose_images_from_yaml(compose_yaml)
+        .into_iter()
+        .find(|img| !img.trim().is_empty() && !img.chars().any(|c| c.is_whitespace() || c.is_control()))
+}
+
+fn intern_engine_image(raw: &str) -> &'static str {
+    let clean = raw.trim();
+    match clean {
+        "docker.io/library/wordpress:php8.3-apache" => "docker.io/library/wordpress:php8.3-apache",
+        "docker.io/n8nio/n8n:1.72.1" => "docker.io/n8nio/n8n:1.72.1",
+        "docker.io/requarks/wiki:2.5" => "docker.io/requarks/wiki:2.5",
+        "docker.io/louislam/uptime-kuma:1" => "docker.io/louislam/uptime-kuma:1",
+        "docker.io/gitea/gitea:1.22-rootless" => "docker.io/gitea/gitea:1.22-rootless",
+        "docker.io/minio/minio:RELEASE.2024-11-07T00-52-20Z" => {
+            "docker.io/minio/minio:RELEASE.2024-11-07T00-52-20Z"
+        }
+        "docker.io/getmeili/meilisearch:v1.11" => "docker.io/getmeili/meilisearch:v1.11",
+        "docker.io/library/node:20-alpine" => "docker.io/library/node:20-alpine",
+        "docker.io/library/python:3.12-slim" => "docker.io/library/python:3.12-slim",
+        "docker.io/library/caddy:2.8-alpine" => "docker.io/library/caddy:2.8-alpine",
+        "docker.io/library/alpine:3.20" => "docker.io/library/alpine:3.20",
+        other if !other.is_empty() && !other.chars().any(|c| c.is_whitespace() || c.is_control()) => {
+            static DYNAMIC_IMAGES: OnceLock<Mutex<BTreeSet<&'static str>>> = OnceLock::new();
+            let set = DYNAMIC_IMAGES.get_or_init(|| Mutex::new(BTreeSet::new()));
+            if let Ok(mut guard) = set.lock() {
+                if let Some(&existing) = guard.get(other) {
+                    return existing;
+                }
+                if guard.len() < 256 {
+                    let leaked: &'static str = Box::leak(other.to_string().into_boxed_str());
+                    guard.insert(leaked);
+                    return leaked;
+                }
+            }
+            "docker.io/library/alpine:3.20"
+        }
+        _ => "docker.io/library/alpine:3.20",
+    }
+}
+
 pub(super) fn engine_image(runtime: &Runtime) -> &'static str {
-    if runtime.web == "wordpress" {
-        "docker.io/library/wordpress:php8.3-apache"
-    } else {
-        "docker.io/n8nio/n8n:1.72.1"
+    let compose_rel = runtime
+        .spec
+        .compose_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("deploy/docker-compose.yml");
+    let compose_path = runtime.ctx.project_root.join(compose_rel);
+    if let Ok(yaml) = fs::read_to_string(&compose_path)
+        && let Some(img) = extract_service_image_from_compose(&yaml, runtime.web)
+    {
+        return intern_engine_image(&img);
+    }
+    match runtime.web {
+        "wordpress" => "docker.io/library/wordpress:php8.3-apache",
+        "n8n" => "docker.io/n8nio/n8n:1.72.1",
+        "wiki" => "docker.io/requarks/wiki:2.5",
+        _ => "docker.io/library/alpine:3.20",
     }
 }
 
@@ -1113,7 +1208,10 @@ impl CommandBus {
         let extracted = tokio::task::spawn_blocking(move || extract_backup(archive, staging)).await
             .map_err(|e| backup_error(format!("恢复校验任务失败: {e}")))??;
         validate_manifest(&extracted.manifest, &record, workspace_id, source_app)?;
-        let tpl_entry = super::builtin_fade_public_templates()
+        let plat = super::native_platform();
+        let mut known_templates = super::builtin_fade_public_templates();
+        known_templates.extend(self.project_synced_oss_into_fade_templates(&plat));
+        let tpl_entry = known_templates
             .into_iter()
             .find(|t| t.template_id == extracted.manifest.template_id)
             .ok_or_else(|| corrupt_backup("备份引用的官方应用模板未知"))?;
@@ -1129,7 +1227,7 @@ impl CommandBus {
             if migration.is_some() {
                 return Err(corrupt_backup("热迁移要求源版本记录存在"));
             }
-            if extracted.manifest.version != tpl_entry.version {
+            if !tpl_entry.version.trim().is_empty() && extracted.manifest.version != tpl_entry.version {
                 return Err(corrupt_backup("备份版本与官方模板不匹配"));
             }
             // Standalone post-uninstall restore: verify extracted config against bundled official template
@@ -1668,5 +1766,45 @@ mod tests {
         }
         let bad_snap = base.join("bad_snapshot");
         assert!(prepare_remote_config_snapshot(&root, &bad_snap, Some(&bad_tar)).is_err());
+    }
+
+    #[test]
+    fn engine_image_resolves_dynamically_from_compose_recipe_for_all_templates() {
+        let wp_yaml = r#"services:
+  mariadb:
+    image: docker.io/library/mariadb:11.4
+  wordpress:
+    image: docker.io/library/wordpress:php8.3-apache
+"#;
+        assert_eq!(
+            extract_service_image_from_compose(wp_yaml, "wordpress").as_deref(),
+            Some("docker.io/library/wordpress:php8.3-apache")
+        );
+
+        let wiki_yaml = r#"services:
+  wiki:
+    image: docker.io/requarks/wiki:2.5
+    ports:
+      - "127.0.0.1:18080:3000"
+"#;
+        assert_eq!(
+            extract_service_image_from_compose(wiki_yaml, "wiki").as_deref(),
+            Some("docker.io/requarks/wiki:2.5")
+        );
+
+        let oss_yaml = r#"services:
+  app:
+    image: docker.io/louislam/uptime-kuma:1
+    ports:
+      - "127.0.0.1:18080:3001"
+"#;
+        assert_eq!(
+            extract_service_image_from_compose(oss_yaml, "app").as_deref(),
+            Some("docker.io/louislam/uptime-kuma:1")
+        );
+        assert_eq!(
+            intern_engine_image("ghcr.io/example/custom-tool:2.1"),
+            "ghcr.io/example/custom-tool:2.1"
+        );
     }
 }

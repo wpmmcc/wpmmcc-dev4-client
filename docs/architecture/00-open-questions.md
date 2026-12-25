@@ -36,7 +36,7 @@
 | **Q22** | 跨 OS 与硬件边界 | 坚持「容器 + 原生」双轨与诚实边界：不支持跨内核场景（如 Win 下编 iOS、macOS 下 Win32 GUI、无 GPU 大模型）**绝不伪装容器支持**；容器继续保障跨平台后端/中间件，端侧明确降级提示 |
 | **Q23** | 安装首检与磁盘分流 *(W6 规划)* | 首次启动检测 `runtimes_dir` 磁盘余量（Win C 盘 `<20 GiB` 先引导搬盘）并新增 `hw.setup_check` 聚合探针（硬件 + Docker 双段 + 加速镜像源 + Agent 扫读）只警告不死锁；见 [17](./17-installer-layout-collab-analysis-and-iteration-plan.md) |
 | **Q24** | 菜单与镜像语义布局 *(W7 规划)* | `MachineView` 重构为 4 子 Tab 明确区分「软件下载加速源」与「能力镜像目录 (`capability-catalog.json`)+本机镜像缓存清理」；`EnvironmentView` 增加项目内智能规则微调入口；见 [17](./17-installer-layout-collab-analysis-and-iteration-plan.md) |
-| **Q25** | 独立合作协同交接 *(W8 规划)* | 针对小白 + 付费会员 `100×5` 独立合作场景，新增 `p2p.env_check` 对齐缺失 Keyring 键名/Docker 镜像与「代码/配置/规范」分组变更阅览 + 看板指派指纹复制；MCP 严守 11 工具 0 L3 不扩展；见 [17](./17-installer-layout-collab-analysis-and-iteration-plan.md) |
+| **Q25** | 独立合作协同交接 *(W8 规划)* | 针对小白 + 付费会员 `100×5` 独立合作场景，新增 `p2p.env_check` 对齐缺失 Keyring 键名/Docker 镜像与「代码/配置/规范」分组变更阅览 + 看板指派指纹复制；MCP 严守 0 L3 红线（当前契约 v2.2 共 20 个 L0–L2 工具，本特性不扩展 MCP 工具）；见 [17](./17-installer-layout-collab-analysis-and-iteration-plan.md) |
 
 ### 产品边界（非编号，同等效力）
 

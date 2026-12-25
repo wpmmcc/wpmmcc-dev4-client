@@ -299,6 +299,35 @@ const CMD_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const CMD_PROBE_POLL: Duration = Duration::from_millis(15);
 const WSL_INSTALL_TIMEOUT: Duration = Duration::from_secs(60);
 
+const LOCAL_DOCKER_OVERRIDE_ENV_KEYS: [&str; 7] = [
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_TLS",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+    "CONTAINER_HOST",
+    "PODMAN_HOST",
+];
+
+fn is_verified_local_docker_host(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    (trimmed.starts_with("unix:///") || trimmed.starts_with("npipe:////./pipe/"))
+        && !trimmed.chars().any(char::is_control)
+}
+
+fn detect_host_ram_mb_and_logical_cpus() -> (u32, u32) {
+    if let Ok(mut sys) = System::new() {
+        sys.refresh_memory();
+        sys.refresh_cpu_all();
+        let logical = sys.cpus().len().max(1) as u32;
+        let total_mb = (sys.total_memory() / (1024 * 1024)) as u32;
+        if total_mb > 0 {
+            return (total_mb, logical);
+        }
+    }
+    (16_384, 8)
+}
+
 /// Collect a non-blocking snapshot of host CPU, RAM, GPUs, disks, proxies, WSL2, and installed engines.
 pub fn collect_hardware_report() -> HardwareReport {
     collect_hardware_report_with_bins(&[])
@@ -450,7 +479,9 @@ pub fn native_os_boundaries(os: &str, arch: &str) -> Vec<String> {
 
 /// Two-stage Docker availability check:
 /// Stage 1 probes CLI + Compose plugin/binary (`extra_bin_dirs`, `WPMMCC_BIN_DIR`, `PATH`).
-/// Stage 2 probes active context/endpoint & live `docker info` (detecting sleeping VMs vs missing daemon).
+/// Stage 2 probes active local endpoint & live `docker info` (honoring verified local `DOCKER_HOST`,
+/// rejecting non-local `tcp://` `DOCKER_HOST`, and stripping unverified `DOCKER_CONTEXT` so
+/// `hw.doctor` matches `env-providers`).
 pub fn probe_docker_engine_status(
     os: &str,
     arch: &str,
@@ -458,6 +489,27 @@ pub fn probe_docker_engine_status(
     cpu_logical_cores: u32,
     wsl2_status: Option<&str>,
     extra_bin_dirs: &[PathBuf],
+) -> DockerEngineStatus {
+    let env_docker_host = env::var("DOCKER_HOST").ok();
+    probe_docker_engine_status_with_docker_host(
+        os,
+        arch,
+        ram_total_mb,
+        cpu_logical_cores,
+        wsl2_status,
+        extra_bin_dirs,
+        env_docker_host.as_deref(),
+    )
+}
+
+fn probe_docker_engine_status_with_docker_host(
+    os: &str,
+    arch: &str,
+    ram_total_mb: u32,
+    cpu_logical_cores: u32,
+    wsl2_status: Option<&str>,
+    extra_bin_dirs: &[PathBuf],
+    docker_host_env: Option<&str>,
 ) -> DockerEngineStatus {
     let recommended_oss_plan = match os {
         "macos" => "colima_lima",
@@ -503,6 +555,14 @@ pub fn probe_docker_engine_status(
         detected_providers.push("docker_ce".to_string());
     }
 
+    let raw_docker_host = docker_host_env.map(str::trim).filter(|s| !s.is_empty());
+    let verified_local_docker_host = raw_docker_host.filter(|h| is_verified_local_docker_host(h));
+    let rejected_remote_docker_host =
+        raw_docker_host.is_some() && verified_local_docker_host.is_none();
+    let docker_set_env: Vec<(&str, &str)> = verified_local_docker_host
+        .map(|h| vec![("DOCKER_HOST", h)])
+        .unwrap_or_default();
+
     let mut compose_available = false;
     let mut compose_path = None;
     let mut compose_version = None;
@@ -512,7 +572,13 @@ pub fn probe_docker_engine_status(
     let mut daemon_reachable = false;
 
     if let Some(ref dbin) = docker_bin {
-        if let Some(raw_ver) = run_bin_with_timeout(dbin, &["compose", "version", "--short"], CMD_PROBE_TIMEOUT) {
+        if let Some(raw_ver) = run_bin_with_timeout_env(
+            dbin,
+            &["compose", "version", "--short"],
+            CMD_PROBE_TIMEOUT,
+            &LOCAL_DOCKER_OVERRIDE_ENV_KEYS,
+            &docker_set_env,
+        ) {
             let v = String::from_utf8_lossy(&raw_ver).trim().to_string();
             if !v.is_empty() {
                 compose_available = true;
@@ -523,36 +589,91 @@ pub fn probe_docker_engine_status(
         if !compose_available && let Some(ref cbin) = compose_standalone {
             compose_available = true;
             compose_path = Some(cbin.to_string_lossy().to_string());
-            compose_version = run_bin_with_timeout(cbin, &["version", "--short"], CMD_PROBE_TIMEOUT)
-                .map(|b| String::from_utf8_lossy(&b).trim().to_string())
-                .filter(|s| !s.is_empty());
+            compose_version = run_bin_with_timeout_env(
+                cbin,
+                &["version", "--short"],
+                CMD_PROBE_TIMEOUT,
+                &LOCAL_DOCKER_OVERRIDE_ENV_KEYS,
+                &docker_set_env,
+            )
+            .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+            .filter(|s| !s.is_empty());
         }
 
-        if let Some(raw_ctx) = run_bin_with_timeout(
-            dbin,
-            &["context", "inspect", "--format", "{{.Name}}|{{.Endpoints.docker.Host}}"],
-            CMD_PROBE_TIMEOUT,
-        ) {
-            let s = String::from_utf8_lossy(&raw_ctx).trim().to_string();
-            if let Some((ctx_name, ep)) = s.split_once('|') {
-                if !ctx_name.trim().is_empty() {
-                    active_context = Some(ctx_name.trim().to_string());
-                }
-                if !ep.trim().is_empty() {
-                    endpoint = Some(ep.trim().to_string());
+        if let Some(local_host) = verified_local_docker_host {
+            // Honor verified local DOCKER_HOST (unix:///... or npipe:////./pipe/...) directly
+            // instead of letting `docker context inspect` report `/var/run/docker.sock`.
+            endpoint = Some(local_host.to_string());
+            if let Some(raw_ctx) = run_bin_with_timeout_env(
+                dbin,
+                &["context", "inspect", "--format", "{{.Name}}"],
+                CMD_PROBE_TIMEOUT,
+                &LOCAL_DOCKER_OVERRIDE_ENV_KEYS,
+                &docker_set_env,
+            ) {
+                let name = String::from_utf8_lossy(&raw_ctx).trim().to_string();
+                if !name.is_empty() {
+                    active_context = Some(name);
                 }
             }
-        }
+            if let Some(raw_info) = run_bin_with_timeout_env(
+                dbin,
+                &["info", "--format", "{{.ServerVersion}}"],
+                CMD_PROBE_TIMEOUT,
+                &LOCAL_DOCKER_OVERRIDE_ENV_KEYS,
+                &docker_set_env,
+            ) {
+                let ver = String::from_utf8_lossy(&raw_info).trim().to_string();
+                if !ver.is_empty() {
+                    daemon_reachable = true;
+                    server_version = Some(ver);
+                }
+            }
+        } else if !rejected_remote_docker_host {
+            // DOCKER_HOST unset: strip unverified DOCKER_CONTEXT and inspect default local context.
+            let mut context_endpoint_rejected = false;
+            if let Some(raw_ctx) = run_bin_with_timeout_env(
+                dbin,
+                &[
+                    "context",
+                    "inspect",
+                    "--format",
+                    "{{.Name}}|{{.Endpoints.docker.Host}}",
+                ],
+                CMD_PROBE_TIMEOUT,
+                &LOCAL_DOCKER_OVERRIDE_ENV_KEYS,
+                &[],
+            ) {
+                let s = String::from_utf8_lossy(&raw_ctx).trim().to_string();
+                if let Some((ctx_name, ep)) = s.split_once('|') {
+                    let ep_trimmed = ep.trim();
+                    if ep_trimmed.is_empty() || is_verified_local_docker_host(ep_trimmed) {
+                        if !ctx_name.trim().is_empty() {
+                            active_context = Some(ctx_name.trim().to_string());
+                        }
+                        if !ep_trimmed.is_empty() {
+                            endpoint = Some(ep_trimmed.to_string());
+                        }
+                    } else {
+                        context_endpoint_rejected = true;
+                    }
+                }
+            }
 
-        if let Some(raw_info) = run_bin_with_timeout(
-            dbin,
-            &["info", "--format", "{{.ServerVersion}}"],
-            CMD_PROBE_TIMEOUT,
-        ) {
-            let ver = String::from_utf8_lossy(&raw_info).trim().to_string();
-            if !ver.is_empty() {
-                daemon_reachable = true;
-                server_version = Some(ver);
+            if !context_endpoint_rejected
+                && let Some(raw_info) = run_bin_with_timeout_env(
+                    dbin,
+                    &["info", "--format", "{{.ServerVersion}}"],
+                    CMD_PROBE_TIMEOUT,
+                    &LOCAL_DOCKER_OVERRIDE_ENV_KEYS,
+                    &[],
+                )
+            {
+                let ver = String::from_utf8_lossy(&raw_info).trim().to_string();
+                if !ver.is_empty() {
+                    daemon_reachable = true;
+                    server_version = Some(ver);
+                }
             }
         }
     } else if let Some(ref cbin) = compose_standalone {
@@ -661,7 +782,15 @@ pub fn assist_docker_engine_with_home(
 ) -> DockerAssistReport {
     let os = env::consts::OS.to_string();
     let arch = env::consts::ARCH.to_string();
-    let probe = probe_docker_engine_status(&os, &arch, 16_384, 8, probe_wsl2_status(&os).as_deref(), extra_bin_dirs);
+    let (host_ram_mb, host_logical_cpus) = detect_host_ram_mb_and_logical_cpus();
+    let probe = probe_docker_engine_status(
+        &os,
+        &arch,
+        host_ram_mb,
+        host_logical_cpus,
+        probe_wsl2_status(&os).as_deref(),
+        extra_bin_dirs,
+    );
     let vm_mem_mb = memory_mb.unwrap_or(probe.recommended_vm_memory_mb).max(2048);
     let vm_mem_gb = vm_mem_mb.div_ceil(1024).max(2);
     let vm_cpus = cpus.unwrap_or(probe.recommended_vm_cpus).clamp(2, 8);
@@ -1649,7 +1778,24 @@ fn run_cmd_capture_with_timeout(
 }
 
 fn run_bin_with_timeout(bin: &Path, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
-    let mut child = Command::new(bin)
+    run_bin_with_timeout_env(bin, args, timeout, &[], &[])
+}
+
+fn run_bin_with_timeout_env(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+    remove_env_keys: &[&str],
+    set_env: &[(&str, &str)],
+) -> Option<Vec<u8>> {
+    let mut cmd = Command::new(bin);
+    for key in remove_env_keys {
+        cmd.env_remove(key);
+    }
+    for (key, val) in set_env {
+        cmd.env(key, val);
+    }
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2152,5 +2298,134 @@ memory: 8
         assert!(new_body.contains("https://docker.1ms.run"));
         assert!(!new_body.contains("https://old.example.com"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn b03_probe_docker_engine_honors_local_docker_host_strips_context_and_rejects_remote() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(is_verified_local_docker_host(
+            "unix:///Users/test/.colima/default/docker.sock"
+        ));
+        assert!(is_verified_local_docker_host(
+            "npipe:////./pipe/docker_engine"
+        ));
+        assert!(!is_verified_local_docker_host("tcp://10.0.0.5:2376"));
+        assert!(!is_verified_local_docker_host("ssh://root@example.com"));
+        assert!(!is_verified_local_docker_host("unix:///tmp/a\nB=1"));
+
+        let dir = env::temp_dir().join(format!(
+            "wpmmcc-hw-docker-host-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("docker-probe.log");
+        let remote_ctx_flag = dir.join("remote-ctx.flag");
+        let docker_bin = dir.join("docker");
+        std::fs::write(
+            &docker_bin,
+            format!(
+                r#"#!/bin/sh
+echo "DH=${{DOCKER_HOST:-UNSET}}|DC=${{DOCKER_CONTEXT:-UNSET}}|ARGS=$*" >> "{log}"
+if [ "$1" = "compose" ] && [ "$2" = "version" ]; then
+  echo "v2.29.7"
+  exit 0
+fi
+if [ "$1" = "context" ] && [ "$2" = "inspect" ]; then
+  if [ "$4" = "{{{{.Name}}}}" ]; then
+    echo "default"
+    exit 0
+  fi
+  if [ -f "{flag}" ]; then
+    echo "remote|tcp://10.0.0.5:2376"
+  else
+    echo "default|unix:///var/run/docker.sock"
+  fi
+  exit 0
+fi
+if [ "$1" = "info" ]; then
+  echo "27.3.1"
+  exit 0
+fi
+exit 0
+"#,
+                log = log_path.display(),
+                flag = remote_ctx_flag.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Verified local DOCKER_HOST (Colima socket) overrides context inspect's /var/run/docker.sock
+        let local_sock = "unix:///Users/test/.colima/default/docker.sock";
+        let local_status = probe_docker_engine_status_with_docker_host(
+            "macos",
+            "aarch64",
+            16_384,
+            8,
+            None,
+            std::slice::from_ref(&dir),
+            Some(local_sock),
+        );
+        assert_eq!(local_status.state, "ready");
+        assert!(local_status.daemon_reachable);
+        assert!(local_status.compose_available);
+        assert_eq!(local_status.endpoint.as_deref(), Some(local_sock));
+        assert_eq!(local_status.server_version.as_deref(), Some("27.3.1"));
+        let local_log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            local_log.contains(&format!("DH={local_sock}|DC=UNSET|ARGS=info")),
+            "local_log={local_log}"
+        );
+
+        // 2. Non-local tcp:// DOCKER_HOST is rejected fail-closed (never probes `docker info`)
+        std::fs::write(&log_path, "").unwrap();
+        let remote_status = probe_docker_engine_status_with_docker_host(
+            "macos",
+            "aarch64",
+            16_384,
+            8,
+            None,
+            std::slice::from_ref(&dir),
+            Some("tcp://10.0.0.5:2376"),
+        );
+        assert!(!remote_status.daemon_reachable);
+        assert_ne!(remote_status.state, "ready");
+        assert_eq!(remote_status.endpoint, None);
+        let remote_log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            !remote_log.contains("ARGS=info"),
+            "must not probe docker info for remote tcp:// DOCKER_HOST: {remote_log}"
+        );
+        assert!(
+            !remote_log.contains("tcp://10.0.0.5:2376"),
+            "must strip remote DOCKER_HOST from child probes: {remote_log}"
+        );
+
+        // 3. Unset DOCKER_HOST when default context points to non-local tcp:// is also rejected
+        std::fs::write(&log_path, "").unwrap();
+        std::fs::write(&remote_ctx_flag, "1").unwrap();
+        let remote_ctx_status = probe_docker_engine_status_with_docker_host(
+            "macos",
+            "aarch64",
+            16_384,
+            8,
+            None,
+            std::slice::from_ref(&dir),
+            None,
+        );
+        assert!(!remote_ctx_status.daemon_reachable);
+        assert_eq!(remote_ctx_status.endpoint, None);
+        let ctx_log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            !ctx_log.contains("ARGS=info"),
+            "must not probe docker info when default context is remote tcp://: {ctx_log}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -36,7 +36,7 @@
 | **2. 付费闭环与商业变现** | **`本地 Mock 与对抗回归已验证`** | **PostgreSQL 16** 全量 `sqlx` 事务 + `pg_advisory_xact_lock`（本地/CI PG 容器已验，≠ 生产 PG）；`0004` 订单级权益批次表；Stripe / 支付宝 / 微信退款链路协议级 Mock 实测通过 | **生产实测已验证**：挂载真实 Stripe / 支付宝 / 微信商户沙箱与生产凭据完成小额实付、官方回调验签及上游原路退款实测 |
 | **3. 官网管理员与运营后台** | **`本地 Mock 与对抗回归已验证`** | 独立 Admin RBAC + TOTP MFA + 不可篡改审计日志；模板下架防作者绕过重传 + 管理员 `unsuspend` 恢复；用户/订单/退款联动与 Track-B Ed25519 签名热更新闭环 | **生产实测已验证**：上线 `admin.wpmmcc.dev` 真实域名、MFA 运维演练、WAF/IP 策略与线上告警联调 |
 | **4. 多环境容器与开发规范** | **`本地 Mock 与对抗回归已验证`** | 6 类 `ProjectProfile` 配方与真入口校验（ISS-10）、`EnvOrchestrator` 启停日志、Worktree 独立端口隔离、软规范看板、`Spec/Decision` 可视面板 | **干净真机已验证**：在 Win11（含 WSL2）/ macOS / Ubuntu 真机实测 Docker Compose/Mise/uv/Caddy 冷启动与释放（`recipe-parser` 保留 `podman-compose` 别名兼容） |
-| **5. 外部 Agent 生态接入** | **`本地 Mock 与对抗回归已验证`** | MCP 严守 **11 个 L0–L2 / 0 L3**（契约 `v2.1`，本地 self-check / e2e 已验，勿再记为「缺工具」）、Desktop UI Bridge L3 审批与防伪造 `--ui-nonce`、`SKILL.md` 自动部署与 Windows 路径展开 | **干净真机已验证**：在真机桌面版 Cursor / Claude Desktop / Codex / Cline 实测 Sidecar 自动落位与 MCP 连接 |
+| **5. 外部 Agent 生态接入** | **`本地 Mock 与对抗回归已验证`** | MCP 严守 **20 个 L0–L2 / 0 L3**（契约 `v2.2`，本地 self-check / e2e 已验，勿再记为「缺工具」）、Desktop UI Bridge L3 审批与防伪造 `--ui-nonce`、`SKILL.md` 自动部署与 Windows 路径展开 | **干净真机已验证**：在真机桌面版 Cursor / Claude Desktop / Codex / Cline 实测 Sidecar 自动落位与 MCP 连接 |
 | **6. 跨端打包与基础设施** | **`本地 Mock 与对抗回归已验证`** | 6 平台 CI 构建脚本、`stage-sidecars.py`、深链、`docker-compose.prod.yml` / Caddy / Prometheus/Grafana / PG 备份脚本；**Portal 桌面下载区**已落地（`DesktopDownloadPanel` + `/releases/manifest.json`，包未签核前诚实 `available: false`，≠「无下载入口」） | **干净真机已验证 + 生产实测已验证**：注入签名/公证冷钥并上架真实安装包；解决 Linux ARM64 glibc 基线；部署 5 个生产域名 + R2/S3 + WAF + 国内 ICP 备案 |
 | **7. P2P 协同与安全合规** | **`本地 Mock 与对抗回归已验证`** | 自研纯 Rust Ed25519 + ChaCha20-Poly1305 E2EE + TCP/UDP/Relay 分片同步、`relay_usage_outbox` 持久化计量与项目命名空间隔离、零 OpenSSL/零 GPL (`cargo deny`)、严格 CORS 白名单与限流 | **生产实测已验证**：公网跨双对称 NAT 多地真实节点 P2P 打洞 / Relay 自动回落、10 Mbps 限速与长稳计量对账试验 |
 
@@ -67,7 +67,7 @@
 | 对标赛道 | 竞品长板 | `wpmmcc-dev` 坚持的定位铁律 | 公测前必须补齐的体验基线 |
 | --- | --- | --- | --- |
 | **本地环境**<br>Mise / ServBay / Podman Desktop | 多服务启停可视化、实时日志与虚拟机引导 | 不造新包管理器，专注 `workspace.toml` 统一编排与硬件小白引导 | 容器 `Prepare/Up/Down/Logs` 面板、`.zip` 解压与 6 类配方差异化 |
-| **AI 规范台**<br>Kiro / Cursor / OpenSpec | Spec→Tasks 可视化交互与上下文聚焦 | 不抢 Agent 饭碗，守住中立规则底座 + **11 个 L0–L2 MCP** 安全防火墙 | 可视 `Spec/Brief` 面板、白话决策收件箱、`SKILL.md` 自动部署 |
+| **AI 规范台**<br>Kiro / Cursor / OpenSpec | Spec→Tasks 可视化交互与上下文聚焦 | 不抢 Agent 饭碗，守住中立规则底座 + **20 个 L0–L2 MCP (`v2.2`)** 安全防火墙 | 可视 `Spec/Brief` 面板、白话决策收件箱、`SKILL.md` 自动部署 |
 | **P2P 协同**<br>Tailscale / Syncthing / Linear | 零配置跨网打洞与丝滑验收流 | 免费端永久免登录 + 本地文件即真相 + E2EE P2P，$15/年不靠存储加价 | 桌面端一键云端项目配对与真实跨网 UDP/Relay 同步闭环 |
 | **交付运维**<br>1Panel / Coolify / Dokploy | 生产部署一键化与监控运维 | 严守本地开发与交付边界，仅做 5 项体检与纯离线交付打包（零服务器连接、零 Webhook 触发） | 统一 L3 二次确认弹窗 + 一键导出与多平台 `DEPLOY.md` 离线导入清晰指引 |
 
@@ -123,5 +123,5 @@
 
 ## 六、2026-12-05 架构与指标基线演进补充（对应 `ARCH-16` / `ARCH-17`）
 
-* **最新基线口径（已同步前文统计）**：当前官方内置模板为 **45 套**（6 类画像，含 `recipe-parser` 对 `"compose"` / `"podman-compose"` 兼容解析）；`MCP_CONTRACT_VERSION = "2.1"` 严格为 **11 个 L0–L2 工具、0 个 L3 工具**；桌面端 `i18n.tsx` 为 ZH/EN 1:1 校验（AST 门禁零硬编码中文）；协议总描述符 **131 条**（含 T06 `template.demo.*`）；容器底座已统一收敛为 **标准 Docker Engine + Docker Compose v2** 配合 35 项《能力镜像目录》与智能容器合成引擎（[16](./architecture/16-unified-docker-and-smart-image-rules.md)）。
+* **最新基线口径（已同步前文统计）**：当前官方内置模板为 **45 套**（6 类画像，含 `recipe-parser` 对 `"compose"` / `"podman-compose"` 兼容解析）；`MCP_CONTRACT_VERSION = "2.2"` 严格为 **20 个 L0–L2 工具、0 个 L3 工具**；桌面端 `i18n.tsx` 为 ZH/EN 1:1 校验（AST 门禁零硬编码中文）；协议总描述符基线同步（见 DOC-05）；容器底座已统一收敛为 **标准 Docker Engine + Docker Compose v2** 配合 35 项《能力镜像目录》与智能容器合成引擎（[16](./architecture/16-unified-docker-and-smart-image-rules.md)）。
 * **W6–W8 代码实施状态（2026-12-05 合入并通过本地单测与构筑验证）**：依据 [17](./architecture/17-installer-layout-collab-analysis-and-iteration-plan.md)，已完成 W6 启动五绿灯自检 (`hw.setup_check`) 与 C 盘 `<20 GiB` 提示、W7 `MachineView` 4-SubTab 隔离 + `container.images.{list,prune}` 悬空层清理 + `EnvironmentView` 拓扑与智能重装配、W8 协同零明文 `p2p.env_check` + 三分组 Diff + 看板 Agent 指纹复制及 `get_project_brief.docker_readiness`；W9 六平台真机实测与生产云基础设施签核继续归入外部发布门槛（`public_beta_verdict = PENDING_DYNAMIC_AND_PROD_GATES`）。
