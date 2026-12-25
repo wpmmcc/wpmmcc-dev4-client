@@ -45,6 +45,13 @@ export interface McpPlatformCatalogItemDto {
   container_image?: string | null;
   auth_kind: string;
   capabilities: string[];
+  category?: string;
+  oauth_authorize_url?: string | null;
+  oauth_token_url?: string | null;
+  oauth_scopes?: string[];
+  oauth_client_id?: string | null;
+  container_env_keys?: string[];
+  status?: string;
 }
 
 interface McpPlatformCatalogListResponseDto {
@@ -83,8 +90,15 @@ import {
   hasUiBridge,
   isTauriRuntime,
   openExternalUrl,
+  subscribeOAuthCallback,
   type IndexedProjectDto,
+  type OAuthCallbackPayload,
 } from "../services/bridge";
+import {
+  CONNECTOR_BUSINESS_CATEGORIES,
+  inferConnectorCategory,
+  type ConnectorBusinessCategoryId,
+} from "../utils/templateTaxonomy";
 import { Badge, Button, Field, Panel, PanelHeader } from "../shell/primitives";
 
 type TypedFadeApplicationDto = FadeApplicationDto & {
@@ -365,6 +379,9 @@ export default function FadeAppsCenterView({
     () => initialMcpPlatforms
   );
   const [mcpRegionFilter, setMcpRegionFilter] = useState<"all" | "cn" | "global">("all");
+  const [mcpCategoryFilter, setMcpCategoryFilter] = useState<"all" | ConnectorBusinessCategoryId>(
+    "all"
+  );
   const [mcpSearch, setMcpSearch] = useState("");
   const [simMode, setSimMode] = useState<SimulationModeState>(
     () => initialSimulationMode ?? { enabled: false, mock_service_url: null }
@@ -386,6 +403,9 @@ export default function FadeAppsCenterView({
   const [connectTargetHost, setConnectTargetHost] = useState("local");
   const [connectOrgConnId, setConnectOrgConnId] = useState("");
   const [connectScope, setConnectScope] = useState<"read_only" | "read_write">("read_only");
+  const [connectOAuthClientId, setConnectOAuthClientId] = useState("");
+  const [connectOAuthAuthorizeUrl, setConnectOAuthAuthorizeUrl] = useState("");
+  const [oauthCallbackNotice, setOAuthCallbackNotice] = useState<string | null>(null);
   const [pkceStart, setPkceStart] = useState<OAuthPkceStartRespDto | null>(null);
   const [pkceCode, setPkceCode] = useState("");
   const [connectModalError, setConnectModalError] = useState<string | null>(null);
@@ -661,6 +681,43 @@ export default function FadeAppsCenterView({
       window.removeEventListener("wpmmcc:simulation-mode-changed", onSimChanged);
     };
   }, [refreshToken, initialSimulationMode]);
+
+  // Listen for Tauri `"wpmmcc-oauth-callback"` deep-link / loopback OAuth PKCE callback
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let unlistenTauri: (() => void) | undefined;
+    const handleCallback = (payload: OAuthCallbackPayload) => {
+      if (payload.error) {
+        setConnectModalError(
+          payload.error_description
+            ? `${payload.error}: ${payload.error_description}`
+            : payload.error
+        );
+        return;
+      }
+      const incomingCode = typeof payload.code === "string" ? payload.code.trim() : "";
+      const incomingState = typeof payload.state === "string" ? payload.state.trim() : "";
+      if (!incomingCode) return;
+      if (pkceStart?.state && incomingState && incomingState !== pkceStart.state) {
+        return;
+      }
+      setPkceCode(incomingCode);
+      setOAuthCallbackNotice(t("dcOAuthCallbackReceivedMsg"));
+      setConnectModalError(null);
+    };
+    const onWindowCallback = (ev: Event) => {
+      const detail = (ev as CustomEvent<OAuthCallbackPayload | undefined>).detail;
+      if (detail) handleCallback(detail);
+    };
+    window.addEventListener("wpmmcc-oauth-callback", onWindowCallback);
+    void subscribeOAuthCallback(handleCallback).then((fn) => {
+      unlistenTauri = fn;
+    });
+    return () => {
+      window.removeEventListener("wpmmcc-oauth-callback", onWindowCallback);
+      if (unlistenTauri) unlistenTauri();
+    };
+  }, [pkceStart?.state, t]);
 
   const selected = catalogTemplates.find((c) => c.entry.template_id === templateId);
   const selectedPrefillMeta = readPrefillTemplateMeta(templateId);
@@ -1382,6 +1439,9 @@ export default function FadeAppsCenterView({
     setConnectTargetHost("local");
     setConnectOrgConnId("");
     setConnectScope("read_only");
+    setConnectOAuthClientId(platform.oauth_client_id ?? "");
+    setConnectOAuthAuthorizeUrl(platform.oauth_authorize_url ?? "");
+    setOAuthCallbackNotice(null);
     setPkceStart(null);
     setPkceCode("");
     setConnectModalError(null);
@@ -1423,9 +1483,27 @@ export default function FadeAppsCenterView({
       }
       const d = (res.data ?? {}) as { pkce_start?: OAuthPkceStartRespDto };
       if (d.pkce_start) {
-        setPkceStart(d.pkce_start);
-        if (d.pkce_start.authorize_url && isTauriRuntime()) {
-          void openExternalUrl(d.pkce_start.authorize_url).catch(() => {});
+        let authUrl = d.pkce_start.authorize_url;
+        if (connectOAuthAuthorizeUrl.trim() || connectOAuthClientId.trim()) {
+          try {
+            const parsed = new URL(connectOAuthAuthorizeUrl.trim() || d.pkce_start.authorize_url);
+            const orig = new URL(d.pkce_start.authorize_url);
+            orig.searchParams.forEach((v, k) => {
+              if (!parsed.searchParams.has(k)) parsed.searchParams.set(k, v);
+            });
+            if (connectOAuthClientId.trim()) {
+              parsed.searchParams.set("client_id", connectOAuthClientId.trim());
+            }
+            authUrl = parsed.toString();
+          } catch {
+            // Keep backend-provided authorize_url if custom URL is incomplete
+          }
+        }
+        const effectiveStart = { ...d.pkce_start, authorize_url: authUrl };
+        setPkceStart(effectiveStart);
+        setOAuthCallbackNotice(null);
+        if (effectiveStart.authorize_url && isTauriRuntime()) {
+          void openExternalUrl(effectiveStart.authorize_url).catch(() => {});
         }
       }
     } finally {
@@ -1554,17 +1632,34 @@ export default function FadeAppsCenterView({
 
   const filteredMcpPlatforms = mcpPlatforms.filter((p) => {
     if (mcpRegionFilter !== "all" && p.region !== mcpRegionFilter) return false;
+    const platCat =
+      p.category && p.category.trim() ? p.category.trim() : inferConnectorCategory(p.platform_id);
+    if (mcpCategoryFilter !== "all" && platCat !== mcpCategoryFilter) return false;
     const kw = mcpSearch.trim().toLowerCase();
     if (!kw) return true;
     return (
       p.platform_id.toLowerCase().includes(kw) ||
       p.display_name.toLowerCase().includes(kw) ||
+      platCat.toLowerCase().includes(kw) ||
       p.capabilities.some((c) => c.toLowerCase().includes(kw))
     );
   });
 
   const cnMcpCount = mcpPlatforms.filter((p) => p.region === "cn").length;
   const globalMcpCount = mcpPlatforms.filter((p) => p.region === "global").length;
+  const categoryCounts = Object.fromEntries(
+    CONNECTOR_BUSINESS_CATEGORIES.map((cat) => [
+      cat.id,
+      mcpPlatforms.filter((p) => {
+        if (mcpRegionFilter !== "all" && p.region !== mcpRegionFilter) return false;
+        const platCat =
+          p.category && p.category.trim()
+            ? p.category.trim()
+            : inferConnectorCategory(p.platform_id);
+        return platCat === cat.id;
+      }).length,
+    ])
+  ) as Record<ConnectorBusinessCategoryId, number>;
 
   const templateOptions =
     catalogTemplates.length > 0
@@ -2125,6 +2220,40 @@ export default function FadeAppsCenterView({
               </div>
             }
           />
+          <div
+            data-testid="dc-category-filter-bar"
+            className="flex flex-wrap items-center gap-1.5 border-b border-ink-100 bg-ink-50/50 px-4 py-2.5 text-xs"
+          >
+            <button
+              type="button"
+              data-testid="dc-cat-filter-all"
+              aria-pressed={mcpCategoryFilter === "all"}
+              onClick={() => setMcpCategoryFilter("all")}
+              className={`rounded-full px-3 py-1 text-[11px] font-medium transition ${
+                mcpCategoryFilter === "all"
+                  ? "bg-ink-900 text-white"
+                  : "border border-ink-200 bg-white text-ink-700 hover:bg-ink-100"
+              }`}
+            >
+              {t("dcCatAll")}
+            </button>
+            {CONNECTOR_BUSINESS_CATEGORIES.map((cat) => (
+              <button
+                key={cat.id}
+                type="button"
+                data-testid={`dc-cat-filter-${cat.id}`}
+                aria-pressed={mcpCategoryFilter === cat.id}
+                onClick={() => setMcpCategoryFilter(cat.id)}
+                className={`rounded-full px-3 py-1 text-[11px] font-medium transition ${
+                  mcpCategoryFilter === cat.id
+                    ? "bg-ink-900 text-white"
+                    : "border border-ink-200 bg-white text-ink-700 hover:bg-ink-100"
+                }`}
+              >
+                {`${t(cat.labelKey)}${categoryCounts[cat.id] > 0 ? ` (${categoryCounts[cat.id]})` : ""}`}
+              </button>
+            ))}
+          </div>
           <div className="grid gap-2.5 px-4 py-4 md:grid-cols-2 lg:grid-cols-3">
             {filteredMcpPlatforms.map((plat) => {
               const isRemoteHttp = plat.transport_priority === "official_remote_http";
@@ -3124,7 +3253,29 @@ export default function FadeAppsCenterView({
                 />
               </Field>
             ) : connectAuthMode === "oauth2_pkce" ? (
-              <div className="space-y-2 rounded-xl border border-ink-200 bg-ink-50 p-3">
+              <div className="space-y-2.5 rounded-xl border border-ink-200 bg-ink-50 p-3">
+                <div className="grid gap-2 md:grid-cols-2">
+                  <Field label={t("dcOAuthClientIdLabel")}>
+                    <input
+                      type="text"
+                      data-testid="dc-connect-oauth-client-id-input"
+                      value={connectOAuthClientId}
+                      onChange={(e) => setConnectOAuthClientId(e.target.value)}
+                      placeholder="cli_xxx / client_id"
+                      className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                    />
+                  </Field>
+                  <Field label={t("dcOAuthAuthorizeUrlLabel")}>
+                    <input
+                      type="url"
+                      data-testid="dc-connect-oauth-authorize-url-input"
+                      value={connectOAuthAuthorizeUrl}
+                      onChange={(e) => setConnectOAuthAuthorizeUrl(e.target.value)}
+                      placeholder="https://provider.example.com/oauth/authorize"
+                      className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                    />
+                  </Field>
+                </div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <Button
                     size="sm"
@@ -3142,6 +3293,15 @@ export default function FadeAppsCenterView({
                     </span>
                   )}
                 </div>
+                {oauthCallbackNotice && (
+                  <div
+                    role="status"
+                    data-testid="dc-connect-oauth-callback-notice"
+                    className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] text-emerald-800"
+                  >
+                    {oauthCallbackNotice}
+                  </div>
+                )}
                 {pkceStart && (
                   <div className="break-all rounded bg-white p-2 font-mono text-[10px] text-ink-600">
                     {pkceStart.authorize_url}

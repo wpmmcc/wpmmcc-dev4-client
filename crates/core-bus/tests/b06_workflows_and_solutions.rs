@@ -1109,6 +1109,9 @@ async fn b06_industry_solution_no_agent_revision_preservation_and_honest_status(
         oss_sha256: oss_sha.clone(),
         skills_sha256: sk_sha.clone(),
         industry_solutions_sha256: Some(sol_sha.clone()),
+        connectors_sha256: None,
+        taxonomy_sha256: None,
+        workflow_templates_sha256: None,
         public_key_b64: pub_b64.clone(),
         signature_b64: String::new(),
     };

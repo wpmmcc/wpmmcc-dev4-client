@@ -26,6 +26,83 @@ use wpmmcc_remote_deploy::ssh::{SshClientSession, shell_single_quote};
 use crate::{CallerContext, CommandBus};
 
 pub const PINNED_GITEA_IMAGE: &str = "gitea/gitea:1.22.6";
+pub const PINNED_LOCAL_GITEA_IMAGE: &str = "gitea/gitea:1.22-rootless";
+
+/// URL-encode a GitLab project path (`owner/repo` -> `owner%2Frepo`, `group/sub/repo` -> `group%2Fsub%2Frepo`).
+pub fn encode_gitlab_project_path(repo_slug: &str) -> String {
+    let mut out = String::with_capacity(repo_slug.len() + 8);
+    for &b in repo_slug.trim().as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Normalize a personal Git API base URL, appending `/api/v4` (GitLab), `/api/v5` (Gitee),
+/// or `/api/v1` (Gitea/Forgejo) when the user configured a bare host URL.
+pub fn normalize_personal_git_api_base(platform: &str, raw_base: &str) -> String {
+    let clean = raw_base.trim().trim_end_matches('/');
+    if clean.is_empty() {
+        return match platform {
+            "github" => "https://api.github.com".to_string(),
+            "gitlab" => "https://gitlab.com/api/v4".to_string(),
+            "gitee" => "https://gitee.com/api/v5".to_string(),
+            _ => "https://gitea.com/api/v1".to_string(),
+        };
+    }
+    let lower = clean.to_ascii_lowercase();
+    let is_loopback = lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]");
+    match platform {
+        "gitlab" if !is_loopback && !lower.ends_with("/api/v4") => format!("{clean}/api/v4"),
+        "gitee" if !is_loopback && !lower.ends_with("/api/v5") => format!("{clean}/api/v5"),
+        "gitea" if !is_loopback && !lower.ends_with("/api/v1") => format!("{clean}/api/v1"),
+        _ => clean.to_string(),
+    }
+}
+
+/// Build the platform-specific personal `repo_list` endpoint URL.
+pub fn build_personal_repo_list_url(platform: &str, api_base: &str) -> String {
+    let base = normalize_personal_git_api_base(platform, api_base);
+    match platform {
+        "gitlab" => format!("{base}/projects?membership=true&per_page=100"),
+        "github" | "gitee" => format!("{base}/user/repos?per_page=100"),
+        _ => format!("{base}/user/repos?limit=100"),
+    }
+}
+
+/// Build the platform-specific personal PR / GitLab MR REST URL.
+pub fn build_personal_pr_url(
+    platform: &str,
+    api_base: &str,
+    repo_slug: &str,
+    action: &str,
+    pr_id: Option<&str>,
+) -> String {
+    let base = normalize_personal_git_api_base(platform, api_base);
+    if platform == "gitlab" {
+        let encoded_slug = encode_gitlab_project_path(repo_slug);
+        let mr_base = format!("{base}/projects/{encoded_slug}/merge_requests");
+        if action == "pr_merge" {
+            let iid = pr_id.unwrap_or("1").trim();
+            format!("{mr_base}/{iid}/merge")
+        } else {
+            mr_base
+        }
+    } else {
+        let pr_base = format!("{base}/repos/{repo_slug}/pulls");
+        if action == "pr_merge" {
+            let num = pr_id.unwrap_or("1").trim();
+            format!("{pr_base}/{num}/merge")
+        } else {
+            pr_base
+        }
+    }
+}
 
 fn git_err(code: ErrorCode, msg: impl Into<String>) -> CommandError {
     CommandError {
@@ -860,9 +937,9 @@ impl CommandBus {
                     "output": out,
                 }))
             }
-            "pr_list" | "pr_create" | "pr_merge" => {
+            "repo_list" => {
                 let sim = self.load_simulation_mode().unwrap_or_default();
-                let api_base = git_entry
+                let raw_api_base = git_entry
                     .map(|g| g.base_url.trim())
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
@@ -873,12 +950,58 @@ impl CommandBus {
                             None
                         }
                     })
-                    .unwrap_or_else(|| match norm_platform {
-                        "github" => "https://api.github.com".into(),
-                        "gitlab" => "https://gitlab.com/api/v4".into(),
-                        "gitee" => "https://gitee.com/api/v5".into(),
-                        _ => "https://gitea.com/api/v1".into(),
-                    });
+                    .unwrap_or_default();
+                let tok = token.ok_or_else(|| {
+                    git_err(
+                        ErrorCode::ValidationFailed,
+                        format!("个人 {norm_platform} 尚未在凭据保险箱配置 PAT Token"),
+                    )
+                })?;
+                let client = build_git_http_client()?;
+                let list_url = build_personal_repo_list_url(norm_platform, &raw_api_base);
+                let mut req_builder = client
+                    .get(&list_url)
+                    .header("User-Agent", "wpmmcc-dev/2.0")
+                    .bearer_auth(&tok);
+                if norm_platform == "gitlab" {
+                    req_builder = req_builder.header("PRIVATE-TOKEN", &tok);
+                } else if norm_platform == "github" {
+                    req_builder = req_builder.header("Accept", "application/vnd.github+json");
+                }
+                let resp = req_builder.send().await.map_err(|e| {
+                    git_err(ErrorCode::EnvUnavailable, format!("请求个人 Git 仓库列表失败: {e}"))
+                })?;
+                let st = resp.status();
+                let val: Value = resp.json().await.unwrap_or_else(|_| json!([]));
+                if !st.is_success() {
+                    return Err(git_err(
+                        ErrorCode::EnvUnavailable,
+                        format!("Git 平台 `{norm_platform}` 仓库列表返回 HTTP {}", st.as_u16()),
+                    ));
+                }
+                Ok(json!({
+                    "ok": true,
+                    "mode": "personal",
+                    "platform": norm_platform,
+                    "action": action,
+                    "endpoint": list_url,
+                    "repos": val,
+                }))
+            }
+            "pr_list" | "pr_create" | "pr_merge" => {
+                let sim = self.load_simulation_mode().unwrap_or_default();
+                let raw_api_base = git_entry
+                    .map(|g| g.base_url.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        if sim.enabled {
+                            sim.mock_service_url.clone()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
                 let tok = token.ok_or_else(|| {
                     git_err(
                         ErrorCode::ValidationFailed,
@@ -892,12 +1015,31 @@ impl CommandBus {
                     .or(req.repo_url.as_deref())
                     .unwrap_or("owner/repo");
                 let repo_slug = validate_personal_repo_slug(repo_slug_raw)?;
-                let endpoint = format!("{}/repos/{repo_slug}/pulls", api_base.trim_end_matches('/'));
+                let apply_auth_headers = |rb: reqwest::RequestBuilder| -> reqwest::RequestBuilder {
+                    let rb = rb.header("User-Agent", "wpmmcc-dev/2.0").bearer_auth(&tok);
+                    if norm_platform == "gitlab" {
+                        rb.header("PRIVATE-TOKEN", &tok)
+                    } else if norm_platform == "github" {
+                        rb.header("Accept", "application/vnd.github+json")
+                    } else {
+                        rb
+                    }
+                };
                 match action {
                     "pr_list" => {
-                        let resp = client.get(&endpoint).bearer_auth(&tok).send().await.map_err(|e| {
-                            git_err(ErrorCode::EnvUnavailable, format!("请求个人 PR 列表失败: {e}"))
-                        })?;
+                        let endpoint = build_personal_pr_url(
+                            norm_platform,
+                            &raw_api_base,
+                            &repo_slug,
+                            action,
+                            None,
+                        );
+                        let resp = apply_auth_headers(client.get(&endpoint))
+                            .send()
+                            .await
+                            .map_err(|e| {
+                                git_err(ErrorCode::EnvUnavailable, format!("请求个人 PR/MR 列表失败: {e}"))
+                            })?;
                         let st = resp.status();
                         let val: Value = resp.json().await.unwrap_or_else(|_| json!([]));
                         if !st.is_success() {
@@ -911,28 +1053,45 @@ impl CommandBus {
                             "mode": "personal",
                             "platform": norm_platform,
                             "action": action,
+                            "endpoint": endpoint,
                             "pull_requests": val,
+                            "merge_requests": val,
                         }))
                     }
                     "pr_create" => {
-                        let resp = client
-                            .post(&endpoint)
-                            .bearer_auth(&tok)
-                            .json(&json!({
+                        let endpoint = build_personal_pr_url(
+                            norm_platform,
+                            &raw_api_base,
+                            &repo_slug,
+                            action,
+                            None,
+                        );
+                        let create_payload = if norm_platform == "gitlab" {
+                            json!({
+                                "title": req.pr_title.clone().unwrap_or_else(|| "Automated MR".into()),
+                                "description": req.pr_description.clone().unwrap_or_default(),
+                                "source_branch": req.branch.clone().unwrap_or_else(|| "feature".into()),
+                                "target_branch": req.target_branch.clone().unwrap_or_else(|| "main".into()),
+                            })
+                        } else {
+                            json!({
                                 "title": req.pr_title.clone().unwrap_or_else(|| "Automated PR".into()),
                                 "body": req.pr_description.clone().unwrap_or_default(),
                                 "head": req.branch.clone().unwrap_or_else(|| "feature".into()),
                                 "base": req.target_branch.clone().unwrap_or_else(|| "main".into()),
-                            }))
+                            })
+                        };
+                        let resp = apply_auth_headers(client.post(&endpoint))
+                            .json(&create_payload)
                             .send()
                             .await
-                            .map_err(|e| git_err(ErrorCode::EnvUnavailable, format!("创建 PR 失败: {e}")))?;
+                            .map_err(|e| git_err(ErrorCode::EnvUnavailable, format!("创建 PR/MR 失败: {e}")))?;
                         let st = resp.status();
                         let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
                         if !st.is_success() {
                             return Err(git_err(
                                 ErrorCode::EnvUnavailable,
-                                format!("创建 PR 返回 HTTP {}", st.as_u16()),
+                                format!("创建 PR/MR 返回 HTTP {}", st.as_u16()),
                             ));
                         }
                         Ok(json!({
@@ -940,26 +1099,37 @@ impl CommandBus {
                             "mode": "personal",
                             "platform": norm_platform,
                             "action": action,
+                            "endpoint": endpoint,
                             "pull_request": val,
+                            "merge_request": val,
                         }))
                     }
                     _ => {
                         let pr_id_raw = req.pr_id.as_deref().unwrap_or("1").trim();
                         let pr_id = validate_git_url_id("pr_id", pr_id_raw)?;
-                        let merge_url = format!("{endpoint}/{pr_id}/merge");
-                        let resp = client
-                            .put(&merge_url)
-                            .bearer_auth(&tok)
-                            .json(&json!({ "merge_method": "merge" }))
+                        let merge_url = build_personal_pr_url(
+                            norm_platform,
+                            &raw_api_base,
+                            &repo_slug,
+                            "pr_merge",
+                            Some(&pr_id),
+                        );
+                        let merge_body = if norm_platform == "gitlab" {
+                            json!({ "squash": req.merge_method.as_deref() == Some("squash") })
+                        } else {
+                            json!({ "merge_method": req.merge_method.as_deref().unwrap_or("merge") })
+                        };
+                        let resp = apply_auth_headers(client.put(&merge_url))
+                            .json(&merge_body)
                             .send()
                             .await
-                            .map_err(|e| git_err(ErrorCode::EnvUnavailable, format!("合并 PR 失败: {e}")))?;
+                            .map_err(|e| git_err(ErrorCode::EnvUnavailable, format!("合并 PR/MR 失败: {e}")))?;
                         let st = resp.status();
                         let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
                         if !st.is_success() {
                             return Err(git_err(
                                 ErrorCode::EnvUnavailable,
-                                format!("合并 PR 返回 HTTP {}", st.as_u16()),
+                                format!("合并 PR/MR 返回 HTTP {}", st.as_u16()),
                             ));
                         }
                         Ok(json!({
@@ -967,12 +1137,16 @@ impl CommandBus {
                             "mode": "personal",
                             "platform": norm_platform,
                             "action": action,
+                            "endpoint": merge_url,
                             "merge_result": val,
                         }))
                     }
                 }
             }
-            _ => unreachable!(),
+            other => Err(git_err(
+                ErrorCode::InvalidParams,
+                format!("不支持的个人 Git 操作 `{other}`"),
+            )),
         }
     }
 
@@ -1053,8 +1227,100 @@ impl CommandBus {
             }));
         }
 
-        // Direct SSH host deployment (pinned MIT gitea/gitea:1.22.6 with SEC-001..006 flags)
+        // Personal workspace local Docker deployment (`target_host_id == "local"` or empty)
         let host_id = req.target_host_id.trim();
+        if ws.workspace_type == FadeWorkspaceType::Personal
+            && (host_id.is_empty() || host_id.eq_ignore_ascii_case("local"))
+        {
+            let local_image = if req.image.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                image.clone()
+            } else {
+                PINNED_LOCAL_GITEA_IMAGE.to_string()
+            };
+            let data_dir = self
+                .profile
+                .data_dir
+                .join("gitea")
+                .join(&container_name)
+                .join("data");
+            std::fs::create_dir_all(&data_dir).map_err(|e| {
+                git_err(
+                    ErrorCode::EnvUnavailable,
+                    format!("创建本地 Gitea 数据目录失败: {e}"),
+                )
+            })?;
+            let (docker_bin, _) = self
+                .probe_live_container_engine_async()
+                .await
+                .ok_or_else(|| {
+                    git_err(
+                        ErrorCode::EnvUnavailable,
+                        "未检测到正在运行的本机 Docker/Podman 运行时，无法在本地启动自建 Gitea",
+                    )
+                })?;
+
+            // Remove any stale stopped container with the same name before launching rootless Gitea bound strictly to 127.0.0.1
+            let _ = Command::new(&docker_bin)
+                .args(["rm", "-f", &container_name])
+                .output()
+                .await;
+            let vol_mount = format!("{}:/var/lib/gitea", data_dir.display());
+            let http_bind = format!("127.0.0.1:{http_port}:3000");
+            let ssh_bind = format!("127.0.0.1:{ssh_port}:2222");
+            let root_url_env = format!("GITEA__server__ROOT_URL={root_url}");
+            let out = Command::new(&docker_bin)
+                .args([
+                    "run",
+                    "-d",
+                    "--name",
+                    &container_name,
+                    "--restart",
+                    "unless-stopped",
+                    "--security-opt=no-new-privileges:true",
+                    "--memory=512m",
+                    "--cpus=1",
+                    "-p",
+                    &http_bind,
+                    "-p",
+                    &ssh_bind,
+                    "-e",
+                    &root_url_env,
+                    "-e",
+                    "GITEA__security__INSTALL_LOCK=true",
+                    "-v",
+                    &vol_mount,
+                    &local_image,
+                ])
+                .output()
+                .await
+                .map_err(|e| {
+                    git_err(
+                        ErrorCode::EnvUnavailable,
+                        format!("调用本地容器引擎启动 Gitea 失败: {e}"),
+                    )
+                })?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(git_err(
+                    ErrorCode::EnvUnavailable,
+                    format!("本机 Gitea 容器启动失败: {}", crate::redact_secrets(stderr.trim())),
+                ));
+            }
+            return Ok(json!({
+                "deployed": true,
+                "mode": "local_docker",
+                "license": "MIT",
+                "image": local_image,
+                "target_host_id": "local",
+                "container_name": container_name,
+                "http_port": http_port,
+                "ssh_port": ssh_port,
+                "root_url": root_url,
+                "bind_address": "127.0.0.1",
+            }));
+        }
+
+        // Direct SSH host deployment (pinned MIT gitea/gitea:1.22.6 with SEC-001..006 flags)
         let store_dir = self.v2_store_dir_for_ws(&ws.workspace_id)?;
         let q_name = shell_single_quote(&container_name);
         let q_img = shell_single_quote(&image);
@@ -1558,6 +1824,193 @@ mod tests {
         assert!(ok_gitea.ok, "{:?}", ok_gitea.error);
         assert_eq!(ok_gitea.data.unwrap()["image"], "gitea/gitea:1.22.6");
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn wave2_personal_repo_list_and_gitlab_rest_v4_mr_endpoints() {
+        use axum::{Router, routing::{get, put}};
+        use tokio::net::TcpListener;
+        use uuid::Uuid;
+        use wpmmcc_protocol::{CommandRequest, GlobalIntegrationsSaveInput};
+
+        // 1. Pure URL formatting checks for GitHub / GitLab / Gitee / Gitea
+        assert_eq!(
+            build_personal_repo_list_url("github", ""),
+            "https://api.github.com/user/repos?per_page=100"
+        );
+        assert_eq!(
+            build_personal_repo_list_url("gitlab", "https://gitlab.com"),
+            "https://gitlab.com/api/v4/projects?membership=true&per_page=100"
+        );
+        assert_eq!(
+            build_personal_repo_list_url("gitee", "https://gitee.com"),
+            "https://gitee.com/api/v5/user/repos?per_page=100"
+        );
+        assert_eq!(
+            build_personal_repo_list_url("gitea", "https://gitea.com"),
+            "https://gitea.com/api/v1/user/repos?limit=100"
+        );
+        assert_eq!(
+            build_personal_pr_url("gitlab", "https://gitlab.com", "team/sub/my-app", "pr_list", None),
+            "https://gitlab.com/api/v4/projects/team%2Fsub%2Fmy-app/merge_requests"
+        );
+        assert_eq!(
+            build_personal_pr_url("gitlab", "https://gitlab.com/api/v4", "team/my-app", "pr_merge", Some("42")),
+            "https://gitlab.com/api/v4/projects/team%2Fmy-app/merge_requests/42/merge"
+        );
+
+        // 2. End-to-end Personal GitLab repo_list + pr_create + pr_list + pr_merge against mock GitLab REST v4
+        let app = Router::new()
+            .route(
+                "/projects",
+                get(|| async {
+                    axum::Json(json!([
+                        { "id": 101, "path_with_namespace": "team/demo-app" }
+                    ]))
+                }),
+            )
+            .route(
+                "/projects/{slug}/merge_requests",
+                get(|| async {
+                    axum::Json(json!([
+                        { "iid": 7, "title": "Existing MR", "source_branch": "feat/a", "target_branch": "main" }
+                    ]))
+                })
+                .post(|axum::Json(body): axum::Json<Value>| async move {
+                    axum::Json(json!({
+                        "iid": 8,
+                        "title": body["title"],
+                        "source_branch": body["source_branch"],
+                        "target_branch": body["target_branch"],
+                        "description": body["description"],
+                    }))
+                }),
+            )
+            .route(
+                "/projects/{slug}/merge_requests/{iid}/merge",
+                put(|| async {
+                    axum::Json(json!({ "iid": 8, "state": "merged" }))
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("git_gl_w2_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bus = CommandBus::new_test_unlocked(crate::ProfileConfig::resolve_with_home(
+            &dir,
+            Some("gitglw2"),
+        ));
+        let int_path = bus
+            .v2_store_dir_for_ws("personal")
+            .unwrap()
+            .join("integrations-vault.json");
+        bus.save_integrations_store_pub(
+            &int_path,
+            &GlobalIntegrationsSaveInput {
+                oss_provider: None,
+                oss_endpoint: None,
+                oss_bucket: None,
+                oss_region: None,
+                oss_access_key_id: None,
+                oss_secret_key: None,
+                r2_account_id: None,
+                r2_endpoint: None,
+                r2_bucket: None,
+                r2_access_key_id: None,
+                r2_secret_key: None,
+                cf_tunnel_enabled: None,
+                cf_tunnel_account_id: None,
+                cf_tunnel_zone_domain: None,
+                cf_tunnel_name: None,
+                cf_tunnel_token: None,
+                cf_tunnel_api_base_url: None,
+                git_platform: Some("gitlab".into()),
+                git_base_url: Some(format!("http://127.0.0.1:{}", addr.port())),
+                git_username: Some("gluser".into()),
+                git_token: Some("glpat-wave2-secret".into()),
+                auto_handoff_deploy_failure: None,
+                default_handoff_agent_id: None,
+            },
+        )
+        .unwrap();
+
+        // Personal repo_list MUST work cleanly (no unreachable! panic!)
+        let repos_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::GitRepoOperate {
+                    req: GitRepoOperateReq {
+                        workspace_id: "personal".into(),
+                        action: "repo_list".into(),
+                        platform: Some("gitlab".into()),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await;
+        assert!(repos_res.ok, "{:?}", repos_res.error);
+        assert_eq!(
+            repos_res.data.unwrap()["repos"][0]["path_with_namespace"],
+            "team/demo-app"
+        );
+
+        // GitLab pr_create sends source_branch / target_branch to /projects/{encoded}/merge_requests
+        let mr_create = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::GitRepoOperate {
+                    req: GitRepoOperateReq {
+                        workspace_id: "personal".into(),
+                        action: "pr_create".into(),
+                        platform: Some("gitlab".into()),
+                        repo_id: Some("team/demo-app".into()),
+                        branch: Some("feat/wave2".into()),
+                        target_branch: Some("main".into()),
+                        pr_title: Some("Wave 2 MR".into()),
+                        pr_description: Some("Real GitLab MR".into()),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await;
+        assert!(mr_create.ok, "{:?}", mr_create.error);
+        let mr_val = mr_create.data.unwrap();
+        assert_eq!(mr_val["merge_request"]["source_branch"], "feat/wave2");
+        assert_eq!(mr_val["merge_request"]["target_branch"], "main");
+        assert!(
+            mr_val["endpoint"]
+                .as_str()
+                .unwrap()
+                .contains("/projects/team%2Fdemo-app/merge_requests")
+        );
+
+        let mr_merge = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::GitRepoOperate {
+                    req: GitRepoOperateReq {
+                        workspace_id: "personal".into(),
+                        action: "pr_merge".into(),
+                        platform: Some("gitlab".into()),
+                        repo_id: Some("team/demo-app".into()),
+                        pr_id: Some("8".into()),
+                        ..Default::default()
+                    },
+                },
+            )
+            .await;
+        assert!(mr_merge.ok, "{:?}", mr_merge.error);
+        assert_eq!(mr_merge.data.unwrap()["merge_result"]["state"], "merged");
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -223,12 +223,14 @@ fn tool_allowed_by_list(allowed_tools: &[String], tool_name: &str) -> bool {
 /// Build Docker CLI arguments for a pinned self-hosted MCP Server container.
 /// On Linux hosts, always appends `--add-host=host.docker.internal:host-gateway` so containers
 /// can reach host MCP bridges cleanly (Decision #6 / SPEC §3B.2).
+/// Injects decrypted Vault credentials via `-e KEY=VAL` without logging secret values.
 pub fn build_self_hosted_mcp_docker_args(
     container_name: &str,
     image: &str,
     host_port: u16,
     container_port: u16,
     target_os: &str,
+    env_vars: &[(String, String)],
 ) -> Result<Vec<String>, CommandError> {
     let clean_image = image.trim();
     if clean_image.is_empty() {
@@ -250,8 +252,66 @@ pub fn build_self_hosted_mcp_docker_args(
     if target_os == "linux" {
         args.push("--add-host=host.docker.internal:host-gateway".to_string());
     }
+    for (k, v) in env_vars {
+        let key = k.trim();
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        args.push("-e".to_string());
+        args.push(format!("{key}={v}"));
+    }
     args.push(clean_image.to_string());
     Ok(args)
+}
+
+fn default_container_env_keys(platform_id: &str) -> Vec<String> {
+    let keys: &[&str] = match platform_id {
+        "feishu" => &["FEISHU_APP_ID", "FEISHU_APP_SECRET"],
+        "dingding" => &["DINGTALK_APP_KEY", "DINGTALK_APP_SECRET"],
+        "wecom" => &["WECOM_CORP_ID", "WECOM_CORP_SECRET", "WECOM_AGENT_ID"],
+        "wechat-mp" => &["WECHAT_APP_ID", "WECHAT_APP_SECRET"],
+        "aliyun" => &["ALIBABA_CLOUD_ACCESS_KEY_ID", "ALIBABA_CLOUD_ACCESS_KEY_SECRET"],
+        "tencent-cloud" => &["TENCENTCLOUD_SECRET_ID", "TENCENTCLOUD_SECRET_KEY"],
+        "huawei-cloud" => &["HUAWEICLOUD_AK", "HUAWEICLOUD_SK", "HUAWEICLOUD_REGION"],
+        "amap" => &["AMAP_MAPS_API_KEY"],
+        "baidu-maps" => &["BAIDU_MAP_API_KEY"],
+        "alipay" => &["ALIPAY_APP_ID", "ALIPAY_PRIVATE_KEY"],
+        "youzan" => &["YOUZAN_ACCESS_TOKEN"],
+        "kingdee" => &["KINGDEE_APP_ID", "KINGDEE_APP_SECRET"],
+        "yuque" => &["YUQUE_TOKEN"],
+        "tencent-docs" => &["TENCENT_DOCS_ACCESS_TOKEN"],
+        "yonyou" => &["YONYOU_APP_KEY", "YONYOU_APP_SECRET"],
+        "douyin-open" => &["DOUYIN_CLIENT_KEY", "DOUYIN_CLIENT_SECRET"],
+        "xiaohongshu" => &["XHS_APP_ID", "XHS_APP_SECRET"],
+        "jd-taobao-open" => &["ECOMMERCE_APP_KEY", "ECOMMERCE_APP_SECRET"],
+        "github" => &["GITHUB_PERSONAL_ACCESS_TOKEN"],
+        "gitlab" => &["GITLAB_PERSONAL_ACCESS_TOKEN", "GITLAB_API_URL"],
+        "slack" => &["SLACK_BOT_TOKEN", "SLACK_TEAM_ID"],
+        "notion" => &["NOTION_API_TOKEN"],
+        "google-workspace" => &["GOOGLE_OAUTH_ACCESS_TOKEN"],
+        "microsoft-365" => &["MS365_ACCESS_TOKEN"],
+        "atlassian" => &["ATLASSIAN_API_TOKEN", "ATLASSIAN_BASE_URL"],
+        "linear" => &["LINEAR_API_KEY"],
+        "figma" => &["FIGMA_ACCESS_TOKEN"],
+        "stripe" => &["STRIPE_SECRET_KEY"],
+        "shopify" => &["SHOPIFY_ACCESS_TOKEN", "SHOPIFY_STORE_DOMAIN"],
+        "salesforce" => &["SALESFORCE_ACCESS_TOKEN", "SALESFORCE_INSTANCE_URL"],
+        "hubspot" => &["HUBSPOT_ACCESS_TOKEN"],
+        "airtable" => &["AIRTABLE_API_KEY"],
+        "cloudflare" => &["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"],
+        "sentry" => &["SENTRY_AUTH_TOKEN", "SENTRY_ORG_SLUG"],
+        "discord" => &["DISCORD_BOT_TOKEN"],
+        "telegram" => &["TELEGRAM_BOT_TOKEN"],
+        "supabase" => &["SUPABASE_ACCESS_TOKEN"],
+        "zendesk" => &["ZENDESK_API_TOKEN", "ZENDESK_SUBDOMAIN"],
+        "paypal" => &["PAYPAL_ACCESS_TOKEN"],
+        _ => &["MCP_API_TOKEN"],
+    };
+    keys.iter().map(|s| (*s).to_string()).collect()
 }
 
 /// Exact built-in 39-platform MCP connector catalog metadata (18 CN + 21 Global, Decision #7).
@@ -275,6 +335,13 @@ pub fn builtin_mcp_platforms_catalog() -> Vec<McpPlatformCatalogItem> {
         container_image: container_image.map(str::to_string),
         auth_kind: auth_kind.to_string(),
         capabilities: caps.iter().map(|s| (*s).to_string()).collect(),
+        category: wpmmcc_protocol::infer_connector_category(platform_id).to_string(),
+        oauth_authorize_url: None,
+        oauth_token_url: None,
+        oauth_scopes: Vec::new(),
+        oauth_client_id: None,
+        container_env_keys: default_container_env_keys(platform_id),
+        status: "active".to_string(),
     };
 
     vec![
@@ -485,43 +552,57 @@ impl CommandBus {
         let cache_dir = self.profile.data_dir.join("official-catalog-cache");
         let cache_path = cache_dir.join(MCP_CONNECTORS_CACHE_FILE);
 
-        let raw_base = api_base_url
+        let explicit_api = api_base_url
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                std::env::var("WPMMCC_OFFICIAL_CLOUD_API_URL")
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or_else(|| OFFICIAL_CLOUD_API_BASE_URL.to_string());
-        let allow_custom =
-            std::env::var("WPMMCC_REGISTRY_SYNC_ALLOW_CUSTOM").ok().as_deref() == Some("1");
-        if let Ok(base) = crate::validate_cloud_api_url(&raw_base, allow_custom)
-            && let Ok(client) = build_http_client_for_url(&base, 3)
+            .map(str::to_string);
+        let env_api = std::env::var("WPMMCC_OFFICIAL_CLOUD_API_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        // When no explicit URL is requested and local Portal-synced cache already exists, return cache fast.
+        if explicit_api.is_none()
+            && cache_path.is_file()
+            && let Ok(raw) = fs::read_to_string(&cache_path)
+            && let Ok(items) = serde_json::from_str::<Vec<McpPlatformCatalogItem>>(&raw)
+            && !items.is_empty()
         {
-            let url = format!("{}/v1/catalog/mcp-connectors", base.trim_end_matches('/'));
-            if let Ok(resp) = client.get(&url).send().await
-                && resp.status().is_success()
-                && let Ok(body) = resp.json::<Value>().await
-                && let Ok(items) =
-                    serde_json::from_value::<Vec<McpPlatformCatalogItem>>(body["items"].clone())
-                && !items.is_empty()
+            return Ok((items, "cache".to_string()));
+        }
+
+        let should_fetch_remote = explicit_api.is_some() || env_api.is_some() || !cfg!(test);
+        if should_fetch_remote {
+            let raw_base = explicit_api
+                .or(env_api)
+                .unwrap_or_else(|| OFFICIAL_CLOUD_API_BASE_URL.to_string());
+            let allow_custom =
+                std::env::var("WPMMCC_REGISTRY_SYNC_ALLOW_CUSTOM").ok().as_deref() == Some("1");
+            if let Ok(base) = crate::validate_cloud_api_url(&raw_base, allow_custom)
+                && let Ok(client) = build_http_client_for_url(&base, 3)
             {
-                let _ = fs::create_dir_all(&cache_dir);
-                if let Ok(bytes) = serde_json::to_vec_pretty(&items) {
-                    let _ = atomic_write_bytes_with_options(
-                        &cache_path,
-                        &bytes,
-                        &AtomicWriteOptions {
-                            mode: Some(0o600),
-                            symlink_policy: SymlinkPolicy::RejectSymlink,
-                            ..Default::default()
-                        },
-                    );
+                let url = format!("{}/v1/catalog/mcp-connectors", base.trim_end_matches('/'));
+                if let Ok(resp) = client.get(&url).send().await
+                    && resp.status().is_success()
+                    && let Ok(body) = resp.json::<Value>().await
+                    && let Ok(items) =
+                        serde_json::from_value::<Vec<McpPlatformCatalogItem>>(body["items"].clone())
+                    && !items.is_empty()
+                {
+                    let _ = fs::create_dir_all(&cache_dir);
+                    if let Ok(bytes) = serde_json::to_vec_pretty(&items) {
+                        let _ = atomic_write_bytes_with_options(
+                            &cache_path,
+                            &bytes,
+                            &AtomicWriteOptions {
+                                mode: Some(0o600),
+                                symlink_policy: SymlinkPolicy::RejectSymlink,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    return Ok((items, "cloud_api".to_string()));
                 }
-                return Ok((items, "cloud_api".to_string()));
             }
         }
 
@@ -685,7 +766,7 @@ impl CommandBus {
             return Err(bad_req("granted_scopes 仅支持 read_only 或 read_write"));
         }
 
-        let catalog = builtin_mcp_platforms_catalog();
+        let (catalog, _catalog_src) = self.fetch_or_fallback_mcp_platforms(None).await?;
         let catalog_item = catalog
             .iter()
             .find(|p| p.platform_id == platform_id)
@@ -729,11 +810,89 @@ impl CommandBus {
 
         let sim_state = self.load_simulation_mode().unwrap_or_default();
 
-        // Phase 1 of OAuth2 PKCE (`S256`): start authorize URL & 10-min CSRF state when no code supplied
+        // Phase 1 of OAuth2 PKCE (`S256`): start authorize URL & 10-min CSRF state when no code supplied.
+        // Fail-closed: NEVER fabricate `.example` authorize URLs or unregistered `client_id=wpmmcc-desktop`.
         if auth_mode == "oauth2_pkce"
             && req.oauth_code.as_deref().map(str::trim).unwrap_or("").is_empty()
             && req.token_or_secret.as_deref().map(str::trim).unwrap_or("").is_empty()
         {
+            let mut custom_client_id: Option<String> = None;
+            let mut explicit_auth_endpoint: Option<String> = None;
+            if let Some(raw_ep) = req.endpoint_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let (base_part, query_part) = match raw_ep.split_once('?') {
+                    Some((b, q)) => (b, Some(q)),
+                    None => (raw_ep, None),
+                };
+                if let Some(q) = query_part {
+                    for pair in q.split('&') {
+                        if let Some((k, v)) = pair.split_once('=')
+                            && k.trim() == "client_id"
+                            && !v.trim().is_empty()
+                        {
+                            custom_client_id = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                explicit_auth_endpoint = Some(validate_http_or_https_url(base_part, false)?);
+            }
+
+            let resolved_authorize_url = catalog_item
+                .as_ref()
+                .and_then(|c| c.oauth_authorize_url.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    explicit_auth_endpoint.map(|ep| {
+                        let ep_clean = ep.trim_end_matches('/');
+                        if ep_clean.contains("/authorize") {
+                            ep_clean.to_string()
+                        } else {
+                            format!("{ep_clean}/oauth/authorize")
+                        }
+                    })
+                });
+            let env_client_key = format!(
+                "WPMMCC_OAUTH_CLIENT_ID_{}",
+                platform_id.to_ascii_uppercase().replace('-', "_")
+            );
+            let resolved_client_id = catalog_item
+                .as_ref()
+                .and_then(|c| c.oauth_client_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or(custom_client_id)
+                .or_else(|| {
+                    std::env::var(&env_client_key)
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
+
+            let (Some(auth_url_base), Some(client_id)) = (resolved_authorize_url, resolved_client_id) else {
+                return Err(CommandError {
+                    code: ErrorCode::ValidationFailed,
+                    message: format!(
+                        "平台 `{platform_id}` 未配置 OAuth2 Authorize URL 或 Client ID，无法发起 OAuth2 PKCE 授权"
+                    ),
+                    hint: "请改用 API Key / Bearer Token 鉴权方式，或在门户同步目录/自定义参数中配置该平台的 OAuth Authorize URL 与 Client ID。".into(),
+                    retryable: false,
+                });
+            };
+            if auth_url_base.to_ascii_lowercase().contains(".example")
+                || client_id == "wpmmcc-desktop"
+            {
+                return Err(CommandError {
+                    code: ErrorCode::ValidationFailed,
+                    message: format!(
+                        "拒绝使用占位 OAuth 端点或未注册客户端标识 (`{auth_url_base}` / `{client_id}`)"
+                    ),
+                    hint: "请配置该平台真实注册的 OAuth Authorize URL 与 Client ID，或改用 API Key / Bearer Token。".into(),
+                    retryable: false,
+                });
+            }
+
             let state_tok = format!("pkce_{}", Uuid::new_v4().simple());
             let verifier = format!(
                 "{}{}",
@@ -743,20 +902,22 @@ impl CommandBus {
             let challenge = compute_s256_code_challenge(&verifier);
             let redirect_uri = "wpmmcc://oauth/callback".to_string();
             let expires_at = (Utc::now() + ChronoDuration::minutes(PKCE_TTL_MINUTES)).to_rfc3339();
-            let auth_base = req
-                .endpoint_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.trim_end_matches('/').to_string())
-                .or_else(|| catalog_item.as_ref().and_then(|c| c.remote_mcp_url.clone()))
-                .unwrap_or_else(|| format!("https://mcp.{platform_id}.example"));
-            let authorize_url = format!(
-                "{auth_base}/oauth/authorize?response_type=code&client_id=wpmmcc-desktop&redirect_uri={}&state={}&code_challenge={}&code_challenge_method=S256",
+            let sep = if auth_url_base.contains('?') { '&' } else { '?' };
+            let mut authorize_url = format!(
+                "{auth_url_base}{sep}response_type=code&client_id={}&redirect_uri={}&state={}&code_challenge={}&code_challenge_method=S256",
+                urlencoding_basic(&client_id),
                 urlencoding_basic(&redirect_uri),
                 urlencoding_basic(&state_tok),
                 urlencoding_basic(&challenge),
             );
+            if let Some(scopes) = catalog_item
+                .as_ref()
+                .map(|c| &c.oauth_scopes)
+                .filter(|s| !s.is_empty())
+            {
+                authorize_url.push_str("&scope=");
+                authorize_url.push_str(&urlencoding_basic(&scopes.join(" ")));
+            }
 
             let mut pending = self.load_pending_pkce_map()?;
             // Prune expired PKCE states cleanly so file never grows unbounded
@@ -845,17 +1006,27 @@ impl CommandBus {
 
             // Exchange code at remote OAuth token endpoint; in non-simulation mode fail closed if exchange fails.
             if resolved_secret.is_none() {
-                let token_endpoint = req
-                    .endpoint_url
-                    .as_deref()
+                let token_endpoint = catalog_item
+                    .as_ref()
+                    .and_then(|c| c.oauth_token_url.as_deref())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
+                    .map(str::to_string)
                     .or_else(|| {
-                        catalog_item
-                            .as_ref()
-                            .and_then(|c| c.remote_mcp_url.as_deref())
-                    })
-                    .map(|ep| format!("{}/oauth/token", ep.trim_end_matches('/')));
+                        req.endpoint_url
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                catalog_item
+                                    .as_ref()
+                                    .and_then(|c| c.remote_mcp_url.as_deref())
+                            })
+                            .map(|ep| {
+                                let base = ep.split('?').next().unwrap_or(ep).trim_end_matches('/');
+                                format!("{base}/oauth/token")
+                            })
+                    });
 
                 if let Some(tok_url) = token_endpoint {
                     let client = build_http_client_for_url(&tok_url, 6)?;
@@ -946,12 +1117,34 @@ impl CommandBus {
                 .ok_or_else(|| bad_req("自部署 MCP 容器需要指定锁定版本的 container_image"))?;
             let host_port: u16 = 18700 + (Uuid::new_v4().as_u128() % 1000) as u16;
             let ctr_slug = format!("mcp-{platform_id}-{}", &Uuid::new_v4().simple().to_string()[..6]);
+            let mut container_envs: Vec<(String, String)> = Vec::new();
+            let env_keys = catalog_item
+                .as_ref()
+                .map(|c| c.container_env_keys.clone())
+                .filter(|k| !k.is_empty())
+                .unwrap_or_else(|| default_container_env_keys(&platform_id));
+            if let Some(ref secret_val) = resolved_secret {
+                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(secret_val) {
+                    for (k, v) in map {
+                        if let Some(s) = v.as_str()
+                            && !s.is_empty()
+                        {
+                            container_envs.push((k, s.to_string()));
+                        }
+                    }
+                } else if let Some(primary_key) = env_keys.first() {
+                    container_envs.push((primary_key.clone(), secret_val.clone()));
+                } else {
+                    container_envs.push(("MCP_API_TOKEN".to_string(), secret_val.clone()));
+                }
+            }
             let docker_args = build_self_hosted_mcp_docker_args(
                 &ctr_slug,
                 &image,
                 host_port,
                 8080,
                 std::env::consts::OS,
+                &container_envs,
             )?;
 
             // Attempt local container launch via docker if available; otherwise bind explicit endpoint_url or simulation mode
@@ -1997,15 +2190,23 @@ mod tests {
 
     #[test]
     fn linux_self_hosted_mcp_docker_args_include_host_gateway_and_reject_latest() {
+        let envs = vec![
+            ("WECOM_CORP_ID".to_string(), "ww_demo_id".to_string()),
+            ("WECOM_CORP_SECRET".to_string(), "sec_demo_val".to_string()),
+        ];
         let linux_args = build_self_hosted_mcp_docker_args(
             "mcp-wecom-1",
             "ghcr.io/wpmmcc-mcp/wecom-mcp:1.2.0",
             18701,
             8080,
             "linux",
+            &envs,
         )
         .unwrap();
         assert!(linux_args.contains(&"--add-host=host.docker.internal:host-gateway".to_string()));
+        assert!(linux_args.contains(&"-e".to_string()));
+        assert!(linux_args.contains(&"WECOM_CORP_ID=ww_demo_id".to_string()));
+        assert!(linux_args.contains(&"WECOM_CORP_SECRET=sec_demo_val".to_string()));
 
         let err = build_self_hosted_mcp_docker_args(
             "mcp-bad",
@@ -2013,6 +2214,7 @@ mod tests {
             18702,
             8080,
             "linux",
+            &[],
         )
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidParams);
@@ -2054,7 +2256,51 @@ mod tests {
         let (bus, dir) = test_bus("dc_e2e");
         let caller = CallerContext::HumanUi;
 
-        // Step 1: Start OAuth2 PKCE (`S256`) flow
+        // Without synced oauth_authorize_url / oauth_client_id, OAuth2 PKCE MUST fail closed with ValidationFailed
+        // (NEVER emitting fake `.example` URLs or unregistered `client_id=wpmmcc-desktop`)!
+        let missing_oauth = bus
+            .handle_data_connection_command(
+                &caller,
+                &CommandRequest::DataConnectionConnect {
+                    req: DataConnectionConnectReq {
+                        workspace_id: "personal".into(),
+                        platform_id: "feishu".into(),
+                        app_name: "Unconfigured OAuth Feishu".into(),
+                        transport_kind: "official_remote_http".into(),
+                        auth_mode: "oauth2_pkce".into(),
+                        endpoint_url: None,
+                        token_or_secret: None,
+                        oauth_code: None,
+                        oauth_state: None,
+                        oauth_code_verifier: None,
+                        target_host_id: None,
+                        container_image: None,
+                        org_connection_id: None,
+                        granted_scopes: Some("read_only".into()),
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(missing_oauth.code, ErrorCode::ValidationFailed);
+
+        // Seed Portal-synced `mcp-connectors.json` with explicit `oauth_authorize_url` + `oauth_client_id`
+        let mut synced_items = builtin_mcp_platforms_catalog();
+        if let Some(fs_item) = synced_items.iter_mut().find(|i| i.platform_id == "feishu") {
+            fs_item.oauth_authorize_url =
+                Some("https://open.feishu.cn/open-apis/authen/v1/authorize".into());
+            fs_item.oauth_client_id = Some("cli_feishu_registered_123".into());
+            fs_item.oauth_scopes = vec!["docs:read".into()];
+        }
+        let cache_dir = bus.profile.data_dir.join("official-catalog-cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(
+            cache_dir.join(MCP_CONNECTORS_CACHE_FILE),
+            serde_json::to_vec_pretty(&synced_items).unwrap(),
+        )
+        .unwrap();
+
+        // Step 1: Start OAuth2 PKCE (`S256`) flow using Portal-synced OAuth metadata
         let start_val = bus
             .handle_data_connection_command(
                 &caller,
@@ -2081,6 +2327,10 @@ mod tests {
             .unwrap();
         assert_eq!(start_val["status"], "awaiting_oauth_callback");
         assert_eq!(start_val["pkce_start"]["code_challenge_method"], "S256");
+        let auth_url_str = start_val["pkce_start"]["authorize_url"].as_str().unwrap();
+        assert!(auth_url_str.contains("cli_feishu_registered_123"));
+        assert!(!auth_url_str.contains(".example"));
+        assert!(!auth_url_str.contains("wpmmcc-desktop"));
         let pkce_state = start_val["pkce_start"]["state"].as_str().unwrap().to_string();
 
         // Invalid CSRF state must fail closed

@@ -69,6 +69,12 @@ pub enum PmError {
     VaultLocked(String),
 }
 
+/// Safely tokenize a POSIX shell-like command line respecting quotes and escapes via `shlex::split`.
+/// Returns `None` if quotes are unbalanced.
+pub fn split_shell_words(input: &str) -> Option<Vec<String>> {
+    shlex::split(input)
+}
+
 /// Compute lowercase hex SHA-256 digest of a byte slice.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();

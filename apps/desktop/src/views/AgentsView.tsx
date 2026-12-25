@@ -18,7 +18,10 @@ import { translate, useI18n } from "../i18n";
 import { dispatch } from "../services/bridge";
 import TipBanner from "../shell/TipBanner";
 import { Badge, Button, Field, Panel, PanelHeader } from "../shell/primitives";
+import { isAgentAdapterInstalled, mergeRegisteredAgents } from "../utils/agentAdapters";
 import { formatHumanErrorText } from "../utils/errorHumanizer";
+
+export { isAgentAdapterInstalled };
 
 interface AgentAdapterItem {
   agent_id?: string;
@@ -349,6 +352,8 @@ export default function AgentsView({
     );
   });
 
+  const allTargetAgentChoices = useMemo(() => mergeRegisteredAgents(adapters), [adapters]);
+
   const canSave = !busy && !configLoading && configState !== "error";
 
   return (
@@ -388,10 +393,7 @@ export default function AgentsView({
           {filteredAdapters.map((ag) => {
             const id = ag.agent_id ?? ag.id ?? "claude-code";
             const label = ag.display_name ?? ag.name ?? id;
-            const isReady =
-              ag.detected === true ||
-              ag.status === "connected_healthy" ||
-              ag.status === "detected_not_configured";
+            const isReady = isAgentAdapterInstalled(ag);
             return (
               <button
                 key={id}
@@ -532,12 +534,11 @@ export default function AgentsView({
               onChange={(e) => setSelectedAgent(e.target.value)}
               className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
             >
-              <option value="claude-code">Claude Code</option>
-              <option value="codex">OpenAI Codex CLI</option>
-              <option value="gemini-cli">Google Gemini CLI</option>
-              <option value="cursor">Cursor</option>
-              <option value="windsurf">Windsurf</option>
-              <option value="cline">Cline</option>
+              {allTargetAgentChoices.map((ag) => (
+                <option key={ag.id} value={ag.id}>
+                  {ag.name}
+                </option>
+              ))}
             </select>
           </Field>
 

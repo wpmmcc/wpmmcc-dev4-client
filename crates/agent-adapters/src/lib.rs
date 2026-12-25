@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue};
-use wpmmcc_protocol::{AdapterChangePreview, AgentAdapterStatus};
+use wpmmcc_protocol::{AdapterChangePreview, AgentAdapterStatus, PluginBundleSpec};
 
 const EMBEDDED_ADAPTERS_JSON: &str = include_str!("../../../registry/agent-adapters.json");
 const MAX_BACKUPS_PER_AGENT: usize = 5;
@@ -2275,6 +2275,12 @@ fn expand_path_vars(raw: &str, home_dir: &Path) -> PathBuf {
 }
 
 fn resolve_skills_md_path(entry: &AdapterEntry, home_dir: &Path) -> Option<PathBuf> {
+    if entry.id == "cursor" {
+        return Some(home_dir.join(".cursor/rules/wpmmcc-dev.mdc"));
+    }
+    if entry.id == "windsurf" {
+        return Some(home_dir.join(".codeium/windsurf/memories/wpmmcc-dev.md"));
+    }
     let rel_or_abs = entry.skills_dir.as_deref()?.trim();
     if rel_or_abs.is_empty() {
         return None;
@@ -2491,7 +2497,9 @@ fn remove_skill_file(entry: &AdapterEntry, home_dir: &Path) {
     };
     if path.is_file() {
         let _ = fs::remove_file(&path);
-        if let Some(parent) = path.parent() {
+        if path.file_name().and_then(|s| s.to_str()) == Some("SKILL.md")
+            && let Some(parent) = path.parent()
+        {
             let _ = fs::remove_dir(parent);
         }
     }
@@ -3025,6 +3033,187 @@ fn sanitize_slug_segment(slug: &str) -> Result<String, String> {
     Ok(cleaned)
 }
 
+/// Typed MCP extension server specification for surgical installation into Agent configs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpExtensionSpec {
+    /// `"stdio"` | `"http"` | `"sse"` (also accepts `"mcp_stdio"` | `"mcp_http"` | `"mcp_sse"`)
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+fn normalize_mcp_transport(raw: Option<&str>, has_url: bool) -> &'static str {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("sse" | "mcp_sse") => "sse",
+        Some("http" | "mcp_http" | "streamable_http" | "streamable-http" | "remote") => "http",
+        Some("stdio" | "mcp_stdio" | "local") => "stdio",
+        _ if has_url => "http",
+        _ => "stdio",
+    }
+}
+
+fn parse_string_map(val: Option<&serde_json::Value>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = val.and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            let key = k.trim();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(s) = v.as_str() {
+                out.insert(key.to_string(), s.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn normalize_mcp_spec_from_json(server_spec: &serde_json::Value) -> McpExtensionSpec {
+    let url = server_spec
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut command = None;
+    let mut args = Vec::new();
+    if let Some(cmd_val) = server_spec.get("command") {
+        match cmd_val {
+            serde_json::Value::String(s) if !s.trim().is_empty() => {
+                command = Some(s.trim().to_string());
+            }
+            serde_json::Value::Array(arr) => {
+                let mut iter = arr.iter().filter_map(|v| v.as_str());
+                if let Some(first) = iter.next() {
+                    command = Some(first.to_string());
+                    args.extend(iter.map(str::to_string));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(arg_arr) = server_spec.get("args").and_then(|v| v.as_array()) {
+        args.extend(
+            arg_arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(str::to_string),
+        );
+    }
+
+    let raw_type = server_spec
+        .get("type")
+        .or_else(|| server_spec.get("transport"))
+        .and_then(|v| v.as_str());
+    let transport = normalize_mcp_transport(raw_type, url.is_some() && command.is_none()).to_string();
+
+    let env = parse_string_map(
+        server_spec
+            .get("env")
+            .or_else(|| server_spec.get("environment")),
+    );
+    let headers = parse_string_map(
+        server_spec
+            .get("headers")
+            .or_else(|| server_spec.get("http_headers")),
+    );
+
+    McpExtensionSpec {
+        transport,
+        command,
+        args,
+        url,
+        env,
+        headers,
+    }
+}
+
+fn format_mcp_spec_for_adapter(entry: &AdapterEntry, spec: &McpExtensionSpec) -> serde_json::Value {
+    let transport = normalize_mcp_transport(
+        Some(&spec.transport),
+        spec.url.is_some() && spec.command.is_none(),
+    );
+    let is_remote = matches!(transport, "http" | "sse")
+        || (spec.url.is_some() && spec.command.is_none());
+
+    if entry.id == "opencode" {
+        let mut obj = serde_json::Map::new();
+        if is_remote {
+            obj.insert("type".into(), serde_json::Value::String("remote".into()));
+            if let Some(ref url) = spec.url {
+                obj.insert("url".into(), serde_json::Value::String(url.clone()));
+            }
+            if !spec.headers.is_empty() {
+                obj.insert(
+                    "headers".into(),
+                    serde_json::to_value(&spec.headers).unwrap_or_default(),
+                );
+            }
+            if !spec.env.is_empty() {
+                obj.insert(
+                    "environment".into(),
+                    serde_json::to_value(&spec.env).unwrap_or_default(),
+                );
+            }
+        } else {
+            let mut cmd = Vec::new();
+            if let Some(ref c) = spec.command {
+                cmd.push(c.clone());
+            }
+            cmd.extend(spec.args.iter().cloned());
+            obj.insert("type".into(), serde_json::Value::String("local".into()));
+            obj.insert("command".into(), serde_json::json!(cmd));
+            if !spec.env.is_empty() {
+                obj.insert(
+                    "environment".into(),
+                    serde_json::to_value(&spec.env).unwrap_or_default(),
+                );
+            }
+        }
+        return serde_json::Value::Object(obj);
+    }
+
+    // Standard JSON / TOML canonical representation (NEVER emits non-standard `skill_id` or `sha256`).
+    let mut obj = serde_json::Map::new();
+    if is_remote {
+        obj.insert(
+            "type".into(),
+            serde_json::Value::String(if transport == "sse" { "sse" } else { "http" }.into()),
+        );
+        if let Some(ref url) = spec.url {
+            obj.insert("url".into(), serde_json::Value::String(url.clone()));
+        }
+    } else {
+        obj.insert("type".into(), serde_json::Value::String("stdio".into()));
+        if let Some(ref cmd) = spec.command {
+            obj.insert("command".into(), serde_json::Value::String(cmd.clone()));
+        }
+        obj.insert("args".into(), serde_json::json!(spec.args));
+    }
+    if !spec.env.is_empty() {
+        obj.insert(
+            "env".into(),
+            serde_json::to_value(&spec.env).unwrap_or_default(),
+        );
+    }
+    if !spec.headers.is_empty() {
+        obj.insert(
+            "headers".into(),
+            serde_json::to_value(&spec.headers).unwrap_or_default(),
+        );
+    }
+    serde_json::Value::Object(obj)
+}
+
 fn resolve_agent_skill_target_path(
     entry: &AdapterEntry,
     home_dir: &Path,
@@ -3037,7 +3226,9 @@ fn resolve_agent_skill_target_path(
     if is_project {
         let pdir = project_dir.ok_or_else(|| "项目级扩展安装需要指定项目目录".to_string())?;
         let p = match entry.id.as_str() {
-            "claude-code" => pdir.join(".claude/skills").join(&safe_slug).join("SKILL.md"),
+            "claude-code" | "claude-desktop" => {
+                pdir.join(".claude/skills").join(&safe_slug).join("SKILL.md")
+            }
             "codex" => pdir.join(".codex/skills").join(&safe_slug).join("SKILL.md"),
             "gemini-cli" => pdir.join(".gemini/skills").join(&safe_slug).join("SKILL.md"),
             "antigravity" => pdir
@@ -3050,28 +3241,84 @@ fn resolve_agent_skill_target_path(
         return Ok((p, true));
     }
 
-    let base_dir = if let Some(raw_skills) = entry.skills_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let resolved = if raw_skills.starts_with("~/")
-            || raw_skills.starts_with('%')
-            || raw_skills.starts_with("$HOME")
-            || Path::new(raw_skills).is_absolute()
-        {
-            expand_path_vars(raw_skills, home_dir)
-        } else {
-            home_dir.join(raw_skills)
-        };
-        if resolved.file_name().and_then(|s| s.to_str()) == Some("wpmmcc-dev") {
-            resolved.parent().unwrap_or(&resolved).to_path_buf()
-        } else {
-            resolved
+    let p = match entry.id.as_str() {
+        "claude-code" | "claude-desktop" => {
+            home_dir.join(".claude/skills").join(&safe_slug).join("SKILL.md")
         }
-    } else {
-        home_dir.join(".agents/skills")
+        "codex" => home_dir.join(".codex/skills").join(&safe_slug).join("SKILL.md"),
+        "gemini-cli" => home_dir.join(".gemini/skills").join(&safe_slug).join("SKILL.md"),
+        "antigravity" => home_dir
+            .join(".gemini/config/skills")
+            .join(&safe_slug)
+            .join("SKILL.md"),
+        "cursor" => home_dir.join(".cursor/rules").join(format!("{safe_slug}.mdc")),
+        "windsurf" => home_dir
+            .join(".codeium/windsurf/memories")
+            .join(format!("{safe_slug}.md")),
+        "cline" => home_dir.join(".cline/skills").join(&safe_slug).join("SKILL.md"),
+        "codebuddy" => home_dir
+            .join(".codebuddy/skills")
+            .join(&safe_slug)
+            .join("SKILL.md"),
+        "trae" => home_dir.join(".trae/skills").join(&safe_slug).join("SKILL.md"),
+        "qoder" => home_dir.join(".qoder/skills").join(&safe_slug).join("SKILL.md"),
+        "kimi-code" => home_dir
+            .join(".kimi-code/skills")
+            .join(&safe_slug)
+            .join("SKILL.md"),
+        "opencode" => home_dir
+            .join(".config/opencode/skills")
+            .join(&safe_slug)
+            .join("SKILL.md"),
+        "factory-droid" => home_dir
+            .join(".factory/skills")
+            .join(&safe_slug)
+            .join("SKILL.md"),
+        "grok" => home_dir.join(".grok/skills").join(&safe_slug).join("SKILL.md"),
+        "vscode" | "github-copilot" => home_dir
+            .join(".vscode/skills")
+            .join(&safe_slug)
+            .join("SKILL.md"),
+        _ => {
+            let base_dir = if let Some(raw_skills) = entry
+                .skills_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let resolved = if raw_skills.starts_with("~/")
+                    || raw_skills.starts_with('%')
+                    || raw_skills.starts_with("$HOME")
+                    || Path::new(raw_skills).is_absolute()
+                {
+                    expand_path_vars(raw_skills, home_dir)
+                } else {
+                    home_dir.join(raw_skills)
+                };
+                if resolved.file_name().and_then(|s| s.to_str()) == Some("wpmmcc-dev") {
+                    resolved.parent().unwrap_or(&resolved).to_path_buf()
+                } else {
+                    resolved
+                }
+            } else {
+                home_dir.join(".agents/skills")
+            };
+            base_dir.join(&safe_slug).join("SKILL.md")
+        }
     };
-    Ok((base_dir.join(&safe_slug).join("SKILL.md"), false))
+    Ok((p, false))
 }
 
-/// Atomically install or upgrade a verified `SKILL.md` (or `.mdc`) into a target Agent's real skills path.
+fn ensure_cursor_mdc_frontmatter(slug: &str, content: &str) -> String {
+    let trimmed = content.trim_start();
+    if trimmed.starts_with("---\n") || trimmed.starts_with("---\r\n") {
+        content.to_string()
+    } else {
+        format!("---\ndescription: {slug}\nalwaysApply: false\n---\n\n{content}")
+    }
+}
+
+/// Atomically install or upgrade a verified `SKILL.md` (or `.mdc` / `.md`) into a target Agent's real skills path.
 #[allow(clippy::too_many_arguments)]
 pub fn install_skill_for_agent(
     home_dir: &Path,
@@ -3083,13 +3330,14 @@ pub fn install_skill_for_agent(
     scope: &str,
     override_path: Option<&Path>,
 ) -> Result<PathBuf, String> {
+    let safe_slug = sanitize_slug_segment(slug)?;
     let registry = load_registry(override_path);
     let entry = registry
         .into_iter()
         .find(|a| a.id == agent_id)
         .ok_or_else(|| format!("未知的 Agent 适配器 `{agent_id}`"))?;
     let (target, is_project) =
-        resolve_agent_skill_target_path(&entry, home_dir, project_dir, slug, scope)?;
+        resolve_agent_skill_target_path(&entry, home_dir, project_dir, &safe_slug, scope)?;
     let resolved = if is_project {
         let root = project_dir.ok_or_else(|| "缺少项目目录".to_string())?;
         resolve_project_target(root, &target)?
@@ -3097,15 +3345,20 @@ pub fn install_skill_for_agent(
         resolve_global_write_target(&target)?
     };
     backup_if_exists(&resolved, backups_dir, agent_id)?;
+    let effective_content = if entry.id == "cursor" {
+        ensure_cursor_mdc_frontmatter(&safe_slug, content)
+    } else {
+        content.to_string()
+    };
     let policy = match (is_project, project_dir) {
         (true, Some(root)) => WritePolicy::Project { root },
         _ => WritePolicy::GlobalAux,
     };
-    atomic_write_with_policy(&target, content, policy)?;
+    atomic_write_with_policy(&target, &effective_content, policy)?;
     Ok(target)
 }
 
-/// Cleanly uninstall a mounted `SKILL.md` (or `.mdc`) from a target Agent's path without affecting sibling skills.
+/// Cleanly uninstall a mounted `SKILL.md` (or `.mdc` / `.md`) from a target Agent's path without affecting sibling skills.
 pub fn remove_skill_for_agent(
     home_dir: &Path,
     project_dir: Option<&Path>,
@@ -3195,6 +3448,9 @@ fn upsert_toml_mcp_value(
     }
     let mut srv = Table::new();
     if let Some(obj) = entry_val.as_object() {
+        if let Some(ty) = obj.get("type").and_then(|v| v.as_str()) {
+            srv["type"] = toml_edit::value(ty.to_string());
+        }
         if let Some(cmd) = obj.get("command").and_then(|v| v.as_str()) {
             srv["command"] = toml_edit::value(cmd.to_string());
         }
@@ -3210,8 +3466,34 @@ fn upsert_toml_mcp_value(
         if let Some(url) = obj.get("url").and_then(|v| v.as_str()) {
             srv["url"] = toml_edit::value(url.to_string());
         }
-        if let Some(ty) = obj.get("type").and_then(|v| v.as_str()) {
-            srv["type"] = toml_edit::value(ty.to_string());
+        if let Some(env_obj) = obj.get("env").and_then(|v| v.as_object())
+            && !env_obj.is_empty()
+        {
+            let mut env_tbl = Table::new();
+            for (k, v) in env_obj {
+                if let Some(s) = v.as_str() {
+                    env_tbl[k.as_str()] = toml_edit::value(s.to_string());
+                }
+            }
+            if !env_tbl.is_empty() {
+                srv["env"] = Item::Table(env_tbl);
+            }
+        }
+        if let Some(hdr_obj) = obj
+            .get("headers")
+            .or_else(|| obj.get("http_headers"))
+            .and_then(|v| v.as_object())
+            && !hdr_obj.is_empty()
+        {
+            let mut hdr_tbl = Table::new();
+            for (k, v) in hdr_obj {
+                if let Some(s) = v.as_str() {
+                    hdr_tbl[k.as_str()] = toml_edit::value(s.to_string());
+                }
+            }
+            if !hdr_tbl.is_empty() {
+                srv["http_headers"] = Item::Table(hdr_tbl);
+            }
         }
     }
     let root_tbl = doc[root_key]
@@ -3251,16 +3533,16 @@ fn resolve_agent_mcp_extension_target(
     }
 }
 
-/// Surgically install or upgrade an MCP extension entry into a target Agent's config without
-/// disturbing existing unrelated MCP servers or user settings.
+/// Typed surgical MCP extension installer supporting `stdio`, `http`, and `sse` transports,
+/// optional `env` and `headers`, and format-native rendering across JSON, OpenCode JSONC, and Codex TOML.
 #[allow(clippy::too_many_arguments)]
-pub fn install_mcp_extension_for_agent(
+pub fn install_mcp_extension_typed(
     home_dir: &Path,
     project_dir: Option<&Path>,
     backups_dir: &Path,
     agent_id: &str,
     server_key: &str,
-    server_spec: &serde_json::Value,
+    spec: &McpExtensionSpec,
     scope: &str,
     override_path: Option<&Path>,
 ) -> Result<PathBuf, String> {
@@ -3276,27 +3558,7 @@ pub fn install_mcp_extension_for_agent(
     backup_if_exists(&safe_target, backups_dir, agent_id)?;
     let existing = fs::read_to_string(&safe_target).unwrap_or_default();
 
-    let formatted_val = if entry.id == "opencode" {
-        if let Some(url) = server_spec.get("url").and_then(|v| v.as_str()) {
-            serde_json::json!({ "type": "remote", "url": url })
-        } else {
-            let mut cmd = Vec::new();
-            if let Some(c) = server_spec.get("command").and_then(|v| v.as_str()) {
-                cmd.push(c.to_string());
-            }
-            if let Some(args) = server_spec.get("args").and_then(|v| v.as_array()) {
-                for a in args {
-                    if let Some(s) = a.as_str() {
-                        cmd.push(s.to_string());
-                    }
-                }
-            }
-            serde_json::json!({ "type": "local", "command": cmd })
-        }
-    } else {
-        server_spec.clone()
-    };
-
+    let formatted_val = format_mcp_spec_for_adapter(&entry, spec);
     let updated = match entry.mcp.format.as_str() {
         "toml" => upsert_toml_mcp_value(&existing, &entry.mcp.root_key, &safe_key, &formatted_val)?,
         _ => upsert_json_mcp_value(&existing, &entry.mcp.root_key, &safe_key, &formatted_val)?,
@@ -3308,6 +3570,338 @@ pub fn install_mcp_extension_for_agent(
     };
     atomic_write_with_policy(&target_path, &updated, policy)?;
     Ok(target_path)
+}
+
+/// Surgically install or upgrade an MCP extension entry into a target Agent's config without
+/// disturbing existing unrelated MCP servers or user settings.
+/// Strips non-standard metadata keys (`skill_id`, `sha256`) and supports `stdio`, `http`, `sse`, `env`, and `headers`.
+#[allow(clippy::too_many_arguments)]
+pub fn install_mcp_extension_for_agent(
+    home_dir: &Path,
+    project_dir: Option<&Path>,
+    backups_dir: &Path,
+    agent_id: &str,
+    server_key: &str,
+    server_spec: &serde_json::Value,
+    scope: &str,
+    override_path: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let spec = normalize_mcp_spec_from_json(server_spec);
+    install_mcp_extension_typed(
+        home_dir,
+        project_dir,
+        backups_dir,
+        agent_id,
+        server_key,
+        &spec,
+        scope,
+        override_path,
+    )
+}
+
+fn resolve_agent_plugin_root(
+    entry: &AdapterEntry,
+    home_dir: &Path,
+    project_dir: Option<&Path>,
+    slug: &str,
+    scope: &str,
+) -> Result<(PathBuf, bool), String> {
+    let safe_slug = sanitize_slug_segment(slug)?;
+    let is_project = scope.trim().eq_ignore_ascii_case("project");
+    if is_project {
+        let pdir = project_dir.ok_or_else(|| "项目级插件安装需要指定项目目录".to_string())?;
+        let root = match entry.id.as_str() {
+            "claude-code" | "claude-desktop" => pdir.join(".claude/plugins").join(&safe_slug),
+            "codex" => pdir.join(".codex/plugins").join(&safe_slug),
+            "gemini-cli" => pdir.join(".gemini/plugins").join(&safe_slug),
+            "antigravity" => pdir.join(".agents/plugins").join(&safe_slug),
+            "cursor" => pdir.join(".cursor/plugins").join(&safe_slug),
+            _ => pdir.join(".agents/plugins").join(&safe_slug),
+        };
+        return Ok((root, true));
+    }
+
+    let root = match entry.id.as_str() {
+        "claude-code" | "claude-desktop" => home_dir.join(".claude/plugins").join(&safe_slug),
+        "antigravity" => home_dir.join(".gemini/config/plugins").join(&safe_slug),
+        "gemini-cli" => home_dir.join(".gemini/plugins").join(&safe_slug),
+        "codex" => home_dir.join(".codex/plugins").join(&safe_slug),
+        "cursor" => home_dir.join(".cursor/plugins").join(&safe_slug),
+        "windsurf" => home_dir
+            .join(".codeium/windsurf/plugins")
+            .join(&safe_slug),
+        "cline" => home_dir.join(".cline/plugins").join(&safe_slug),
+        "codebuddy" => home_dir.join(".codebuddy/plugins").join(&safe_slug),
+        "trae" => home_dir.join(".trae/plugins").join(&safe_slug),
+        "qoder" => home_dir.join(".qoder/plugins").join(&safe_slug),
+        "kimi-code" => home_dir.join(".kimi-code/plugins").join(&safe_slug),
+        "opencode" => home_dir.join(".config/opencode/plugins").join(&safe_slug),
+        "factory-droid" => home_dir.join(".factory/plugins").join(&safe_slug),
+        "grok" => home_dir.join(".grok/plugins").join(&safe_slug),
+        "vscode" | "github-copilot" => home_dir.join(".vscode/plugins").join(&safe_slug),
+        _ => {
+            let agent_home = entry
+                .config_dirs
+                .first()
+                .map(|raw| expand_path_vars(raw, home_dir))
+                .unwrap_or_else(|| home_dir.join(".agents"));
+            agent_home.join("plugins").join(&safe_slug)
+        }
+    };
+    Ok((root, false))
+}
+
+/// Install a complete declarative Agent plugin bundle (`plugin.json`, bundled skills, bundled MCP servers,
+/// slash commands under `commands/<name>.md`, and `rules/AGENTS.md`) into the target Agent's native paths.
+/// Returns all written file paths.
+#[allow(clippy::too_many_arguments)]
+pub fn install_plugin_bundle_for_agent(
+    adapter_id: &str,
+    scope: &str,
+    home_dir: &Path,
+    project_dir: Option<&Path>,
+    backups_dir: &Path,
+    bundle: &PluginBundleSpec,
+    override_path: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
+    let safe_slug = sanitize_slug_segment(&bundle.slug)?;
+    let mut validated_skills = Vec::with_capacity(bundle.skills.len());
+    for sk in &bundle.skills {
+        validated_skills.push((sanitize_slug_segment(&sk.slug)?, sk.markdown.as_str()));
+    }
+    let mut validated_mcps = Vec::with_capacity(bundle.mcp_servers.len());
+    for (srv_key, mcp) in &bundle.mcp_servers {
+        validated_mcps.push((sanitize_slug_segment(srv_key)?, mcp));
+    }
+    let mut validated_cmds = Vec::with_capacity(bundle.slash_commands.len());
+    for cmd in &bundle.slash_commands {
+        validated_cmds.push((sanitize_slug_segment(&cmd.name)?, cmd.markdown.as_str()));
+    }
+
+    let registry = load_registry(override_path);
+    let entry = registry
+        .into_iter()
+        .find(|a| a.id == adapter_id)
+        .ok_or_else(|| format!("未知的 Agent 适配器 `{adapter_id}`"))?;
+    let (plugin_root, is_project) =
+        resolve_agent_plugin_root(&entry, home_dir, project_dir, &safe_slug, scope)?;
+    let aux_policy = match (is_project, project_dir) {
+        (true, Some(root)) => WritePolicy::Project { root },
+        _ => WritePolicy::GlobalAux,
+    };
+
+    let mut written_paths: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !written_paths.contains(&p) {
+            written_paths.push(p);
+        }
+    };
+
+    // 1. Write plugin manifest JSON
+    let manifest_path = plugin_root.join("plugin.json");
+    let resolved_manifest = if is_project {
+        let root = project_dir.ok_or_else(|| "缺少项目目录".to_string())?;
+        resolve_project_target(root, &manifest_path)?
+    } else {
+        resolve_global_write_target(&manifest_path)?
+    };
+    backup_if_exists(&resolved_manifest, backups_dir, adapter_id)?;
+    let manifest_json = serde_json::json!({
+        "plugin_id": bundle.plugin_id,
+        "slug": safe_slug,
+        "name": bundle.name,
+        "version": bundle.version,
+        "description": bundle.description,
+        "skills": validated_skills.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(),
+        "mcp_servers": validated_mcps.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        "slash_commands": validated_cmds.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+        "has_rules": bundle
+            .rules_markdown
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty()),
+    });
+    let manifest_str = serde_json::to_string_pretty(&manifest_json)
+        .map(|s| format!("{s}\n"))
+        .map_err(|e| e.to_string())?;
+    atomic_write_with_policy(&manifest_path, &manifest_str, aux_policy)?;
+    push_unique(manifest_path);
+
+    // 2. Install every bundled skill (both native Agent skill path and plugin-local skills/<slug>/SKILL.md)
+    for (sk_slug, sk_md) in &validated_skills {
+        let native_skill = install_skill_for_agent(
+            home_dir,
+            project_dir,
+            backups_dir,
+            adapter_id,
+            sk_slug,
+            sk_md,
+            scope,
+            override_path,
+        )?;
+        push_unique(native_skill);
+
+        let local_skill = plugin_root.join("skills").join(sk_slug).join("SKILL.md");
+        atomic_write_with_policy(&local_skill, sk_md, aux_policy)?;
+        push_unique(local_skill);
+    }
+
+    // 3. Mount every bundled MCP server (reusing canonical install_mcp_extension_typed)
+    for (srv_key, mcp) in &validated_mcps {
+        let spec = McpExtensionSpec {
+            transport: mcp.transport.clone(),
+            command: mcp.command.clone(),
+            args: mcp.args.clone(),
+            url: mcp.url.clone(),
+            env: mcp.env.clone(),
+            headers: mcp.headers.clone(),
+        };
+        let cfg_path = install_mcp_extension_typed(
+            home_dir,
+            project_dir,
+            backups_dir,
+            adapter_id,
+            srv_key,
+            &spec,
+            scope,
+            override_path,
+        )?;
+        push_unique(cfg_path);
+    }
+
+    // 4. Install slash commands under <plugin_root>/commands/<name>.md
+    for (cmd_name, cmd_md) in &validated_cmds {
+        let cmd_path = plugin_root.join("commands").join(format!("{cmd_name}.md"));
+        atomic_write_with_policy(&cmd_path, cmd_md, aux_policy)?;
+        push_unique(cmd_path);
+    }
+
+    // 5. Install rules_markdown under <plugin_root>/rules/AGENTS.md
+    if let Some(rules_md) = bundle
+        .rules_markdown
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let rules_path = plugin_root.join("rules/AGENTS.md");
+        atomic_write_with_policy(&rules_path, rules_md, aux_policy)?;
+        push_unique(rules_path);
+    }
+
+    Ok(written_paths)
+}
+
+/// Cleanly remove all files, empty directories, skills, and MCP server entries created for a plugin bundle,
+/// preserving all unrelated user configs and sibling extensions.
+#[allow(clippy::too_many_arguments)]
+pub fn remove_plugin_bundle_for_agent(
+    adapter_id: &str,
+    scope: &str,
+    home_dir: &Path,
+    project_dir: Option<&Path>,
+    backups_dir: &Path,
+    bundle: &PluginBundleSpec,
+    override_path: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
+    let safe_slug = sanitize_slug_segment(&bundle.slug)?;
+    let registry = load_registry(override_path);
+    let entry = registry
+        .into_iter()
+        .find(|a| a.id == adapter_id)
+        .ok_or_else(|| format!("未知的 Agent 适配器 `{adapter_id}`"))?;
+    let (plugin_root, is_project) =
+        resolve_agent_plugin_root(&entry, home_dir, project_dir, &safe_slug, scope)?;
+
+    let mut removed_paths: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !removed_paths.contains(&p) {
+            removed_paths.push(p);
+        }
+    };
+
+    let remove_managed_file = |path: &Path| -> Result<bool, String> {
+        let resolved = if is_project {
+            let root = project_dir.ok_or_else(|| "缺少项目目录".to_string())?;
+            resolve_project_target(root, path)?
+        } else {
+            resolve_global_write_target(path)?
+        };
+        if !resolved.is_file() {
+            return Ok(false);
+        }
+        backup_if_exists(&resolved, backups_dir, adapter_id)?;
+        fs::remove_file(&resolved)
+            .map_err(|e| format!("删除插件文件失败 ({}): {e}", resolved.display()))?;
+        Ok(true)
+    };
+
+    // 1. Remove bundled skills (both native Agent skill paths and plugin-local copies)
+    for sk in &bundle.skills {
+        let sk_slug = sanitize_slug_segment(&sk.slug)?;
+        if let Some(p) = remove_skill_for_agent(
+            home_dir,
+            project_dir,
+            backups_dir,
+            adapter_id,
+            &sk_slug,
+            scope,
+            override_path,
+        )? {
+            push_unique(p);
+        }
+        let local_skill = plugin_root.join("skills").join(&sk_slug).join("SKILL.md");
+        if remove_managed_file(&local_skill)? {
+            push_unique(local_skill.clone());
+        }
+        if let Some(parent) = local_skill.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+
+    // 2. Surgically remove bundled MCP server entries
+    for srv_key in bundle.mcp_servers.keys() {
+        let safe_key = sanitize_slug_segment(srv_key)?;
+        if let Some(p) = remove_mcp_extension_for_agent(
+            home_dir,
+            project_dir,
+            backups_dir,
+            adapter_id,
+            &safe_key,
+            scope,
+            override_path,
+        )? {
+            push_unique(p);
+        }
+    }
+
+    // 3. Remove slash commands
+    for cmd in &bundle.slash_commands {
+        let safe_cmd = sanitize_slug_segment(&cmd.name)?;
+        let cmd_path = plugin_root.join("commands").join(format!("{safe_cmd}.md"));
+        if remove_managed_file(&cmd_path)? {
+            push_unique(cmd_path);
+        }
+    }
+
+    // 4. Remove rules/AGENTS.md & plugin.json
+    let rules_path = plugin_root.join("rules/AGENTS.md");
+    if remove_managed_file(&rules_path)? {
+        push_unique(rules_path);
+    }
+    let manifest_path = plugin_root.join("plugin.json");
+    if remove_managed_file(&manifest_path)? {
+        push_unique(manifest_path);
+    }
+
+    // 5. Prune empty plugin subdirectories & plugin root (never deletes non-empty user dirs)
+    for dir in [
+        plugin_root.join("skills"),
+        plugin_root.join("commands"),
+        plugin_root.join("rules"),
+        plugin_root.clone(),
+    ] {
+        let _ = fs::remove_dir(dir);
+    }
+
+    Ok(removed_paths)
 }
 
 /// Surgically remove only `server_key` from a target Agent's MCP config, preserving all other entries.
@@ -3372,7 +3966,7 @@ pub fn verify_agent_recognizes_extension(
         .ok_or_else(|| format!("未知的 Agent 适配器 `{agent_id}`"))?;
 
     match kind {
-        "mcp_stdio" | "mcp_http" => {
+        "mcp_stdio" | "mcp_http" | "mcp_sse" => {
             let (target_path, safe_target, is_project) =
                 resolve_agent_mcp_extension_target(&entry, home_dir, project_dir, scope)?;
             let content = fs::read_to_string(&safe_target).map_err(|e| {
@@ -5778,5 +6372,391 @@ args = ["keep"]
         assert_eq!(pf_ready.status, "ready");
 
         let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn wave1_all_17_adapters_resolve_native_global_skill_paths_and_cursor_frontmatter() {
+        let home = temp_dir("wave1-17-skills");
+        let backups = home.join("backups");
+        let registry = load_registry(None);
+        assert_eq!(registry.len(), 17, "expected 17 built-in adapters");
+
+        let expected_paths: BTreeMap<&str, PathBuf> = BTreeMap::from([
+            ("claude-code", home.join(".claude/skills/demo-skill/SKILL.md")),
+            ("claude-desktop", home.join(".claude/skills/demo-skill/SKILL.md")),
+            ("codex", home.join(".codex/skills/demo-skill/SKILL.md")),
+            ("gemini-cli", home.join(".gemini/skills/demo-skill/SKILL.md")),
+            ("antigravity", home.join(".gemini/config/skills/demo-skill/SKILL.md")),
+            ("cursor", home.join(".cursor/rules/demo-skill.mdc")),
+            ("windsurf", home.join(".codeium/windsurf/memories/demo-skill.md")),
+            ("cline", home.join(".cline/skills/demo-skill/SKILL.md")),
+            ("codebuddy", home.join(".codebuddy/skills/demo-skill/SKILL.md")),
+            ("trae", home.join(".trae/skills/demo-skill/SKILL.md")),
+            ("qoder", home.join(".qoder/skills/demo-skill/SKILL.md")),
+            ("kimi-code", home.join(".kimi-code/skills/demo-skill/SKILL.md")),
+            ("opencode", home.join(".config/opencode/skills/demo-skill/SKILL.md")),
+            ("factory-droid", home.join(".factory/skills/demo-skill/SKILL.md")),
+            ("grok", home.join(".grok/skills/demo-skill/SKILL.md")),
+            ("vscode", home.join(".vscode/skills/demo-skill/SKILL.md")),
+            ("github-copilot", home.join(".vscode/skills/demo-skill/SKILL.md")),
+        ]);
+
+        let mut seen_distinct = std::collections::BTreeSet::new();
+        for entry in &registry {
+            let (resolved, is_proj) =
+                resolve_agent_skill_target_path(entry, &home, None, "demo-skill", "global")
+                    .unwrap();
+            assert!(!is_proj);
+            assert!(
+                !resolved.to_string_lossy().contains(".agents/skills"),
+                "adapter {} must NOT dump global skills into ~/.agents/skills: {}",
+                entry.id,
+                resolved.display()
+            );
+            let exp = expected_paths
+                .get(entry.id.as_str())
+                .unwrap_or_else(|| panic!("unexpected adapter {}", entry.id));
+            assert_eq!(
+                &resolved, exp,
+                "global skill path mismatch for adapter {}",
+                entry.id
+            );
+            seen_distinct.insert(resolved);
+        }
+        // 17 adapters across 15 distinct native tool families (only claude-code/claude-desktop & vscode/github-copilot share host dirs)
+        assert_eq!(seen_distinct.len(), 15);
+
+        // Project scope for vscode/github-copilot remains .agents/skills/<slug>/SKILL.md
+        let project = temp_dir("wave1-17-proj");
+        for id in ["vscode", "github-copilot"] {
+            let entry = registry.iter().find(|a| a.id == id).unwrap();
+            let (proj_path, is_proj) = resolve_agent_skill_target_path(
+                entry,
+                &home,
+                Some(&project),
+                "demo-skill",
+                "project",
+            )
+            .unwrap();
+            assert!(is_proj);
+            assert_eq!(proj_path, project.join(".agents/skills/demo-skill/SKILL.md"));
+        }
+
+        // Cursor auto-prepends YAML frontmatter when missing, and preserves existing frontmatter
+        let cursor_no_fm = install_skill_for_agent(
+            &home,
+            None,
+            &backups,
+            "cursor",
+            "no-fm",
+            "# Rule Body\nAlways write tests.\n",
+            "global",
+            None,
+        )
+        .unwrap();
+        assert_eq!(cursor_no_fm, home.join(".cursor/rules/no-fm.mdc"));
+        let raw_no_fm = fs::read_to_string(&cursor_no_fm).unwrap();
+        assert!(raw_no_fm.starts_with("---\ndescription: no-fm\nalwaysApply: false\n---\n\n# Rule Body"));
+
+        let cursor_with_fm = install_skill_for_agent(
+            &home,
+            None,
+            &backups,
+            "cursor",
+            "with-fm",
+            "---\ndescription: custom\nalwaysApply: true\n---\n# Custom\n",
+            "global",
+            None,
+        )
+        .unwrap();
+        let raw_with_fm = fs::read_to_string(&cursor_with_fm).unwrap();
+        assert!(raw_with_fm.starts_with("---\ndescription: custom\nalwaysApply: true\n---\n"));
+
+        let _ = fs::remove_dir_all(home);
+        let _ = fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn wave1_mcp_extension_stdio_http_sse_env_headers_and_strip_nonstandard_keys() {
+        let home = temp_dir("wave1-mcp");
+        let backups = home.join("backups");
+
+        // 1. JSON (claude-code): stdio with env + sse with headers; non-standard skill_id & sha256 MUST be stripped!
+        let claude_stdio = install_mcp_extension_for_agent(
+            &home,
+            None,
+            &backups,
+            "claude-code",
+            "demo-stdio",
+            &serde_json::json!({
+                "type": "mcp_stdio",
+                "command": "npx",
+                "args": ["-y", "@demo/mcp"],
+                "env": { "DEMO_TOKEN": "tok-123" },
+                "skill_id": "sk_should_strip",
+                "sha256": "deadbeef_should_strip"
+            }),
+            "global",
+            None,
+        )
+        .unwrap();
+        install_mcp_extension_for_agent(
+            &home,
+            None,
+            &backups,
+            "claude-code",
+            "demo-sse",
+            &serde_json::json!({
+                "type": "mcp_sse",
+                "url": "https://mcp.example.invalid/sse",
+                "headers": { "Authorization": "Bearer abc" },
+                "skill_id": "sk_sse_strip",
+                "sha256": "cafebabe"
+            }),
+            "global",
+            None,
+        )
+        .unwrap();
+        let claude_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&claude_stdio).unwrap()).unwrap();
+        let stdio_blk = &claude_val["mcpServers"]["demo-stdio"];
+        assert_eq!(stdio_blk["type"], "stdio");
+        assert_eq!(stdio_blk["command"], "npx");
+        assert_eq!(stdio_blk["env"]["DEMO_TOKEN"], "tok-123");
+        assert!(stdio_blk.get("skill_id").is_none());
+        assert!(stdio_blk.get("sha256").is_none());
+
+        let sse_blk = &claude_val["mcpServers"]["demo-sse"];
+        assert_eq!(sse_blk["type"], "sse");
+        assert_eq!(sse_blk["url"], "https://mcp.example.invalid/sse");
+        assert_eq!(sse_blk["headers"]["Authorization"], "Bearer abc");
+        assert!(sse_blk.get("skill_id").is_none());
+        assert!(sse_blk.get("sha256").is_none());
+
+        let ver_sse = verify_agent_recognizes_extension(
+            &home,
+            None,
+            "claude-code",
+            "mcp_sse",
+            "demo-sse",
+            "global",
+            None,
+        )
+        .unwrap();
+        assert!(ver_sse.contains("demo-sse"));
+
+        // 2. OpenCode JSONC: stdio -> local + environment; sse -> remote + headers (comments preserved!)
+        let oc_cfg = home.join(".config/opencode/opencode.jsonc");
+        fs::create_dir_all(oc_cfg.parent().unwrap()).unwrap();
+        fs::write(&oc_cfg, "{\n  // OpenCode comment\n  \"model\": \"demo\"\n}\n").unwrap();
+        install_mcp_extension_for_agent(
+            &home,
+            None,
+            &backups,
+            "opencode",
+            "oc-stdio",
+            &serde_json::json!({
+                "type": "stdio",
+                "command": "uvx",
+                "args": ["mcp-demo"],
+                "env": { "FOO": "bar" }
+            }),
+            "global",
+            None,
+        )
+        .unwrap();
+        install_mcp_extension_for_agent(
+            &home,
+            None,
+            &backups,
+            "opencode",
+            "oc-sse",
+            &serde_json::json!({
+                "type": "sse",
+                "url": "https://mcp.example.invalid/sse",
+                "headers": { "X-Api-Key": "k1" }
+            }),
+            "global",
+            None,
+        )
+        .unwrap();
+        let oc_raw = fs::read_to_string(&oc_cfg).unwrap();
+        assert!(oc_raw.contains("// OpenCode comment"));
+        let oc_val: serde_json::Value =
+            serde_json::from_str(&strip_json_comments(&oc_raw)).unwrap();
+        assert_eq!(oc_val["mcp"]["oc-stdio"]["type"], "local");
+        assert_eq!(oc_val["mcp"]["oc-stdio"]["command"], serde_json::json!(["uvx", "mcp-demo"]));
+        assert_eq!(oc_val["mcp"]["oc-stdio"]["environment"]["FOO"], "bar");
+        assert_eq!(oc_val["mcp"]["oc-sse"]["type"], "remote");
+        assert_eq!(oc_val["mcp"]["oc-sse"]["url"], "https://mcp.example.invalid/sse");
+        assert_eq!(oc_val["mcp"]["oc-sse"]["headers"]["X-Api-Key"], "k1");
+
+        // 3. Codex TOML: [mcp_servers.<slug>.env] and [mcp_servers.<slug>.http_headers]
+        install_mcp_extension_for_agent(
+            &home,
+            None,
+            &backups,
+            "codex",
+            "codex-stdio",
+            &serde_json::json!({
+                "type": "stdio",
+                "command": "npx",
+                "args": ["-y", "codex-mcp"],
+                "env": { "CODEX_ENV": "ok" },
+                "skill_id": "strip-me"
+            }),
+            "global",
+            None,
+        )
+        .unwrap();
+        install_mcp_extension_for_agent(
+            &home,
+            None,
+            &backups,
+            "codex",
+            "codex-http",
+            &serde_json::json!({
+                "type": "http",
+                "url": "https://mcp.example.invalid/http",
+                "headers": { "Authorization": "Bearer xyz" }
+            }),
+            "global",
+            None,
+        )
+        .unwrap();
+        let codex_raw = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(!codex_raw.contains("skill_id"));
+        let codex_doc: DocumentMut = codex_raw.parse().unwrap();
+        assert_eq!(
+            codex_doc["mcp_servers"]["codex-stdio"]["env"]["CODEX_ENV"].as_str(),
+            Some("ok")
+        );
+        assert_eq!(
+            codex_doc["mcp_servers"]["codex-http"]["url"].as_str(),
+            Some("https://mcp.example.invalid/http")
+        );
+        assert_eq!(
+            codex_doc["mcp_servers"]["codex-http"]["http_headers"]["Authorization"].as_str(),
+            Some("Bearer xyz")
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn wave1_plugin_bundle_install_and_clean_removal() {
+        let home = temp_dir("wave1-plugin");
+        let backups = home.join("backups");
+
+        // Seed an unrelated user MCP server in ~/.claude.json to verify surgical preservation
+        let claude_cfg = home.join(".claude.json");
+        fs::write(
+            &claude_cfg,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "mcpServers": {
+                    "keep-user-mcp": { "command": "uvx", "args": ["stay"] }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut mcp_servers = BTreeMap::new();
+        mcp_servers.insert(
+            "bundle-mcp".to_string(),
+            wpmmcc_protocol::PluginMcpEntry {
+                transport: "mcp_http".into(),
+                command: None,
+                args: vec![],
+                url: Some("https://plugin.example.invalid/mcp".into()),
+                env: BTreeMap::new(),
+                headers: BTreeMap::from([("X-Plugin".into(), "1".into())]),
+            },
+        );
+        let bundle = PluginBundleSpec {
+            plugin_id: "plg_suite".into(),
+            slug: "demo-suite".into(),
+            name: "Demo Suite".into(),
+            version: "1.2.0".into(),
+            description: "All-in-one plugin bundle".into(),
+            skills: vec![wpmmcc_protocol::PluginSkillEntry {
+                slug: "suite-skill".into(),
+                markdown: "# Suite Skill\nUse wisely.\n".into(),
+            }],
+            mcp_servers,
+            rules_markdown: Some("# Suite Rules\nFollow strict checks.\n".into()),
+            slash_commands: vec![wpmmcc_protocol::PluginSlashCommandEntry {
+                name: "audit".into(),
+                markdown: "# /audit\nRun audit.\n".into(),
+            }],
+        };
+
+        let written = install_plugin_bundle_for_agent(
+            "claude-code",
+            "global",
+            &home,
+            None,
+            &backups,
+            &bundle,
+            None,
+        )
+        .unwrap();
+        let plugin_root = home.join(".claude/plugins/demo-suite");
+        assert!(plugin_root.join("plugin.json").is_file());
+        assert!(plugin_root.join("skills/suite-skill/SKILL.md").is_file());
+        assert!(home.join(".claude/skills/suite-skill/SKILL.md").is_file());
+        assert!(plugin_root.join("commands/audit.md").is_file());
+        assert!(plugin_root.join("rules/AGENTS.md").is_file());
+        assert!(written.contains(&plugin_root.join("plugin.json")));
+        assert!(written.contains(&claude_cfg));
+
+        let cfg_after_install: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&claude_cfg).unwrap()).unwrap();
+        assert!(cfg_after_install["mcpServers"]["keep-user-mcp"].is_object());
+        assert_eq!(
+            cfg_after_install["mcpServers"]["bundle-mcp"]["url"],
+            "https://plugin.example.invalid/mcp"
+        );
+        assert_eq!(
+            cfg_after_install["mcpServers"]["bundle-mcp"]["headers"]["X-Plugin"],
+            "1"
+        );
+
+        // Also test antigravity native plugins path (~/.gemini/config/plugins/<slug>/plugin.json)
+        let agy_written = install_plugin_bundle_for_agent(
+            "antigravity",
+            "global",
+            &home,
+            None,
+            &backups,
+            &bundle,
+            None,
+        )
+        .unwrap();
+        assert!(home.join(".gemini/config/plugins/demo-suite/plugin.json").is_file());
+        assert!(home.join(".gemini/config/skills/suite-skill/SKILL.md").is_file());
+        assert!(!agy_written.is_empty());
+
+        // Remove cleanly from claude-code; user MCP server MUST survive!
+        let removed = remove_plugin_bundle_for_agent(
+            "claude-code",
+            "global",
+            &home,
+            None,
+            &backups,
+            &bundle,
+            None,
+        )
+        .unwrap();
+        assert!(!removed.is_empty());
+        assert!(!plugin_root.exists());
+        assert!(!home.join(".claude/skills/suite-skill/SKILL.md").exists());
+
+        let cfg_after_remove: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&claude_cfg).unwrap()).unwrap();
+        assert!(cfg_after_remove["mcpServers"]["keep-user-mcp"].is_object());
+        assert!(cfg_after_remove["mcpServers"].get("bundle-mcp").is_none());
+
+        let _ = fs::remove_dir_all(home);
     }
 }

@@ -356,6 +356,14 @@ impl CommandBus {
                             "active_simulated".to_string()
                         };
                     } else if int_store.view.cf_tunnel.token_configured {
+                        if int_store.view.cf_tunnel.account_id.trim().is_empty() {
+                            return Err(CommandError {
+                                code: ErrorCode::ValidationFailed,
+                                message: "Cloudflare Tunnel 缺少必填的 cf_tunnel_account_id".into(),
+                                hint: "请在集成设置中填写有效的 Cloudflare Account ID。".into(),
+                                retryable: false,
+                            });
+                        }
                         let synced = self
                             .sync_tunnel_route_remote(
                                 req.project_id.as_deref().unwrap_or(""),
@@ -364,16 +372,16 @@ impl CommandBus {
                                 local_target,
                             )
                             .await;
-                        if synced.is_none() && !int_store.view.cf_tunnel.api_base_url.trim().is_empty() {
+                        let Some(synced_status) = synced else {
                             return Err(CommandError {
                                 code: ErrorCode::EnvUnavailable,
-                                message: "Cloudflare Tunnel API 同步失败".into(),
-                                hint: "请核对 CF Account ID、API Token 与网络连通性。".into(),
+                                message: "Cloudflare Tunnel API 同步失败（已 Fail-Closed 拒绝假激活）".into(),
+                                hint: "请核对 CF Account ID、API Token 与网络连通性，或在模拟模式下配置回环模拟服务地址。".into(),
                                 retryable: true,
                             });
-                        }
+                        };
                         let _cf_bin = cloudflared_available();
-                        status = "active".to_string();
+                        status = synced_status;
                     } else {
                         status = "configured_awaiting_cf_token".to_string();
                     }
@@ -381,6 +389,14 @@ impl CommandBus {
                 #[cfg(not(any(test, feature = "mock-suite")))]
                 {
                     if int_store.view.cf_tunnel.token_configured {
+                        if int_store.view.cf_tunnel.account_id.trim().is_empty() {
+                            return Err(CommandError {
+                                code: ErrorCode::ValidationFailed,
+                                message: "Cloudflare Tunnel 缺少必填的 cf_tunnel_account_id".into(),
+                                hint: "请在集成设置中填写有效的 Cloudflare Account ID。".into(),
+                                retryable: false,
+                            });
+                        }
                         let synced = self
                             .sync_tunnel_route_remote(
                                 req.project_id.as_deref().unwrap_or(""),
@@ -389,16 +405,16 @@ impl CommandBus {
                                 local_target,
                             )
                             .await;
-                        if synced.is_none() && !int_store.view.cf_tunnel.api_base_url.trim().is_empty() {
+                        let Some(synced_status) = synced else {
                             return Err(CommandError {
                                 code: ErrorCode::EnvUnavailable,
-                                message: "Cloudflare Tunnel API 同步失败".into(),
-                                hint: "请核对 CF Account ID、API Token 与网络连通性。".into(),
+                                message: "Cloudflare Tunnel API 同步失败（已 Fail-Closed 拒绝假激活）".into(),
+                                hint: "请核对 CF Account ID、API Token 与网络连通性，或在模拟模式下配置回环模拟服务地址。".into(),
                                 retryable: true,
                             });
-                        }
+                        };
                         let _cf_bin = cloudflared_available();
-                        status = "active".to_string();
+                        status = synced_status;
                     } else if sim.enabled {
                         status = "active_simulated".to_string();
                     } else {

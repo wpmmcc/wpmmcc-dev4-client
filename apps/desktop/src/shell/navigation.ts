@@ -39,6 +39,7 @@ export type GlobalViewId =
   | "workflows"
   | "containers"
   | "servers"
+  | "integrations"
   | "org_admin"
   | "tasks"
   | "settings"
@@ -96,6 +97,7 @@ export const GLOBAL_VIEWS: readonly GlobalViewDef[] = [
   { id: "workflows", labelKey: "shellGlobalWorkflows", descKey: "shellGlobalWorkflowsDesc", icon: Workflow, navGroup: "secondary" },
   { id: "tasks", labelKey: "shellGlobalTasks", descKey: "shellGlobalTasksDesc", icon: ListChecks, navGroup: "secondary" },
   { id: "servers", labelKey: "shellGlobalServers", descKey: "shellGlobalServersDesc", icon: Server, navGroup: "secondary" },
+  { id: "integrations", labelKey: "shellGlobalIntegrations", descKey: "shellGlobalIntegrationsDesc", icon: Link2, navGroup: "secondary" },
   { id: "settings", labelKey: "shellGlobalSettings", descKey: "shellGlobalSettingsDesc", icon: Settings, navGroup: "secondary" },
   {
     id: "templates",
@@ -132,6 +134,7 @@ export const SECONDARY_GLOBAL_VIEW_IDS: readonly GlobalViewId[] = [
   "workflows",
   "tasks",
   "servers",
+  "integrations",
   "settings",
 ];
 

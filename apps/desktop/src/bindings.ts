@@ -459,6 +459,23 @@ export type CapabilityResources_Serialize = {
 	min_vram_mb: number | null,
 };
 
+/**  Complete catalog taxonomy bundle signed inside official catalog v3 snapshots. */
+export type CatalogTaxonomyBundle = CatalogTaxonomyBundle_Serialize | CatalogTaxonomyBundle_Deserialize;
+
+/**  Complete catalog taxonomy bundle signed inside official catalog v3 snapshots. */
+export type CatalogTaxonomyBundle_Deserialize = {
+	categories?: TaxonomyCategorySpec_Deserialize[],
+	subcategories?: TaxonomySubcategorySpec_Deserialize[],
+	tags?: TaxonomyTagSpec_Deserialize[],
+};
+
+/**  Complete catalog taxonomy bundle signed inside official catalog v3 snapshots. */
+export type CatalogTaxonomyBundle_Serialize = {
+	categories: TaxonomyCategorySpec_Serialize[],
+	subcategories: TaxonomySubcategorySpec_Serialize[],
+	tags: TaxonomyTagSpec_Serialize[],
+};
+
 /**  Plain acceptance step attached to a testing submission. */
 export type ChecklistItem = {
 	step: number,
@@ -1197,6 +1214,10 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	target_agents?: string[],
 	inline_content_override?: string | null,
 	project_dir_override?: string | null,
+	env_vars?: { [key in string]: string },
+	headers?: { [key in string]: string },
+	extra_args?: string[],
+	scope?: string | null,
 } } | { command: "skill_upgrade"; params: {
 	skill_id: string,
 	target_agents?: string[],
@@ -1592,6 +1613,29 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	bindings: ProjectResourceBindingsDto_Deserialize,
 } } | { command: "org_template_materialize"; params: {
 	req: OrgTemplateMaterializeReq_Deserialize,
+} } | { command: "installed_extensions_list"; params: {
+	workspace_id?: string | null,
+} } | { command: "skill_rollback"; params: {
+	req: SkillRollbackReq_Deserialize,
+} } | { command: "custom_mcp_mount"; params: {
+	req: CustomMcpMountReq_Deserialize,
+} } | { command: "backup_plan_test"; params: {
+	plan_id: string,
+} } | { command: "remote_target_probe"; params: {
+	target_id: string,
+} } | { command: "byo_model_config_delete"; params: {
+	workspace_id: string,
+	config_id: string,
+} } | { command: "byo_model_config_test"; params: {
+	workspace_id: string,
+	config_id: string,
+} } | { command: "workflow_templates_list"; params: {
+	query?: string | null,
+	primary_category?: string | null,
+} } | { command: "workflow_template_instantiate"; params: {
+	workspace_id: string,
+	template_id: string,
+	project_dir?: string | null,
 } };
 
 /**  Strongly-typed command union routed through `CommandBus::dispatch`. */
@@ -2245,6 +2289,10 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	target_agents: string[],
 	inline_content_override: string | null,
 	project_dir_override: string | null,
+	env_vars: { [key in string]: string },
+	headers: { [key in string]: string },
+	extra_args: string[],
+	scope: string | null,
 } } | { command: "skill_upgrade"; params: {
 	skill_id: string,
 	target_agents: string[],
@@ -2640,6 +2688,29 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	bindings: ProjectResourceBindingsDto_Serialize,
 } } | { command: "org_template_materialize"; params: {
 	req: OrgTemplateMaterializeReq_Serialize,
+} } | { command: "installed_extensions_list"; params: {
+	workspace_id: string | null,
+} } | { command: "skill_rollback"; params: {
+	req: SkillRollbackReq_Serialize,
+} } | { command: "custom_mcp_mount"; params: {
+	req: CustomMcpMountReq_Serialize,
+} } | { command: "backup_plan_test"; params: {
+	plan_id: string,
+} } | { command: "remote_target_probe"; params: {
+	target_id: string,
+} } | { command: "byo_model_config_delete"; params: {
+	workspace_id: string,
+	config_id: string,
+} } | { command: "byo_model_config_test"; params: {
+	workspace_id: string,
+	config_id: string,
+} } | { command: "workflow_templates_list"; params: {
+	query: string | null,
+	primary_category: string | null,
+} } | { command: "workflow_template_instantiate"; params: {
+	workspace_id: string,
+	template_id: string,
+	project_dir: string | null,
 } };
 
 /**  Client invocation surfaces supported by a command (`A-02`). */
@@ -2713,6 +2784,37 @@ export type ContainerSynthesisPlan_Serialize = {
 	estimated_memory_mb: number,
 	estimated_cpu_millis: number,
 	uses_containers: boolean,
+};
+
+/**  Request payload to mount a custom stdio / http / sse MCP server into target Agents (`mcp.custom_mount`). */
+export type CustomMcpMountReq = CustomMcpMountReq_Serialize | CustomMcpMountReq_Deserialize;
+
+/**  Request payload to mount a custom stdio / http / sse MCP server into target Agents (`mcp.custom_mount`). */
+export type CustomMcpMountReq_Deserialize = {
+	name: string,
+	slug: string,
+	transport: string,
+	command_or_url: string,
+	args?: string[],
+	env_vars?: { [key in string]: string },
+	headers?: { [key in string]: string },
+	scope?: string,
+	target_agents?: string[],
+	project_dir_override?: string | null,
+};
+
+/**  Request payload to mount a custom stdio / http / sse MCP server into target Agents (`mcp.custom_mount`). */
+export type CustomMcpMountReq_Serialize = {
+	name: string,
+	slug: string,
+	transport: string,
+	command_or_url: string,
+	args: string[],
+	env_vars: { [key in string]: string },
+	headers: { [key in string]: string },
+	scope: string,
+	target_agents: string[],
+	project_dir_override?: string,
 };
 
 /**  Connect or register a `DataConnection` app (`data_connection.connect`). */
@@ -3502,6 +3604,54 @@ export type IndustrySolutionInstallReq_Serialize = {
 	api_base_url: string | null,
 };
 
+/**  Installed Skill / MCP / Plugin extension record returned by `skill.installed_list`. */
+export type InstalledExtensionRecord = InstalledExtensionRecord_Serialize | InstalledExtensionRecord_Deserialize;
+
+/**  Installed Skill / MCP / Plugin extension record returned by `skill.installed_list`. */
+export type InstalledExtensionRecord_Deserialize = {
+	skill_id: string,
+	slug: string,
+	name?: string,
+	kind: string,
+	version?: string,
+	content_sha256?: string,
+	scope?: string,
+	target_agents?: string[],
+	mounted_paths?: string[],
+	installed_at?: string,
+	has_backup?: boolean,
+};
+
+/**  Installed Skill / MCP / Plugin extension record returned by `skill.installed_list`. */
+export type InstalledExtensionRecord_Serialize = {
+	skill_id: string,
+	slug: string,
+	name: string,
+	kind: string,
+	version: string,
+	content_sha256: string,
+	scope: string,
+	target_agents: string[],
+	mounted_paths: string[],
+	installed_at: string,
+	has_backup: boolean,
+};
+
+/**  Response payload for `skill.installed_list`. */
+export type InstalledExtensionsListResp = InstalledExtensionsListResp_Serialize | InstalledExtensionsListResp_Deserialize;
+
+/**  Response payload for `skill.installed_list`. */
+export type InstalledExtensionsListResp_Deserialize = {
+	ok: boolean,
+	items?: InstalledExtensionRecord_Deserialize[],
+};
+
+/**  Response payload for `skill.installed_list`. */
+export type InstalledExtensionsListResp_Serialize = {
+	ok: boolean,
+	items: InstalledExtensionRecord_Serialize[],
+};
+
 /**  Issue lifecycle state (`DOC-05`). */
 export type IssueStatus = "open" | "in_progress" | "ready_for_retest" | "closed" | "reopened";
 
@@ -4062,6 +4212,70 @@ export type PermissionLevel =
 "l2_controlled_env" | 
 /**  Human-only high-risk action. NEVER exposed in MCP; blocked for non-interactive CLI. */
 "l3_human_only";
+
+/**  Complete declarative Agent plugin bundle specification (manifest + skills + MCP + rules + slash commands). */
+export type PluginBundleSpec = PluginBundleSpec_Serialize | PluginBundleSpec_Deserialize;
+
+/**  Complete declarative Agent plugin bundle specification (manifest + skills + MCP + rules + slash commands). */
+export type PluginBundleSpec_Deserialize = {
+	plugin_id: string,
+	slug: string,
+	name: string,
+	version?: string,
+	description?: string,
+	skills?: PluginSkillEntry[],
+	mcp_servers?: { [key in string]: PluginMcpEntry_Deserialize },
+	rules_markdown?: string | null,
+	slash_commands?: PluginSlashCommandEntry[],
+};
+
+/**  Complete declarative Agent plugin bundle specification (manifest + skills + MCP + rules + slash commands). */
+export type PluginBundleSpec_Serialize = {
+	plugin_id: string,
+	slug: string,
+	name: string,
+	version: string,
+	description: string,
+	skills: PluginSkillEntry[],
+	mcp_servers: { [key in string]: PluginMcpEntry_Serialize },
+	rules_markdown?: string,
+	slash_commands: PluginSlashCommandEntry[],
+};
+
+/**  Bundled MCP server entry inside a `PluginBundleSpec`. */
+export type PluginMcpEntry = PluginMcpEntry_Serialize | PluginMcpEntry_Deserialize;
+
+/**  Bundled MCP server entry inside a `PluginBundleSpec`. */
+export type PluginMcpEntry_Deserialize = {
+	transport: string,
+	command?: string | null,
+	args?: string[],
+	url?: string | null,
+	env?: { [key in string]: string },
+	headers?: { [key in string]: string },
+};
+
+/**  Bundled MCP server entry inside a `PluginBundleSpec`. */
+export type PluginMcpEntry_Serialize = {
+	transport: string,
+	command?: string,
+	args: string[],
+	url?: string,
+	env: { [key in string]: string },
+	headers: { [key in string]: string },
+};
+
+/**  Bundled `SKILL.md` entry inside a `PluginBundleSpec`. */
+export type PluginSkillEntry = {
+	slug: string,
+	markdown: string,
+};
+
+/**  Bundled slash command entry inside a `PluginBundleSpec`. */
+export type PluginSlashCommandEntry = {
+	name: string,
+	markdown: string,
+};
 
 /**  Live status of the local Axum reverse-proxy preview server. */
 export type PreviewProxyInfo = PreviewProxyInfo_Serialize | PreviewProxyInfo_Deserialize;
@@ -4799,6 +5013,88 @@ export type SetupCheckReport_Serialize = {
 	checks: SetupCheckItem_Serialize[],
 };
 
+/**  Request payload to roll back an installed Skill / MCP / Plugin from its backup (`skill.rollback`). */
+export type SkillRollbackReq = SkillRollbackReq_Serialize | SkillRollbackReq_Deserialize;
+
+/**  Request payload to roll back an installed Skill / MCP / Plugin from its backup (`skill.rollback`). */
+export type SkillRollbackReq_Deserialize = {
+	skill_id: string,
+	scope?: string,
+	target_agents?: string[],
+	project_dir_override?: string | null,
+};
+
+/**  Request payload to roll back an installed Skill / MCP / Plugin from its backup (`skill.rollback`). */
+export type SkillRollbackReq_Serialize = {
+	skill_id: string,
+	scope: string,
+	target_agents: string[],
+	project_dir_override?: string,
+};
+
+/**  Primary category entry inside dynamic `CatalogTaxonomyBundle`. */
+export type TaxonomyCategorySpec = TaxonomyCategorySpec_Serialize | TaxonomyCategorySpec_Deserialize;
+
+/**  Primary category entry inside dynamic `CatalogTaxonomyBundle`. */
+export type TaxonomyCategorySpec_Deserialize = {
+	id: string,
+	label_zh: string,
+	label_en: string,
+	sort_order?: number,
+	enabled?: boolean,
+};
+
+/**  Primary category entry inside dynamic `CatalogTaxonomyBundle`. */
+export type TaxonomyCategorySpec_Serialize = {
+	id: string,
+	label_zh: string,
+	label_en: string,
+	sort_order: number,
+	enabled: boolean,
+};
+
+/**  Subcategory entry inside dynamic `CatalogTaxonomyBundle`. */
+export type TaxonomySubcategorySpec = TaxonomySubcategorySpec_Serialize | TaxonomySubcategorySpec_Deserialize;
+
+/**  Subcategory entry inside dynamic `CatalogTaxonomyBundle`. */
+export type TaxonomySubcategorySpec_Deserialize = {
+	id: string,
+	primary_id: string,
+	label_zh: string,
+	label_en: string,
+	sort_order?: number,
+	enabled?: boolean,
+};
+
+/**  Subcategory entry inside dynamic `CatalogTaxonomyBundle`. */
+export type TaxonomySubcategorySpec_Serialize = {
+	id: string,
+	primary_id: string,
+	label_zh: string,
+	label_en: string,
+	sort_order: number,
+	enabled: boolean,
+};
+
+/**  Curated tag & synonym entry inside dynamic `CatalogTaxonomyBundle`. */
+export type TaxonomyTagSpec = TaxonomyTagSpec_Serialize | TaxonomyTagSpec_Deserialize;
+
+/**  Curated tag & synonym entry inside dynamic `CatalogTaxonomyBundle`. */
+export type TaxonomyTagSpec_Deserialize = {
+	id: string,
+	label_zh: string,
+	synonyms?: string[],
+	enabled?: boolean,
+};
+
+/**  Curated tag & synonym entry inside dynamic `CatalogTaxonomyBundle`. */
+export type TaxonomyTagSpec_Serialize = {
+	id: string,
+	label_zh: string,
+	synonyms: string[],
+	enabled: boolean,
+};
+
 /**  Summary of the workspace `.template-lock.json` provenance & managed-file binding. */
 export type TemplateLockSummary = TemplateLockSummary_Serialize | TemplateLockSummary_Deserialize;
 
@@ -5257,6 +5553,62 @@ export type WorkflowRunnerDeployReq_Serialize = {
 	target_host_id: string,
 	host_port: number | null,
 	runner_name: string | null,
+};
+
+/**  Curated workflow template item served by official catalog and instantiated into workspaces. */
+export type WorkflowTemplateItem = WorkflowTemplateItem_Serialize | WorkflowTemplateItem_Deserialize;
+
+/**  Curated workflow template item served by official catalog and instantiated into workspaces. */
+export type WorkflowTemplateItem_Deserialize = {
+	template_id: string,
+	slug: string,
+	name: string,
+	primary_category: string,
+	subcategory?: string,
+	description?: string,
+	tags?: string[],
+	version?: string,
+	workflow_json: string,
+	sha256?: string,
+	status?: string,
+	updated_at?: string,
+};
+
+/**  Curated workflow template item served by official catalog and instantiated into workspaces. */
+export type WorkflowTemplateItem_Serialize = {
+	template_id: string,
+	slug: string,
+	name: string,
+	primary_category: string,
+	subcategory: string,
+	description: string,
+	tags: string[],
+	version: string,
+	workflow_json: string,
+	sha256: string,
+	status: string,
+	updated_at: string,
+};
+
+/**  List response for `workflow.templates.list` / `GET /v1/catalog/workflow-templates`. */
+export type WorkflowTemplateListResponse = WorkflowTemplateListResponse_Serialize | WorkflowTemplateListResponse_Deserialize;
+
+/**  List response for `workflow.templates.list` / `GET /v1/catalog/workflow-templates`. */
+export type WorkflowTemplateListResponse_Deserialize = {
+	ok: boolean,
+	catalog_version?: string,
+	sequence?: number | null,
+	items?: WorkflowTemplateItem_Deserialize[],
+	sync_source?: string,
+};
+
+/**  List response for `workflow.templates.list` / `GET /v1/catalog/workflow-templates`. */
+export type WorkflowTemplateListResponse_Serialize = {
+	ok: boolean,
+	catalog_version: string,
+	sequence: number | null,
+	items: WorkflowTemplateItem_Serialize[],
+	sync_source: string,
 };
 
 /**  Declarative workflow trigger specification (Manual / Cron / Webhook). */

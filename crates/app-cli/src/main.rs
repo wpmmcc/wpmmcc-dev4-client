@@ -3880,6 +3880,10 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 target_agents: agents,
                 inline_content_override: None,
                 project_dir_override: target_project_dir,
+                env_vars: Default::default(),
+                headers: Default::default(),
+                extra_args: vec![],
+                scope: None,
             },
             SkillSub::Upgrade {
                 skill_id,

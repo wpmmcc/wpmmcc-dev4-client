@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -2937,6 +2937,22 @@ impl CommandBus {
                 self.upsert_byo_model_config(caller, req).await
             }
 
+            CommandRequest::ByoModelConfigDelete {
+                workspace_id,
+                config_id,
+            } => {
+                self.delete_byo_model_config(caller, workspace_id, config_id)
+                    .await
+            }
+
+            CommandRequest::ByoModelConfigTest {
+                workspace_id,
+                config_id,
+            } => {
+                self.test_byo_model_config(caller, workspace_id, config_id)
+                    .await
+            }
+
             _ => Err(wf_err(
                 ErrorCode::InvalidParams,
                 "unsupported workflow command",
@@ -3019,6 +3035,136 @@ impl CommandBus {
             wf_err(ErrorCode::InternalError, format!("写入 BYO Model 配置失败: {e}"), "")
         })?;
         Ok(json!({ "config": cfg }))
+    }
+
+    /// Wave 2: `workflow.byo_model.delete` — removes BYO model provider config from store and purges its Vault secret.
+    async fn delete_byo_model_config(
+        &self,
+        caller: &CallerContext,
+        workspace_id: &str,
+        config_id: &str,
+    ) -> Result<Value, CommandError> {
+        let (_reg, ws_id) = self
+            .authorize_workflow_ws(
+                caller,
+                Some(workspace_id).filter(|s| !s.trim().is_empty()),
+                FadeAction::WorkflowManage,
+            )
+            .await?;
+        let clean_id = validate_safe_id(config_id, "config_id")?;
+        let mut list = self.load_byo_model_configs(&ws_id)?;
+        let before = list.len();
+        list.retain(|item| item.config_id != clean_id);
+        if list.len() == before {
+            return Err(wf_err(
+                ErrorCode::InvalidParams,
+                format!("未找到 BYO 模型配置 `{clean_id}`"),
+                "请先通过 workflow.byo_model.list 确认配置 ID。",
+            ));
+        }
+        let path = self.byo_models_file_path(&ws_id)?;
+        atomic_write_json_with_options(&path, &list, &atomic_opts_0600()).map_err(|e| {
+            wf_err(ErrorCode::InternalError, format!("更新 BYO Model 列表失败: {e}"), "")
+        })?;
+        let _ = self
+            .effective_secrets()
+            .delete(BYO_MODELS_SECRET_NS, &ws_id, &clean_id);
+        Ok(json!({
+            "ok": true,
+            "workspace_id": ws_id,
+            "config_id": clean_id,
+            "deleted": true,
+        }))
+    }
+
+    /// Wave 2: `workflow.byo_model.test` — probes configured OpenAI/Anthropic `base_url` (`GET /models`)
+    /// with SSRF protection and returns `{ ok, latency_ms, status_code, model }`.
+    async fn test_byo_model_config(
+        &self,
+        caller: &CallerContext,
+        workspace_id: &str,
+        config_id: &str,
+    ) -> Result<Value, CommandError> {
+        let (_reg, ws_id) = self
+            .authorize_workflow_ws(
+                caller,
+                Some(workspace_id).filter(|s| !s.trim().is_empty()),
+                FadeAction::WorkflowManage,
+            )
+            .await?;
+        let clean_id = validate_safe_id(config_id, "config_id")?;
+        let list = self.load_byo_model_configs(&ws_id)?;
+        let cfg = list
+            .into_iter()
+            .find(|item| item.config_id == clean_id)
+            .ok_or_else(|| {
+                wf_err(
+                    ErrorCode::InvalidParams,
+                    format!("未找到 BYO 模型配置 `{clean_id}`"),
+                    "请先保存模型配置后再执行连通性测试。",
+                )
+            })?;
+
+        // SSRF guard (blocks metadata 169.254.169.254, allows explicit local/LAN CPA endpoints)
+        validate_outbound_url(&cfg.base_url, UrlPolicy::ExplicitLocalOrLanAllowed)
+            .map_err(engine_err_to_cmd)?;
+
+        let api_key = self
+            .effective_secrets()
+            .get(BYO_MODELS_SECRET_NS, &ws_id, &clean_id)
+            .map_err(|e| wf_err(ErrorCode::VaultLocked, e.to_string(), "请先解锁凭据保险箱。"))?
+            .unwrap_or_default();
+
+        let base_trimmed = cfg.base_url.trim().trim_end_matches('/');
+        let probe_url = if base_trimmed.ends_with("/models") {
+            base_trimmed.to_string()
+        } else {
+            format!("{base_trimmed}/models")
+        };
+        let client = build_ssrf_safe_http_client(10).map_err(engine_err_to_cmd)?;
+        let mut req_builder = client.get(&probe_url).header("User-Agent", "wpmmcc-dev/2.0");
+        if cfg.provider_kind.eq_ignore_ascii_case("anthropic") {
+            if !api_key.trim().is_empty() {
+                req_builder = req_builder.header("x-api-key", api_key.trim());
+            }
+            req_builder = req_builder.header("anthropic-version", "2023-06-01");
+        } else if !api_key.trim().is_empty() {
+            req_builder = req_builder.bearer_auth(api_key.trim());
+        }
+
+        let started = Instant::now();
+        let resp = req_builder.send().await.map_err(|e| {
+            wf_err(
+                ErrorCode::EnvUnavailable,
+                format!("探测 BYO 模型端点 `{probe_url}` 失败: {e}"),
+                "请检查模型服务 base_url、API Key 与网络连通性。",
+            )
+        })?;
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let status_code = resp.status().as_u16();
+        let ok = resp.status().is_success();
+        let body_text = resp.text().await.unwrap_or_default();
+        let error = if ok {
+            Value::Null
+        } else {
+            let mut snippet = body_text.chars().take(240).collect::<String>();
+            if !api_key.is_empty() {
+                snippet = snippet.replace(&api_key, "[REDACTED]");
+            }
+            Value::String(redact_workflow_secrets(&snippet, &[]))
+        };
+
+        Ok(json!({
+            "ok": ok,
+            "workspace_id": ws_id,
+            "config_id": clean_id,
+            "provider_kind": cfg.provider_kind,
+            "base_url": cfg.base_url,
+            "model": cfg.model,
+            "status_code": status_code,
+            "latency_ms": latency_ms,
+            "error": error,
+        }))
     }
 
     async fn ensure_ssh_runner_tunnel(
@@ -4612,6 +4758,117 @@ mod tests {
             assert_eq!(run_rec["status"], json!("failed"));
             assert_eq!(run_rec["error_code"], json!("ValidationFailed"));
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wave2_byo_model_config_test_and_delete_work_end_to_end() {
+        use axum::{Router, http::HeaderMap, http::StatusCode, routing::get};
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/v1/models",
+            get(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth == "Bearer sk-wave2-test-key" {
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({ "data": [{ "id": "gpt-4o-mini" }] })),
+                    )
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        axum::Json(json!({ "error": "unauthorized" })),
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("byo_w2_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let bus = CommandBus::new_test_unlocked(crate::ProfileConfig::resolve_with_home(
+            &dir,
+            Some("byow2"),
+        ));
+        let caller = CallerContext::HumanUi;
+
+        let up = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::ByoModelConfigUpsert {
+                    req: ByoModelConfigUpsertReq {
+                        workspace_id: Some("personal".into()),
+                        config_id: Some("byo_probe_1".into()),
+                        name: "Local OpenAI Compat".into(),
+                        provider_kind: "openai".into(),
+                        base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+                        model: "gpt-4o-mini".into(),
+                        api_key: Some("sk-wave2-test-key".into()),
+                    },
+                },
+            )
+            .await;
+        assert!(up.ok, "{:?}", up.error);
+
+        // Test succeeds with valid Vault Bearer token
+        let tested = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::ByoModelConfigTest {
+                    workspace_id: "personal".into(),
+                    config_id: "byo_probe_1".into(),
+                },
+            )
+            .await;
+        assert!(tested.ok, "{:?}", tested.error);
+        let tdata = tested.data.unwrap();
+        assert_eq!(tdata["ok"], true);
+        assert_eq!(tdata["status_code"], 200);
+        assert_eq!(tdata["model"], "gpt-4o-mini");
+        assert!(tdata["latency_ms"].as_u64().is_some());
+
+        // Delete removes config from store AND deletes Vault secret
+        let deleted = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::ByoModelConfigDelete {
+                    workspace_id: "personal".into(),
+                    config_id: "byo_probe_1".into(),
+                },
+            )
+            .await;
+        assert!(deleted.ok, "{:?}", deleted.error);
+        assert_eq!(deleted.data.unwrap()["deleted"], true);
+        assert!(
+            bus.effective_secrets()
+                .get(BYO_MODELS_SECRET_NS, "personal", "byo_probe_1")
+                .unwrap()
+                .is_none(),
+            "Vault secret must be purged on delete"
+        );
+        let listed = bus
+            .dispatch(
+                &caller,
+                None,
+                CommandRequest::ByoModelConfigList {
+                    workspace_id: Some("personal".into()),
+                },
+            )
+            .await;
+        assert!(listed.data.unwrap()["configs"].as_array().unwrap().is_empty());
+
+        srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -21,11 +21,11 @@
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use chrono::Utc;
+use chrono::{Datelike, Timelike, Utc};
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use ring::hmac;
 use ring::pbkdf2;
@@ -1183,6 +1183,144 @@ impl CommandBus {
         }))
     }
 
+    /// Wave 2: `backup.plan.test` — non-destructively probes the plan's configured OSS/COS/OBS/R2/S3/MinIO/WebDAV
+    /// endpoint using `transport_list_prefix` with decrypted Vault credentials.
+    pub(crate) async fn handle_backup_plan_test(
+        &self,
+        caller: &CallerContext,
+        plan_id: &str,
+    ) -> Result<Value, CommandError> {
+        let clean_id = plan_id.trim();
+        if clean_id.is_empty() {
+            return Err(err_bad("plan_id 不能为空"));
+        }
+        let reg = self.load_fade_registry()?;
+        // Search active workspace first, then other workspaces if needed.
+        let mut candidate_ws_ids: Vec<String> = vec![reg.active_workspace_id.clone()];
+        for ws in &reg.workspaces {
+            if !candidate_ws_ids.contains(&ws.workspace_id) {
+                candidate_ws_ids.push(ws.workspace_id.clone());
+            }
+        }
+        let mut found: Option<(String, PathBuf, BackupPlanRecord)> = None;
+        for ws_id in candidate_ws_ids {
+            if let Ok(store_dir) = self.v2_store_dir_for_ws(&ws_id) {
+                let plans_file = store_dir.join("backup-plans.json");
+                if let Ok(plans) = read_json_vec::<BackupPlanRecord>(&plans_file)
+                    && let Some(plan) = plans.into_iter().find(|p| p.plan_id == clean_id)
+                {
+                    found = Some((ws_id, store_dir, plan));
+                    break;
+                }
+            }
+        }
+        let (ws_id, store_dir, plan) = found
+            .ok_or_else(|| err_bad(format!("未找到备份计划 `{clean_id}`")))?;
+        self.check_workspace_auth(
+            &reg,
+            &ws_id,
+            None,
+            FadeAction::ProjectReadMeta,
+            caller,
+            false,
+        )?;
+        let transport = self.resolve_plan_transport(&ws_id, &store_dir, &plan)?;
+        let started = Instant::now();
+        let body = transport_list_prefix(&transport, &plan.prefix).await?;
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let object_count = if transport.provider == BackupProviderKind::Webdav {
+            let lower = body.to_ascii_lowercase();
+            let responses = lower.matches("<d:response>").count()
+                + lower.matches("<response>").count()
+                + lower.matches("<d:response ").count()
+                + lower.matches("<response ").count();
+            responses.saturating_sub(1)
+        } else {
+            body.matches("<Key>").count()
+        };
+        Ok(json!({
+            "ok": true,
+            "plan_id": plan.plan_id,
+            "provider": provider_storage_target_tag(transport.provider),
+            "endpoint": transport.endpoint,
+            "latency_ms": latency_ms,
+            "object_count": object_count,
+        }))
+    }
+
+    /// Background cron scheduler tick: checks all enabled `BackupPlanRecord`s with non-empty `schedule_cron`
+    /// and triggers due runs at most once per UTC minute.
+    pub async fn run_due_scheduled_backups(&self, now_utc: chrono::DateTime<Utc>) -> usize {
+        let Ok(reg) = self.load_fade_registry() else {
+            return 0;
+        };
+        let mut triggered = 0usize;
+        for ws in &reg.workspaces {
+            let Ok(store_dir) = self.v2_store_dir_for_ws(&ws.workspace_id) else {
+                continue;
+            };
+            let plans_file = store_dir.join("backup-plans.json");
+            let Ok(plans) = read_json_vec::<BackupPlanRecord>(&plans_file) else {
+                continue;
+            };
+            for plan in plans {
+                if !plan.enabled {
+                    continue;
+                }
+                let Some(cron_expr) = plan
+                    .schedule_cron
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                match cron_matches_utc_minute(cron_expr, now_utc) {
+                    Ok(true) => {}
+                    _ => continue,
+                }
+                // Deduplicate within the same UTC minute
+                if let Some(ref last_s) = plan.last_run_at
+                    && let Ok(last_dt) = chrono::DateTime::parse_from_rfc3339(last_s)
+                {
+                    let last_utc = last_dt.with_timezone(&Utc);
+                    if last_utc.year() == now_utc.year()
+                        && last_utc.month() == now_utc.month()
+                        && last_utc.day() == now_utc.day()
+                        && last_utc.hour() == now_utc.hour()
+                        && last_utc.minute() == now_utc.minute()
+                    {
+                        continue;
+                    }
+                }
+                let run_req = BackupPlanRunReq {
+                    workspace_id: ws.workspace_id.clone(),
+                    plan_id: plan.plan_id.clone(),
+                    note: Some(format!("scheduled_cron:{cron_expr}")),
+                    encryption_passphrase: None,
+                };
+                match self
+                    .handle_backup_plan_run(&CallerContext::HumanUi, None, &run_req)
+                    .await
+                {
+                    Ok(_) => {
+                        triggered += 1;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            workspace_id = %ws.workspace_id,
+                            plan_id = %plan.plan_id,
+                            code = ?err.code,
+                            message = %err.message,
+                            "scheduled backup plan run failed"
+                        );
+                    }
+                }
+            }
+        }
+        triggered
+    }
+
     fn resolve_plan_transport(
         &self,
         ws_id: &str,
@@ -2156,6 +2294,116 @@ pub(crate) fn validate_restore_tar_entry(
     Ok(())
 }
 
+/// Parse a single standard 5-field cron field against `[min..=max]`, optionally mapping `7` -> `0` for day-of-week.
+fn parse_cron_field(
+    raw: &str,
+    min: u32,
+    max: u32,
+    is_dow: bool,
+) -> Result<(bool, std::collections::BTreeSet<u32>), CommandError> {
+    let field = raw.trim();
+    if field.is_empty() {
+        return Err(err_bad("Cron 表达式字段不能为空"));
+    }
+    let normalize = |v: u32| -> u32 {
+        if is_dow && v == 7 { 0 } else { v }
+    };
+    let mut out = std::collections::BTreeSet::new();
+    let is_wild = field == "*";
+    for part in field.split(',') {
+        let seg = part.trim();
+        if seg.is_empty() {
+            return Err(err_bad(format!("Cron 表达式存在空列表项: `{field}`")));
+        }
+        let (range_part, step) = match seg.split_once('/') {
+            Some((r, s)) => {
+                let st: u32 = s.trim().parse().map_err(|_| {
+                    err_bad(format!("Cron 步长必须为正整数: `{seg}`"))
+                })?;
+                if st == 0 {
+                    return Err(err_bad(format!("Cron 步长不能为 0: `{seg}`")));
+                }
+                (r.trim(), st)
+            }
+            None => (seg, 1u32),
+        };
+        let (start, end) = if range_part == "*" {
+            (min, if is_dow { 6 } else { max })
+        } else if let Some((a, b)) = range_part.split_once('-') {
+            let av: u32 = a
+                .trim()
+                .parse()
+                .map_err(|_| err_bad(format!("Cron 范围起点无效: `{seg}`")))?;
+            let bv: u32 = b
+                .trim()
+                .parse()
+                .map_err(|_| err_bad(format!("Cron 范围终点无效: `{seg}`")))?;
+            let max_allowed = if is_dow { 7 } else { max };
+            if av < min || bv < min || av > max_allowed || bv > max_allowed || av > bv {
+                return Err(err_bad(format!("Cron 范围越界: `{seg}`")));
+            }
+            (av, bv)
+        } else {
+            let v: u32 = range_part
+                .parse()
+                .map_err(|_| err_bad(format!("Cron 数值无效: `{seg}`")))?;
+            let max_allowed = if is_dow { 7 } else { max };
+            if v < min || v > max_allowed {
+                return Err(err_bad(format!("Cron 数值越界: `{seg}`")));
+            }
+            if seg.contains('/') {
+                (v, if is_dow { 6 } else { max })
+            } else {
+                (v, v)
+            }
+        };
+        let mut cur = start;
+        while cur <= end {
+            out.insert(normalize(cur));
+            match cur.checked_add(step) {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+    }
+    Ok((is_wild, out))
+}
+
+/// Evaluate whether a standard 5-field UTC cron expression (`min hour dom month dow`) matches `dt`.
+pub fn cron_matches_utc_minute(
+    expr: &str,
+    dt: chrono::DateTime<Utc>,
+) -> Result<bool, CommandError> {
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() != 5 {
+        return Err(err_bad(format!(
+            "仅支持标准 5 字段 Cron 表达式（分 时 日 月 周），当前收到 {} 个字段: `{expr}`",
+            fields.len()
+        )));
+    }
+    let (_, mins) = parse_cron_field(fields[0], 0, 59, false)?;
+    let (_, hours) = parse_cron_field(fields[1], 0, 23, false)?;
+    let (dom_wild, doms) = parse_cron_field(fields[2], 1, 31, false)?;
+    let (_, months) = parse_cron_field(fields[3], 1, 12, false)?;
+    let (dow_wild, dows) = parse_cron_field(fields[4], 0, 6, true)?;
+
+    if !mins.contains(&dt.minute())
+        || !hours.contains(&dt.hour())
+        || !months.contains(&dt.month())
+    {
+        return Ok(false);
+    }
+    let dow_val = dt.weekday().num_days_from_sunday();
+    let dom_match = doms.contains(&dt.day());
+    let dow_match = dows.contains(&dow_val);
+    let day_ok = if !dom_wild && !dow_wild {
+        dom_match || dow_match
+    } else {
+        dom_match && dow_match
+    };
+    Ok(day_ok)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2658,5 +2906,96 @@ mod tests {
                 .expect_err(&format!("must reject dangerous tar path {bad_path}"));
             assert_eq!(err.code, ErrorCode::InvalidParams);
         }
+    }
+
+    #[test]
+    fn wave2_cron_matcher_handles_wildcards_steps_ranges_lists_and_sunday_7() {
+        // 2026-12-27 is a Sunday (dow = 0 / 7), 02:30 UTC
+        let dt_sun = chrono::DateTime::parse_from_rfc3339("2026-12-27T02:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(cron_matches_utc_minute("30 2 * * *", dt_sun).unwrap());
+        assert!(cron_matches_utc_minute("*/15 0-4 27 12 0", dt_sun).unwrap());
+        assert!(cron_matches_utc_minute("30 2 * * 7", dt_sun).unwrap());
+        assert!(cron_matches_utc_minute("0,30 2 * * 1,7", dt_sun).unwrap());
+        assert!(!cron_matches_utc_minute("31 2 * * *", dt_sun).unwrap());
+        assert!(!cron_matches_utc_minute("30 3 * * *", dt_sun).unwrap());
+        assert!(!cron_matches_utc_minute("30 2 * * 1-5", dt_sun).unwrap());
+        assert!(cron_matches_utc_minute("invalid cron", dt_sun).is_err());
+        assert!(cron_matches_utc_minute("*/0 * * * *", dt_sun).is_err());
+    }
+
+    #[tokio::test]
+    async fn wave2_backup_plan_test_probes_s3_prefix_and_counts_objects() {
+        use axum::{Router, http::StatusCode, routing::get};
+        use tokio::net::TcpListener;
+
+        let xml_body = r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Contents><Key>wpmmcc-backups/project/bak_1.wpmbak1</Key></Contents><Contents><Key>wpmmcc-backups/project/bak_2.wpmbak1</Key></Contents></ListBucketResult>"#;
+        let app = Router::new().route(
+            "/demo-bucket",
+            get(move || async move { (StatusCode::OK, xml_body) }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("bak_test_w2_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let bus = CommandBus::new_test_unlocked(crate::ProfileConfig::resolve_with_home(
+            &dir,
+            Some("baktest"),
+        ));
+        let upsert = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                wpmmcc_protocol::CommandRequest::BackupPlanUpsert {
+                    req: BackupPlanUpsertReq {
+                        workspace_id: "personal".into(),
+                        plan_id: Some("bplan_probe_1".into()),
+                        name: "MinIO Probe Plan".into(),
+                        scope: "workspace".into(),
+                        target_id: None,
+                        project_dir: None,
+                        target_provider: BackupProviderKind::Minio,
+                        addressing_style: Some("path_style".into()),
+                        endpoint: Some(format!("http://127.0.0.1:{}", addr.port())),
+                        bucket_or_root: Some("demo-bucket".into()),
+                        region: Some("us-east-1".into()),
+                        prefix: Some("wpmmcc-backups".into()),
+                        access_key_or_user: Some("minioadmin".into()),
+                        secret_key_or_password: Some("miniosecret".into()),
+                        encryption_passphrase: None,
+                        schedule_cron: Some("30 2 * * *".into()),
+                        retention_count: Some(5),
+                        encrypt: false,
+                        enabled: true,
+                        storage_mode: None,
+                    },
+                },
+            )
+            .await;
+        assert!(upsert.ok, "{:?}", upsert.error);
+
+        let probe = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                wpmmcc_protocol::CommandRequest::BackupPlanTest {
+                    plan_id: "bplan_probe_1".into(),
+                },
+            )
+            .await;
+        assert!(probe.ok, "{:?}", probe.error);
+        let data = probe.data.unwrap();
+        assert_eq!(data["ok"], true);
+        assert_eq!(data["provider"], "minio");
+        assert_eq!(data["object_count"], 2);
+        assert!(data["latency_ms"].as_u64().is_some());
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

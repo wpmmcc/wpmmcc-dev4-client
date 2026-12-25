@@ -284,7 +284,7 @@ test("W7/W8 helpers: capability host compat, P2P 3-bucket diff grouping, and col
 });
 
 test("Two-tier template taxonomy parity & TemplatesView unified marketplace + creator controls", () => {
-  assert.equal(TEMPLATE_CATEGORY_TAXONOMY.length, 8);
+  assert.equal(TEMPLATE_CATEGORY_TAXONOMY.length, 9);
   const subIds = new Set();
   for (const group of TEMPLATE_CATEGORY_TAXONOMY) {
     assert.ok(group.labelKey in MESSAGES.zh, `Missing ZH key ${group.labelKey}`);
@@ -296,7 +296,9 @@ test("Two-tier template taxonomy parity & TemplatesView unified marketplace + cr
       assert.ok(sub.labelKey in MESSAGES.en, `Missing EN sub key ${sub.labelKey}`);
     }
   }
-  assert.equal(subIds.size, 33);
+  assert.equal(subIds.size, 37);
+  assert.equal(inferPrimaryCategory("collab-docs"), "collab-office");
+  assert.equal(inferPrimaryCategory("im-bot"), "collab-office");
   assert.equal(inferPrimaryCategory("mcp-agent"), "ai-agents");
   assert.equal(inferPrimaryCategory("llm"), "ai-agents");
   assert.equal(resolveCategoryLabelKeys(null, "embedded-esp32").primaryId, "hardware-iot");

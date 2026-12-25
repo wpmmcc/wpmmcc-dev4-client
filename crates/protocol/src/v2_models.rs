@@ -231,6 +231,18 @@ pub struct SkillCatalogItem {
     pub lifecycle_state: String,
     #[serde(default)]
     pub can_publish: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub license: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub required_env_keys: Vec<String>,
+    #[serde(default)]
+    pub default_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_manifest_json: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
@@ -808,7 +820,8 @@ pub struct IndustrySolutionInstallResult {
 }
 
 /// Signed official catalog snapshot manifest (`GET /v1/meta/catalog/snapshot`).
-/// Preserves v1 (`wpmmcc-official-catalog-v1`) signature bytes cleanly when `industry_solutions_sha256` is `None`.
+/// Preserves v1 (`wpmmcc-official-catalog-v1`) and v2 (`wpmmcc-official-catalog-v2`) signature bytes cleanly,
+/// while supporting v3 (`wpmmcc-official-catalog-v3`) when connectors/taxonomy/workflow_templates digests are present.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct OfficialCatalogSnapshotManifest {
     pub schema: String,
@@ -820,15 +833,46 @@ pub struct OfficialCatalogSnapshotManifest {
     pub skills_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub industry_solutions_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connectors_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taxonomy_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_templates_sha256: Option<String>,
     pub public_key_b64: String,
     pub signature_b64: String,
 }
 
 impl OfficialCatalogSnapshotManifest {
     /// Compute canonical Ed25519 signing bytes:
-    /// - When `industry_solutions_sha256` is `None`: exact `wpmmcc-official-catalog-v1` layout.
-    /// - When `industry_solutions_sha256` is `Some(sha)`: `wpmmcc-official-catalog-v2` appending `industry_solutions_sha256`.
+    /// - When any v3 digest (`connectors_sha256`, `taxonomy_sha256`, `workflow_templates_sha256`) is `Some`
+    ///   or `schema == "wpmmcc.official.catalog.v3"`: `wpmmcc-official-catalog-v3` layout.
+    /// - Otherwise, when `industry_solutions_sha256` is `Some(sha)`: `wpmmcc-official-catalog-v2` layout.
+    /// - Otherwise: exact `wpmmcc-official-catalog-v1` layout.
     pub fn canonical_signing_bytes(&self) -> Vec<u8> {
+        if self.connectors_sha256.is_some()
+            || self.taxonomy_sha256.is_some()
+            || self.workflow_templates_sha256.is_some()
+            || self.schema == "wpmmcc.official.catalog.v3"
+        {
+            let sol_sha = self.industry_solutions_sha256.as_deref().unwrap_or("");
+            let conn_sha = self.connectors_sha256.as_deref().unwrap_or("");
+            let tax_sha = self.taxonomy_sha256.as_deref().unwrap_or("");
+            let wf_sha = self.workflow_templates_sha256.as_deref().unwrap_or("");
+            return format!(
+                "wpmmcc-official-catalog-v3\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                self.catalog_version,
+                self.sequence,
+                self.issued_at,
+                self.oss_sha256,
+                self.skills_sha256,
+                sol_sha,
+                conn_sha,
+                tax_sha,
+                wf_sha
+            )
+            .into_bytes();
+        }
         match self.industry_solutions_sha256.as_deref() {
             Some(sol_sha) => format!(
                 "wpmmcc-official-catalog-v2\n{}\n{}\n{}\n{}\n{}\n{}",
@@ -871,6 +915,20 @@ pub struct McpPlatformCatalogItem {
     pub auth_kind: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_authorize_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_token_url: Option<String>,
+    #[serde(default)]
+    pub oauth_scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
+    #[serde(default)]
+    pub container_env_keys: Vec<String>,
+    #[serde(default)]
+    pub status: String,
 }
 
 /// Response for `mcp.platforms.list` / `GET /v1/catalog/mcp-connectors`.
@@ -1765,6 +1823,212 @@ pub struct OrgTemplateMaterializeReq {
     pub target_agents: Vec<String>,
 }
 
+// ============================================================================
+// Wave 1 Contracts: Dynamic Taxonomy Bundle, Workflow Templates,
+// Plugin Bundles, Installed Extensions Ledger & Custom MCP Mount / Rollback
+// ============================================================================
+
+/// Primary category entry inside dynamic `CatalogTaxonomyBundle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TaxonomyCategorySpec {
+    pub id: String,
+    pub label_zh: String,
+    pub label_en: String,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+}
+
+/// Subcategory entry inside dynamic `CatalogTaxonomyBundle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TaxonomySubcategorySpec {
+    pub id: String,
+    pub primary_id: String,
+    pub label_zh: String,
+    pub label_en: String,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+}
+
+/// Curated tag & synonym entry inside dynamic `CatalogTaxonomyBundle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TaxonomyTagSpec {
+    pub id: String,
+    pub label_zh: String,
+    #[serde(default)]
+    pub synonyms: Vec<String>,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+}
+
+/// Complete catalog taxonomy bundle signed inside official catalog v3 snapshots.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CatalogTaxonomyBundle {
+    #[serde(default)]
+    pub categories: Vec<TaxonomyCategorySpec>,
+    #[serde(default)]
+    pub subcategories: Vec<TaxonomySubcategorySpec>,
+    #[serde(default)]
+    pub tags: Vec<TaxonomyTagSpec>,
+}
+
+/// Curated workflow template item served by official catalog and instantiated into workspaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct WorkflowTemplateItem {
+    pub template_id: String,
+    pub slug: String,
+    pub name: String,
+    pub primary_category: String,
+    #[serde(default)]
+    pub subcategory: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub version: String,
+    pub workflow_json: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// List response for `workflow.templates.list` / `GET /v1/catalog/workflow-templates`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct WorkflowTemplateListResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub catalog_version: String,
+    #[serde(default)]
+    #[specta(type = f64)]
+    pub sequence: u64,
+    #[serde(default)]
+    pub items: Vec<WorkflowTemplateItem>,
+    #[serde(default)]
+    pub sync_source: String,
+}
+
+/// Bundled `SKILL.md` entry inside a `PluginBundleSpec`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct PluginSkillEntry {
+    pub slug: String,
+    pub markdown: String,
+}
+
+/// Bundled MCP server entry inside a `PluginBundleSpec`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct PluginMcpEntry {
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+/// Bundled slash command entry inside a `PluginBundleSpec`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct PluginSlashCommandEntry {
+    pub name: String,
+    pub markdown: String,
+}
+
+/// Complete declarative Agent plugin bundle specification (manifest + skills + MCP + rules + slash commands).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct PluginBundleSpec {
+    pub plugin_id: String,
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub skills: Vec<PluginSkillEntry>,
+    #[serde(default)]
+    pub mcp_servers: BTreeMap<String, PluginMcpEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_markdown: Option<String>,
+    #[serde(default)]
+    pub slash_commands: Vec<PluginSlashCommandEntry>,
+}
+
+/// Installed Skill / MCP / Plugin extension record returned by `skill.installed_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct InstalledExtensionRecord {
+    pub skill_id: String,
+    pub slug: String,
+    #[serde(default)]
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub content_sha256: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub target_agents: Vec<String>,
+    #[serde(default)]
+    pub mounted_paths: Vec<String>,
+    #[serde(default)]
+    pub installed_at: String,
+    #[serde(default)]
+    pub has_backup: bool,
+}
+
+/// Response payload for `skill.installed_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct InstalledExtensionsListResp {
+    pub ok: bool,
+    #[serde(default)]
+    pub items: Vec<InstalledExtensionRecord>,
+}
+
+/// Request payload to mount a custom stdio / http / sse MCP server into target Agents (`mcp.custom_mount`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CustomMcpMountReq {
+    pub name: String,
+    pub slug: String,
+    pub transport: String,
+    pub command_or_url: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub target_agents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_dir_override: Option<String>,
+}
+
+/// Request payload to roll back an installed Skill / MCP / Plugin from its backup (`skill.rollback`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct SkillRollbackReq {
+    pub skill_id: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub target_agents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_dir_override: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1850,11 +2114,17 @@ mod tests {
             oss_sha256: "aaa".into(),
             skills_sha256: "bbb".into(),
             industry_solutions_sha256: None,
+            connectors_sha256: None,
+            taxonomy_sha256: None,
+            workflow_templates_sha256: None,
             public_key_b64: "pk".into(),
             signature_b64: "sig".into(),
         };
         let serialized_v1 = serde_json::to_string(&snap).unwrap();
         assert!(!serialized_v1.contains("industry_solutions_sha256"));
+        assert!(!serialized_v1.contains("connectors_sha256"));
+        assert!(!serialized_v1.contains("taxonomy_sha256"));
+        assert!(!serialized_v1.contains("workflow_templates_sha256"));
         assert_eq!(
             String::from_utf8(snap.canonical_signing_bytes()).unwrap(),
             "wpmmcc-official-catalog-v1\n2026.12.1\n42\n2026-12-19T00:00:00Z\naaa\nbbb"
@@ -1863,9 +2133,30 @@ mod tests {
         snap.industry_solutions_sha256 = Some("ccc".into());
         let serialized_v2 = serde_json::to_string(&snap).unwrap();
         assert!(serialized_v2.contains("industry_solutions_sha256"));
+        assert!(!serialized_v2.contains("connectors_sha256"));
         assert_eq!(
             String::from_utf8(snap.canonical_signing_bytes()).unwrap(),
             "wpmmcc-official-catalog-v2\n2026.12.1\n42\n2026-12-19T00:00:00Z\naaa\nbbb\nccc"
+        );
+
+        snap.schema = "wpmmcc.official.catalog.v3".into();
+        snap.connectors_sha256 = Some("ddd".into());
+        snap.taxonomy_sha256 = Some("eee".into());
+        snap.workflow_templates_sha256 = Some("fff".into());
+        let serialized_v3 = serde_json::to_string(&snap).unwrap();
+        assert!(serialized_v3.contains("connectors_sha256"));
+        assert!(serialized_v3.contains("taxonomy_sha256"));
+        assert!(serialized_v3.contains("workflow_templates_sha256"));
+        assert_eq!(
+            String::from_utf8(snap.canonical_signing_bytes()).unwrap(),
+            "wpmmcc-official-catalog-v3\n2026.12.1\n42\n2026-12-19T00:00:00Z\naaa\nbbb\nccc\nddd\neee\nfff"
+        );
+
+        // Partial v3 (missing taxonomy_sha256 uses empty string)
+        snap.taxonomy_sha256 = None;
+        assert_eq!(
+            String::from_utf8(snap.canonical_signing_bytes()).unwrap(),
+            "wpmmcc-official-catalog-v3\n2026.12.1\n42\n2026-12-19T00:00:00Z\naaa\nbbb\nccc\nddd\n\nfff"
         );
 
         let sol = IndustrySolutionItem {
@@ -1960,5 +2251,179 @@ mod tests {
         let plan_round: BackupPlanRecord =
             serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
         assert_eq!(plan_round, plan);
+    }
+
+    #[test]
+    fn wave1_dtos_n_minus_1_compat_and_roundtrips() {
+        // Legacy SkillCatalogItem JSON without Wave 1 fields deserializes cleanly
+        let legacy_skill_json = r#"{
+            "id": "sk_legacy",
+            "slug": "legacy-skill",
+            "name": "Legacy Skill",
+            "kind": "skill_md",
+            "source_tier": "official_vendor",
+            "category_id": "ai-agents",
+            "category_name": "AI",
+            "publisher": "WPMMCC",
+            "url": "https://example.invalid/SKILL.md",
+            "description": "legacy",
+            "install_cmd": "SKILL.md"
+        }"#;
+        let skill: SkillCatalogItem = serde_json::from_str(legacy_skill_json).unwrap();
+        assert!(skill.tags.is_empty());
+        assert_eq!(skill.license, "");
+        assert_eq!(skill.version, "");
+        assert!(skill.required_env_keys.is_empty());
+        assert!(skill.default_args.is_empty());
+        assert_eq!(skill.plugin_manifest_json, None);
+
+        // Legacy McpPlatformCatalogItem JSON without Wave 1 fields deserializes cleanly
+        let legacy_mcp_json = r#"{
+            "platform_id": "feishu",
+            "region": "cn",
+            "display_name": "Feishu",
+            "transport_priority": "official_remote_http",
+            "oauth_pkce_supported": true,
+            "auth_kind": "oauth2_pkce"
+        }"#;
+        let mcp: McpPlatformCatalogItem = serde_json::from_str(legacy_mcp_json).unwrap();
+        assert_eq!(mcp.category, "");
+        assert_eq!(mcp.oauth_authorize_url, None);
+        assert_eq!(mcp.oauth_token_url, None);
+        assert!(mcp.oauth_scopes.is_empty());
+        assert_eq!(mcp.oauth_client_id, None);
+        assert!(mcp.container_env_keys.is_empty());
+        assert_eq!(mcp.status, "");
+
+        // Taxonomy bundle + WorkflowTemplate + PluginBundle + InstalledExtensions + Requests roundtrip
+        let tax = CatalogTaxonomyBundle {
+            categories: vec![TaxonomyCategorySpec {
+                id: "collab-office".into(),
+                label_zh: "协同办公与知识库".into(),
+                label_en: "Collaboration, Docs & Office".into(),
+                sort_order: 8,
+                enabled: true,
+            }],
+            subcategories: vec![TaxonomySubcategorySpec {
+                id: "collab-docs".into(),
+                primary_id: "collab-office".into(),
+                label_zh: "协同文档与知识库".into(),
+                label_en: "Collaborative Docs & Knowledge".into(),
+                sort_order: 1,
+                enabled: true,
+            }],
+            tags: vec![TaxonomyTagSpec {
+                id: "feishu".into(),
+                label_zh: "飞书".into(),
+                synonyms: vec!["lark".into()],
+                enabled: true,
+            }],
+        };
+        let tax_round: CatalogTaxonomyBundle =
+            serde_json::from_str(&serde_json::to_string(&tax).unwrap()).unwrap();
+        assert_eq!(tax_round, tax);
+
+        let wf_resp = WorkflowTemplateListResponse {
+            ok: true,
+            catalog_version: "2026.12.25".into(),
+            sequence: 7,
+            items: vec![WorkflowTemplateItem {
+                template_id: "wft_1".into(),
+                slug: "daily-standup".into(),
+                name: "Daily Standup".into(),
+                primary_category: "collab-office".into(),
+                subcategory: "im-bot".into(),
+                description: "Automated standup".into(),
+                tags: vec!["feishu".into()],
+                version: "1.0.0".into(),
+                workflow_json: "{\"nodes\":[],\"edges\":[]}".into(),
+                sha256: "abc".into(),
+                status: "active".into(),
+                updated_at: "2026-12-25T00:00:00Z".into(),
+            }],
+            sync_source: "cache".into(),
+        };
+        let wf_round: WorkflowTemplateListResponse =
+            serde_json::from_str(&serde_json::to_string(&wf_resp).unwrap()).unwrap();
+        assert_eq!(wf_round, wf_resp);
+
+        let mut mcp_servers = BTreeMap::new();
+        mcp_servers.insert(
+            "demo-srv".into(),
+            PluginMcpEntry {
+                transport: "mcp_stdio".into(),
+                command: Some("npx".into()),
+                args: vec!["-y".into(), "demo-mcp".into()],
+                url: None,
+                env: BTreeMap::from([("API_KEY".into(), "val".into())]),
+                headers: BTreeMap::new(),
+            },
+        );
+        let bundle = PluginBundleSpec {
+            plugin_id: "plg_1".into(),
+            slug: "demo-plugin".into(),
+            name: "Demo Plugin".into(),
+            version: "1.0.0".into(),
+            description: "Full bundle".into(),
+            skills: vec![PluginSkillEntry {
+                slug: "demo-skill".into(),
+                markdown: "# Demo".into(),
+            }],
+            mcp_servers,
+            rules_markdown: Some("# Rules".into()),
+            slash_commands: vec![PluginSlashCommandEntry {
+                name: "review".into(),
+                markdown: "# /review".into(),
+            }],
+        };
+        let bundle_round: PluginBundleSpec =
+            serde_json::from_str(&serde_json::to_string(&bundle).unwrap()).unwrap();
+        assert_eq!(bundle_round, bundle);
+
+        let ext_resp = InstalledExtensionsListResp {
+            ok: true,
+            items: vec![InstalledExtensionRecord {
+                skill_id: "sk_1".into(),
+                slug: "demo-skill".into(),
+                name: "Demo".into(),
+                kind: "skill_md".into(),
+                version: "1.0.0".into(),
+                content_sha256: "deadbeef".into(),
+                scope: "global".into(),
+                target_agents: vec!["claude-code".into()],
+                mounted_paths: vec!["/tmp/SKILL.md".into()],
+                installed_at: "2026-12-25T00:00:00Z".into(),
+                has_backup: true,
+            }],
+        };
+        let ext_round: InstalledExtensionsListResp =
+            serde_json::from_str(&serde_json::to_string(&ext_resp).unwrap()).unwrap();
+        assert_eq!(ext_round, ext_resp);
+
+        let custom_req = CustomMcpMountReq {
+            name: "Custom SSE".into(),
+            slug: "custom-sse".into(),
+            transport: "mcp_sse".into(),
+            command_or_url: "https://mcp.example.invalid/sse".into(),
+            args: vec![],
+            env_vars: BTreeMap::new(),
+            headers: BTreeMap::from([("Authorization".into(), "Bearer tok".into())]),
+            scope: "global".into(),
+            target_agents: vec!["claude-code".into()],
+            project_dir_override: None,
+        };
+        let custom_round: CustomMcpMountReq =
+            serde_json::from_str(&serde_json::to_string(&custom_req).unwrap()).unwrap();
+        assert_eq!(custom_round, custom_req);
+
+        let rb_req = SkillRollbackReq {
+            skill_id: "sk_1".into(),
+            scope: "global".into(),
+            target_agents: vec!["claude-code".into()],
+            project_dir_override: None,
+        };
+        let rb_round: SkillRollbackReq =
+            serde_json::from_str(&serde_json::to_string(&rb_req).unwrap()).unwrap();
+        assert_eq!(rb_round, rb_req);
     }
 }

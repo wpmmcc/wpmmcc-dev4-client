@@ -1186,6 +1186,18 @@ pub struct DeeplinkAuthPayload {
     pub code: Option<String>,
 }
 
+/// Payload emitted via `"wpmmcc-oauth-callback"` when an external MCP connector OAuth2 PKCE
+/// callback (`wpmmcc://oauth/callback` or `wpmmcc-dev://oauth/callback`) arrives.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeeplinkOauthCallbackPayload {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+    pub platform_id: Option<String>,
+    pub raw_url: String,
+}
+
 /// K30 / B5: Event emitted to React when the loopback HTTP PKCE callback completes.
 /// Never triggers silent login; React MUST display ConfirmL3Modal first.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
@@ -1903,14 +1915,65 @@ fn parse_deeplink_auth(url: String) -> Option<DeeplinkAuthPayload> {
     parse_deeplink_auth_url(&url)
 }
 
-/// Pure-Rust parser supporting both `wpmmcc://auth/callback` and `wpmmcc-dev://auth/callback`.
+/// Pure-Rust parser for external MCP connector OAuth2 PKCE callbacks:
+/// accepts `wpmmcc://oauth/callback` and `wpmmcc-dev://oauth/callback`.
+pub fn parse_deeplink_oauth_callback_url(raw: &str) -> Option<DeeplinkOauthCallbackPayload> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("wpmmcc://oauth/callback")
+        .or_else(|| trimmed.strip_prefix("wpmmcc-dev://oauth/callback"))?;
+    let query = rest.strip_prefix('?').or_else(|| rest.strip_prefix("/?"))?;
+    let mut code = None;
+    let mut state = None;
+    let mut error = None;
+    let mut error_description = None;
+    let mut platform_id = None;
+
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=')?;
+        let key = percent_decode(k.trim());
+        let val = percent_decode(v.trim());
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "code" => code = Some(val),
+            "state" => state = Some(val),
+            "error" => error = Some(val),
+            "error_description" => error_description = Some(val),
+            "platform_id" | "platform" => platform_id = Some(val),
+            _ => {}
+        }
+    }
+
+    if code.is_none() && error.is_none() {
+        return None;
+    }
+
+    Some(DeeplinkOauthCallbackPayload {
+        code,
+        state,
+        error,
+        error_description,
+        platform_id,
+        raw_url: trimmed.to_string(),
+    })
+}
+
+/// Pure-Rust parser supporting `wpmmcc://auth/callback`, `wpmmcc-dev://auth/callback`,
+/// AND `wpmmcc://oauth/callback` / `wpmmcc-dev://oauth/callback`.
 /// K30: Defaults missing `api_url` to official `https://api.wpmmcc.dev` (NEVER plaintext `http://127.0.0.1:8787`),
 /// and supports both 60s single-use `code` and legacy `token` parameters for confirmation-modal review.
 pub fn parse_deeplink_auth_url(raw: &str) -> Option<DeeplinkAuthPayload> {
     let trimmed = raw.trim();
     let rest = trimmed
         .strip_prefix("wpmmcc://auth/callback")
-        .or_else(|| trimmed.strip_prefix("wpmmcc-dev://auth/callback"))?;
+        .or_else(|| trimmed.strip_prefix("wpmmcc-dev://auth/callback"))
+        .or_else(|| trimmed.strip_prefix("wpmmcc://oauth/callback"))
+        .or_else(|| trimmed.strip_prefix("wpmmcc-dev://oauth/callback"))?;
     let query = rest.strip_prefix('?').or_else(|| rest.strip_prefix("/?"))?;
     let mut api_url = None;
     let mut email = None;
@@ -2908,6 +2971,12 @@ fn register_specta_types(builder: Builder<tauri::Wry>) -> Builder<tauri::Wry> {
         .typ::<UpdaterProgressEventDto>()
         .typ::<wpmmcc_protocol::FadeApplication>()
         .typ::<wpmmcc_protocol::DataConnectionTestResult>()
+        .typ::<wpmmcc_protocol::CatalogTaxonomyBundle>()
+        .typ::<wpmmcc_protocol::InstalledExtensionRecord>()
+        .typ::<wpmmcc_protocol::InstalledExtensionsListResp>()
+        .typ::<wpmmcc_protocol::WorkflowTemplateItem>()
+        .typ::<wpmmcc_protocol::WorkflowTemplateListResponse>()
+        .typ::<wpmmcc_protocol::PluginBundleSpec>()
         .semantic_types(
             specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
                 |_| specta_typescript::define("unknown").into(),
@@ -5475,7 +5544,9 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
     if enable_single_instance {
         tauri_builder = tauri_builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             for arg in args {
-                if let Some(payload) = parse_deeplink_auth_url(&arg) {
+                if let Some(oauth_payload) = parse_deeplink_oauth_callback_url(&arg) {
+                    let _ = app.emit("wpmmcc-oauth-callback", oauth_payload);
+                } else if let Some(payload) = parse_deeplink_auth_url(&arg) {
                     let _ = app.emit("wpmmcc://deeplink-auth", payload);
                 }
             }
@@ -5645,7 +5716,9 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let RunEvent::Opened { urls } = &event {
             for url in urls {
-                if let Some(payload) = parse_deeplink_auth_url(url.as_str()) {
+                if let Some(oauth_payload) = parse_deeplink_oauth_callback_url(url.as_str()) {
+                    let _ = app_handle.emit("wpmmcc-oauth-callback", oauth_payload);
+                } else if let Some(payload) = parse_deeplink_auth_url(url.as_str()) {
                     let _ = app_handle.emit("wpmmcc://deeplink-auth", payload);
                 }
             }
@@ -5710,6 +5783,31 @@ mod tests {
 
         assert!(parse_deeplink_auth_url("https://example.com/auth").is_none());
         assert!(parse_deeplink_auth_url("wpmmcc://auth/callback?email=a@b.com").is_none());
+
+        // Wave 2: MCP connector OAuth2 PKCE callbacks (`wpmmcc://oauth/callback` & `wpmmcc-dev://oauth/callback`)
+        let oauth_link = "wpmmcc://oauth/callback?code=oauth_code_abc&state=pkce_state_123&platform_id=feishu";
+        let oauth_parsed = parse_deeplink_oauth_callback_url(oauth_link).unwrap();
+        assert_eq!(oauth_parsed.code.as_deref(), Some("oauth_code_abc"));
+        assert_eq!(oauth_parsed.state.as_deref(), Some("pkce_state_123"));
+        assert_eq!(oauth_parsed.platform_id.as_deref(), Some("feishu"));
+        assert_eq!(oauth_parsed.error, None);
+
+        let oauth_dev_link = "wpmmcc-dev://oauth/callback?code=dev_code_789&state=pkce_dev_456";
+        let oauth_dev_parsed = parse_deeplink_oauth_callback_url(oauth_dev_link).unwrap();
+        assert_eq!(oauth_dev_parsed.code.as_deref(), Some("dev_code_789"));
+        assert_eq!(oauth_dev_parsed.state.as_deref(), Some("pkce_dev_456"));
+
+        let auth_also_accepts_oauth = parse_deeplink_auth_url(oauth_link).unwrap();
+        assert_eq!(auth_also_accepts_oauth.code.as_deref(), Some("oauth_code_abc"));
+
+        let oauth_err_link = "wpmmcc://oauth/callback?error=access_denied&state=pkce_state_123";
+        let oauth_err = parse_deeplink_oauth_callback_url(oauth_err_link).unwrap();
+        assert_eq!(oauth_err.error.as_deref(), Some("access_denied"));
+        assert_eq!(oauth_err.code, None);
+
+        // Portal auth callback is NOT misclassified as MCP OAuth callback
+        assert!(parse_deeplink_oauth_callback_url(code_link).is_none());
+        assert!(parse_deeplink_oauth_callback_url("wpmmcc://oauth/callback?state=only_state").is_none());
     }
 
     #[test]

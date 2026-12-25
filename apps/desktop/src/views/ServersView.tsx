@@ -114,6 +114,7 @@ interface Props {
   activeWorkspace?: FadeWorkspaceDto | null;
   focusId?: string | null;
   onGoContainers?: () => void;
+  hideAdvancedRemotePanel?: boolean;
 }
 
 export default function ServersView({
@@ -122,6 +123,7 @@ export default function ServersView({
   activeWorkspace = null,
   focusId = null,
   onGoContainers,
+  hideAdvancedRemotePanel = false,
 }: Props) {
   const { t, lang } = useI18n();
   const [servers, setServers] = useState<ServerItem[]>([]);
@@ -195,7 +197,9 @@ export default function ServersView({
     setHost(srv.host);
     setPort(srv.port || 22);
     setSshUser(srv.ssh_user || "root");
-    setAuthMode(srv.auth_mode || "ssh_key");
+    setAuthMode(
+      srv.auth_mode === "ssh_agent" || !srv.auth_mode ? "ssh_key" : srv.auth_mode
+    );
     setRuntimeKind(srv.runtime_kind || "docker");
     setCredentialRef(srv.credential_ref ?? "");
     setHostKeySha256("");
@@ -455,9 +459,8 @@ export default function ServersView({
               onChange={(e) => setAuthMode(e.target.value)}
               className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
             >
-              <option value="ssh_key">SSH Key</option>
-              <option value="ssh_agent">SSH Agent</option>
-              <option value="vault_secret">Keyring / Vault</option>
+              <option value="ssh_key">{t("srvAuthModePrivateKey")}</option>
+              <option value="vault_secret">{t("srvAuthModePassword")}</option>
               {(isOrgWorkspace || authMode === "org_bastion") && (
                 <option value="org_bastion">{t("srvAuthModeOrgBastion")}</option>
               )}
@@ -705,6 +708,7 @@ export default function ServersView({
                       size="sm"
                       variant="secondary"
                       data-testid={`server-remove-btn-${s.server_id}`}
+                      aria-label={t("srvRemoveConfirmBtn")}
                       disabled={busy || isProbing}
                       onClick={() => setPendingDeleteServer(s)}
                     >
@@ -719,26 +723,28 @@ export default function ServersView({
       </Panel>
 
       {/* U07: Collapse lower RemoteDeployPanel into optional advanced section */}
-      <Panel>
-        <details data-testid="servers-advanced-deploy-details" className="group">
-          <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 px-4 py-3.5 text-xs font-semibold text-ink-900 hover:bg-ink-50/70">
-            <span className="inline-flex items-center gap-1.5">
-              <Shield className="h-4 w-4 text-accent" />
-              <span>
-                {selectedServer
-                  ? t("srvAdvancedDeploySelectedTitle", { name: selectedServer.name })
-                  : t("srvAdvancedDeployOptionalTitle")}
+      {!hideAdvancedRemotePanel && (
+        <Panel>
+          <details data-testid="servers-advanced-deploy-details" className="group">
+            <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 px-4 py-3.5 text-xs font-semibold text-ink-900 hover:bg-ink-50/70">
+              <span className="inline-flex items-center gap-1.5">
+                <Shield className="h-4 w-4 text-accent" />
+                <span>
+                  {selectedServer
+                    ? t("srvAdvancedDeploySelectedTitle", { name: selectedServer.name })
+                    : t("srvAdvancedDeployOptionalTitle")}
+                </span>
               </span>
-            </span>
-            <span className="text-[11px] font-normal text-ink-500">
-              {t("srvAdvancedToggleHint")}
-            </span>
-          </summary>
-          <div className="border-t border-ink-100 p-4">
-            <RemoteDeployPanel projectDir={projectDir} refreshToken={refreshToken} />
-          </div>
-        </details>
-      </Panel>
+              <span className="text-[11px] font-normal text-ink-500">
+                {t("srvAdvancedToggleHint")}
+              </span>
+            </summary>
+            <div className="border-t border-ink-100 p-4">
+              <RemoteDeployPanel projectDir={projectDir} refreshToken={refreshToken} />
+            </div>
+          </details>
+        </Panel>
+      )}
 
       <RiskConfirmModal
         open={pendingDeleteServer !== null}

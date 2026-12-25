@@ -1272,6 +1272,15 @@ impl CommandBus {
                     | CommandRequest::FadeAppShortcutLaunch { .. }
                     | CommandRequest::ProjectResourceBindingsGet { .. }
                     | CommandRequest::ProjectResourceBindingsSave { .. }
+                    | CommandRequest::InstalledExtensionsList { .. }
+                    | CommandRequest::SkillRollback { .. }
+                    | CommandRequest::CustomMcpMount { .. }
+                    | CommandRequest::BackupPlanTest { .. }
+                    | CommandRequest::RemoteTargetProbe { .. }
+                    | CommandRequest::ByoModelConfigDelete { .. }
+                    | CommandRequest::ByoModelConfigTest { .. }
+                    | CommandRequest::WorkflowTemplatesList { .. }
+                    | CommandRequest::WorkflowTemplateInstantiate { .. }
             );
             if let CommandRequest::ManageOperation { operation_id, .. } = req {
                 let bound_pid = session_project_id
@@ -2917,11 +2926,111 @@ impl CommandBus {
             | CommandRequest::WorkflowRunCancel { .. }
             | CommandRequest::WorkflowRunnerDeploy { .. }
             | CommandRequest::ByoModelConfigList { .. }
-            | CommandRequest::ByoModelConfigUpsert { .. }) => {
+            | CommandRequest::ByoModelConfigUpsert { .. }
+            | CommandRequest::ByoModelConfigDelete { .. }
+            | CommandRequest::ByoModelConfigTest { .. }) => {
                 return match Box::pin(
                     self.handle_workflow_command(caller, project_dir, wf_req),
                 )
                 .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::InstalledExtensionsList { workspace_id } => {
+                return match official_skills::handle_installed_extensions_list(
+                    self,
+                    caller,
+                    workspace_id.as_deref(),
+                )
+                .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::SkillRollback { req } => {
+                return match official_skills::handle_skill_rollback(
+                    self,
+                    caller,
+                    project_dir,
+                    req,
+                )
+                .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CustomMcpMount { req } => {
+                return match official_skills::handle_custom_mcp_mount(
+                    self,
+                    caller,
+                    project_dir,
+                    req,
+                )
+                .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::BackupPlanTest { plan_id } => {
+                return match self.handle_backup_plan_test(caller, plan_id).await {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::RemoteTargetProbe { target_id } => {
+                let mirror_preset = self.profile.effective_mirror_preset();
+                let mirrors_override = self.profile.mirrors_override_path();
+                let override_opt = mirrors_override
+                    .is_file()
+                    .then_some(mirrors_override.as_path());
+                return match wpmmcc_remote_deploy::probe_single_target(
+                    &self.profile.data_dir,
+                    &self.effective_secrets(),
+                    target_id,
+                    &mirror_preset,
+                    override_opt,
+                )
+                .await
+                {
+                    Ok(node) => ok_json(command_id, None, &node, vec![], started),
+                    Err(err) => CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        remote_err_to_cmd_err(err),
+                        meta_elapsed(started),
+                    ),
+                };
+            }
+            CommandRequest::WorkflowTemplatesList {
+                query,
+                primary_category,
+            } => {
+                return match self
+                    .handle_workflow_templates_list(query.as_deref(), primary_category.as_deref())
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::WorkflowTemplateInstantiate {
+                workspace_id,
+                template_id,
+                project_dir: tpl_pdir,
+            } => {
+                return match self
+                    .handle_workflow_template_instantiate(
+                        caller,
+                        workspace_id,
+                        template_id,
+                        tpl_pdir.as_deref(),
+                    )
+                    .await
                 {
                     Ok(data) => ok_json(command_id, None, &data, vec![], started),
                     Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
@@ -3407,6 +3516,51 @@ impl CommandBus {
                 };
             }
             CommandRequest::SkillCatalog => {
+                if let Some(cached) = self.load_cached_official_catalog() {
+                    let synced_skills: Vec<wpmmcc_protocol::OfficialSkillItemDto> = cached
+                        .skill_items
+                        .into_iter()
+                        .filter(|s| {
+                            s.can_publish
+                                && (s.kind.is_empty()
+                                    || s.kind.eq_ignore_ascii_case("skill_md")
+                                    || s.kind.eq_ignore_ascii_case("skill"))
+                        })
+                        .map(|s| wpmmcc_protocol::OfficialSkillItemDto {
+                            id: if s.slug.trim().is_empty() {
+                                s.id.clone()
+                            } else {
+                                s.slug.clone()
+                            },
+                            name: s.name,
+                            version: if s.version.trim().is_empty() {
+                                "1.0.0".to_string()
+                            } else {
+                                s.version
+                            },
+                            category: if s.primary_category.trim().is_empty() {
+                                s.category_id
+                            } else {
+                                s.primary_category
+                            },
+                            description: s.description,
+                            compatibility: "agentskills.io".to_string(),
+                            platforms: vec!["macos".into(), "linux".into(), "windows".into()],
+                            requires_agents: s.compatible_agents,
+                            min_ram_mb: 0,
+                            when_to_use: String::new(),
+                            mcp_tools: Vec::new(),
+                            verify_checklist: Vec::new(),
+                        })
+                        .collect();
+                    if !synced_skills.is_empty() {
+                        let dto = wpmmcc_protocol::OfficialSkillCatalogDto {
+                            schema_version: "1.0".to_string(),
+                            skills: synced_skills,
+                        };
+                        return ok_json(command_id, None, &dto, vec![], started);
+                    }
+                }
                 return match official_skills::load_catalog() {
                     Ok(cat) => ok_json(command_id, None, &cat, vec![], started),
                     Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
@@ -5901,7 +6055,16 @@ impl CommandBus {
                     | CommandRequest::DataConnectionTest { .. }
                     | CommandRequest::FadeAppShortcutLaunch { .. }
                     | CommandRequest::ProjectResourceBindingsGet { .. }
-                    | CommandRequest::ProjectResourceBindingsSave { .. } => unreachable!(),
+                    | CommandRequest::ProjectResourceBindingsSave { .. }
+                    | CommandRequest::InstalledExtensionsList { .. }
+                    | CommandRequest::SkillRollback { .. }
+                    | CommandRequest::CustomMcpMount { .. }
+                    | CommandRequest::BackupPlanTest { .. }
+                    | CommandRequest::RemoteTargetProbe { .. }
+                    | CommandRequest::ByoModelConfigDelete { .. }
+                    | CommandRequest::ByoModelConfigTest { .. }
+                    | CommandRequest::WorkflowTemplatesList { .. }
+                    | CommandRequest::WorkflowTemplateInstantiate { .. } => unreachable!(),
         };
 
         if let Some(ref obs) = agent_obs

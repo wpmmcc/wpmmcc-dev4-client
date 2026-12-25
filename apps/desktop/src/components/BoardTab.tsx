@@ -285,6 +285,10 @@ export default function BoardTab({
   const [syncApiBase, setSyncApiBase] = useState("https://api.github.com");
   const [syncRepo, setSyncRepo] = useState("");
   const [syncToken, setSyncToken] = useState("");
+  const [vaultGitPlatforms, setVaultGitPlatforms] = useState<
+    Array<{ platform: string; base_url: string; username: string; token_configured?: boolean }>
+  >([]);
+  const [useVaultPat, setUseVaultPat] = useState(false);
   const [syncDirection, setSyncDirection] = useState("both");
   const [syncReport, setSyncReport] = useState<IssueSyncReportDto | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -645,6 +649,47 @@ export default function BoardTab({
       }
     }
   };
+
+  useEffect(() => {
+    let cancelled = false;
+    void dispatch(null, { command: "integrations_get" })
+      .then((res) => {
+        if (cancelled || !res.ok || !res.data || typeof res.data !== "object") return;
+        const list = (
+          res.data as {
+            git_platforms?: Array<{
+              platform: string;
+              base_url: string;
+              username: string;
+              token_configured?: boolean;
+            }>;
+          }
+        ).git_platforms;
+        if (Array.isArray(list)) {
+          setVaultGitPlatforms(list);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshToken]);
+
+  const normalizedVaultPlatform = syncProvider === "forgejo" ? "gitea" : syncProvider;
+  const matchedVaultGit = vaultGitPlatforms.find(
+    (g) => g.platform === normalizedVaultPlatform && g.token_configured
+  );
+
+  useEffect(() => {
+    if (matchedVaultGit) {
+      setUseVaultPat(true);
+      if (matchedVaultGit.base_url) {
+        setSyncApiBase(matchedVaultGit.base_url);
+      }
+    } else {
+      setUseVaultPat(false);
+    }
+  }, [normalizedVaultPlatform, matchedVaultGit?.base_url, Boolean(matchedVaultGit)]);
 
   const handleSyncExternal = async () => {
     const targetDir = projectDir;
@@ -1233,18 +1278,66 @@ export default function BoardTab({
 
       {/* External Board / Issue Bi-Directional Sync */}
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 text-xs">
-        <div className="flex items-center gap-2 font-semibold text-slate-800">
-          <CloudCog className="h-4 w-4 text-indigo-600" />
-          {t("boardExternalSyncTitle")}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-semibold text-slate-800">
+            <CloudCog className="h-4 w-4 text-indigo-600" />
+            {t("boardExternalSyncTitle")}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {matchedVaultGit && (
+              <span
+                data-testid="board-vault-pat-ready-badge"
+                className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800"
+              >
+                {t("boardVaultPatReadyBadge", { platform: normalizedVaultPlatform })}
+              </span>
+            )}
+            <button
+              type="button"
+              data-testid="board-reuse-vault-pat-btn"
+              aria-pressed={useVaultPat && Boolean(matchedVaultGit)}
+              onClick={() => {
+                if (matchedVaultGit) {
+                  setUseVaultPat((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      setSyncToken("");
+                      if (matchedVaultGit.base_url) setSyncApiBase(matchedVaultGit.base_url);
+                    }
+                    return next;
+                  });
+                } else {
+                  setSyncError(t("boardVaultPatNotFoundHint", { platform: normalizedVaultPlatform }));
+                }
+              }}
+              className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                useVaultPat && matchedVaultGit
+                  ? "border-emerald-300 bg-emerald-50 text-emerald-800"
+                  : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+              }`}
+            >
+              {t("boardReuseVaultPatBtn")}
+            </button>
+          </div>
         </div>
+        {useVaultPat && matchedVaultGit && (
+          <p data-testid="board-vault-pat-hint" className="text-[11px] text-emerald-700">
+            {t("boardVaultPatUsingHint", { platform: normalizedVaultPlatform })}
+          </p>
+        )}
         <div className="grid grid-cols-1 gap-2 md:grid-cols-5">
           <select
+            aria-label={t("boardExternalSyncTitle")}
             value={syncProvider}
             onChange={(e) => {
               const p = e.target.value;
               setSyncProvider(p);
-              if (p === "github") setSyncApiBase("https://api.github.com");
-              else if (p === "gitee") setSyncApiBase("https://gitee.com");
+              const norm = p === "forgejo" ? "gitea" : p;
+              const saved = vaultGitPlatforms.find((g) => g.platform === norm);
+              if (saved?.base_url) {
+                setSyncApiBase(saved.base_url);
+              } else if (p === "github") setSyncApiBase("https://api.github.com");
+              else if (p === "gitee") setSyncApiBase("https://gitee.com/api/v5");
               else if (p === "forgejo") setSyncApiBase("https://codeberg.org");
               else setSyncApiBase("https://api.plane.so");
             }}
@@ -1270,12 +1363,20 @@ export default function BoardTab({
           <input
             type="password"
             value={syncToken}
-            onChange={(e) => setSyncToken(e.target.value)}
-            placeholder="Personal Access Token / API Key"
+            onChange={(e) => {
+              setSyncToken(e.target.value);
+              if (e.target.value.trim()) setUseVaultPat(false);
+            }}
+            placeholder={
+              useVaultPat && matchedVaultGit
+                ? t("boardVaultPatReadyBadge", { platform: normalizedVaultPlatform })
+                : "Personal Access Token / API Key"
+            }
             className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono"
           />
           <div className="flex gap-1.5">
             <select
+              aria-label={t("boardSyncDirBoth")}
               value={syncDirection}
               onChange={(e) => setSyncDirection(e.target.value)}
               className="rounded-lg border border-slate-200 bg-white px-2 py-1.5"

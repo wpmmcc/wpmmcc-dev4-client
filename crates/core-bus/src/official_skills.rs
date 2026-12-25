@@ -2,24 +2,29 @@
 //! (upstream fetch + SHA-256 + 6-gate anti-poisoning + real Agent mount/verify/upgrade/uninstall).
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     time::Duration,
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use wpmmcc_agent_adapters::{
-    install_mcp_extension_for_agent, install_skill_for_agent, remove_mcp_extension_for_agent,
+    McpExtensionSpec, install_mcp_extension_typed, install_plugin_bundle_for_agent,
+    install_skill_for_agent, remove_mcp_extension_for_agent, remove_plugin_bundle_for_agent,
     remove_skill_for_agent, resolve_cli_binary_path, verify_agent_recognizes_extension,
 };
 use wpmmcc_pm_engine::fs_atomic::{AtomicWriteOptions, SymlinkPolicy, atomic_write_bytes_with_options};
 use wpmmcc_pm_engine::{atomic_write_bytes, atomic_write_json};
 use wpmmcc_protocol::{
-    AgentExtendedConfig, CommandError, ErrorCode, FadeAction, FadeWorkspaceType,
-    OfficialSkillCatalogDto, OfficialSkillItemDto, SkillCatalogItem, SkillGateVerdict,
+    AgentExtendedConfig, CommandError, CustomMcpMountReq, ErrorCode, FadeAction,
+    FadeWorkspaceType, InstalledExtensionRecord as ProtocolInstalledExtensionRecord,
+    InstalledExtensionsListResp, OfficialSkillCatalogDto, OfficialSkillItemDto, PluginBundleSpec,
+    PluginSkillEntry, SkillCatalogItem, SkillGateVerdict, SkillRollbackReq,
 };
 
 use crate::{CallerContext, CommandBus};
@@ -97,7 +102,7 @@ pub(crate) fn skill_markdown(item: &OfficialSkillItemDto) -> String {
         format!("# {}\n\n{}\n", item.name, item.description)
     };
     format!(
-        "---\nname: {}\ndescription: {}\ncompatibility: {}\n---\n\n{body}\n\n> Official skill `{id}`@{ver} from wpmmcc-dev. Do not upload custom skills through this app.\n\n## When to use\n\n{when}\n\n## MCP tools (contract v2.2)\n\n{mcp}\n\n## Verify after import (Mock)\n\n{checklist}\n\n## First steps\n\n1. Call `get_project_brief` / `wpmmcc-dev brief --summary` if a project is in scope.\n2. Follow wpmmcc-dev MCP/CLI surfaces only (no invented L3).\n",
+        "---\nname: {}\ndescription: {}\ncompatibility: {}\n---\n\n{body}\n\n> Official skill `{id}`@{ver} from wpmmcc-dev. Do not upload custom skills through this app.\n\n## When to use\n\n{when}\n\n## MCP tools (contract v2.2)\n\n{mcp}\n\n## Verify after import\n\n{checklist}\n\n## First steps\n\n1. Call `get_project_brief` / `wpmmcc-dev brief --summary` if a project is in scope.\n2. Follow wpmmcc-dev MCP/CLI surfaces only (no invented L3).\n",
         item.name,
         item.description,
         item.compatibility,
@@ -167,6 +172,8 @@ mod r15_lifecycle {
     pub struct InstalledExtensionRecord {
         pub extension_id: String,
         pub slug: String,
+        #[serde(default)]
+        pub name: String,
         pub kind: String,
         pub version: String,
         pub content_sha256: String,
@@ -177,6 +184,26 @@ mod r15_lifecycle {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub project_dir: Option<String>,
         pub installed_at: String,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct ExtensionBackupEntry {
+        pub path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub agent_id: Option<String>,
+        /// `Some(b64)` when file existed prior to mount/upgrade; `None` when file was newly created.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub previous_content_b64: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct ExtensionBackupSnapshot {
+        pub extension_id: String,
+        pub slug: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub previous_record: Option<InstalledExtensionRecord>,
+        pub created_at: String,
+        pub files: Vec<ExtensionBackupEntry>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,7 +240,7 @@ mod r15_lifecycle {
         }
     }
 
-    fn sha256_hex(bytes: &[u8]) -> String {
+    pub(super) fn sha256_hex(bytes: &[u8]) -> String {
         let mut h = Sha256::new();
         h.update(bytes);
         format!("{:x}", h.finalize())
@@ -403,22 +430,30 @@ mod r15_lifecycle {
         Ok(format!("HTTP {status} reachable"))
     }
 
-    fn parse_mcp_stdio_command(install_cmd: &str, slug: &str) -> Result<(String, Vec<String>), CommandError> {
+    fn has_forbidden_shell_metacharacters(s: &str) -> bool {
+        let forbidden_shell = ["|", ";", "&&", "||", "`", "$(", ">", "<", "\n", "\r"];
+        forbidden_shell.iter().any(|tok| s.contains(tok))
+    }
+
+    pub(super) fn parse_mcp_stdio_command(install_cmd: &str, slug: &str) -> Result<(String, Vec<String>), CommandError> {
         let trimmed = install_cmd.trim();
-        let forbidden_shell = ["|", ";", "&&", "||", "`", "$(", ">", "<"];
-        if forbidden_shell.iter().any(|tok| trimmed.contains(tok)) {
+        if has_forbidden_shell_metacharacters(trimmed) {
             return Err(ext_err(
                 ErrorCode::GuardrailSecretDetected,
                 format!("MCP stdio 启动命令包含高危 Shell 元字符，已拦截: {trimmed}"),
                 "仅允许声明式命令与参数。",
             ));
         }
-        let toks: Vec<&str> = trimmed.split_whitespace().collect();
-        if let Some((first, rest)) = toks.split_first() {
-            Ok((
-                (*first).to_string(),
-                rest.iter().map(|s| (*s).to_string()).collect(),
+        if trimmed.is_empty() {
+            return Ok(("npx".to_string(), vec!["-y".to_string(), slug.to_string()]));
+        }
+        let toks = wpmmcc_pm_engine::split_shell_words(trimmed).ok_or_else(|| {
+            bad_req(format!(
+                "MCP stdio 启动命令引号未闭合或格式非法: {trimmed}"
             ))
+        })?;
+        if let Some((first, rest)) = toks.split_first() {
+            Ok((first.clone(), rest.to_vec()))
         } else {
             Ok(("npx".to_string(), vec!["-y".to_string(), slug.to_string()]))
         }
@@ -549,14 +584,28 @@ mod r15_lifecycle {
         inline_content_override: Option<&str>,
         home_dir: &Path,
     ) -> Result<(String, String), CommandError> {
+        let pinned_sha = item.content_sha256.trim();
+
         if let Some(raw_override) = inline_content_override
             && !raw_override.trim().is_empty()
         {
+            if !pinned_sha.is_empty()
+                && !sha256_hex(raw_override.as_bytes()).eq_ignore_ascii_case(pinned_sha)
+            {
+                return Err(ext_err(
+                    ErrorCode::GuardrailSecretDetected,
+                    format!(
+                        "扩展 `{}` 内联内容 SHA-256 校验不匹配（期望 {pinned_sha}），已拦截挂载",
+                        item.id
+                    ),
+                    "请刷新官方签名目录快照后重试。",
+                ));
+            }
             return Ok((raw_override.to_string(), "inline_verified_override".to_string()));
         }
 
         match effective_kind {
-            "mcp_http" => {
+            "mcp_http" | "mcp_sse" => {
                 let endpoint = if item.install_cmd.trim().starts_with("http") {
                     item.install_cmd.trim()
                 } else {
@@ -564,10 +613,11 @@ mod r15_lifecycle {
                 };
                 let probe_info = probe_mcp_http_endpoint(endpoint).await?;
                 let doc = format!(
-                    "---\nname: {}\ndescription: {}\nsource: {}\nkind: mcp_http\nendpoint: {}\n---\n\n# {}\n\n{}\n\n- Verified Endpoint: `{}` ({})\n",
+                    "---\nname: {}\ndescription: {}\nsource: {}\nkind: {}\nendpoint: {}\n---\n\n# {}\n\n{}\n\n- Verified Endpoint: `{}` ({})\n",
                     item.slug,
                     item.description,
                     item.url,
+                    effective_kind,
                     endpoint,
                     item.name,
                     item.description,
@@ -601,7 +651,118 @@ mod r15_lifecycle {
                 );
                 Ok((doc, format!("stdio_bin:{}", bin_resolved.display())))
             }
+            "agent_plugin" => {
+                let manifest_opt = item
+                    .plugin_manifest_json
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(manifest_json) = manifest_opt {
+                    let payload = if !item.skill_markdown.trim().is_empty() {
+                        item.skill_markdown.as_str()
+                    } else {
+                        manifest_json
+                    };
+                    if !pinned_sha.is_empty() {
+                        let m_sha = sha256_hex(manifest_json.as_bytes());
+                        let p_sha = sha256_hex(payload.as_bytes());
+                        if !m_sha.eq_ignore_ascii_case(pinned_sha)
+                            && !p_sha.eq_ignore_ascii_case(pinned_sha)
+                        {
+                            return Err(ext_err(
+                                ErrorCode::GuardrailSecretDetected,
+                                format!(
+                                    "插件 `{}` 签名快照内容 SHA-256 不匹配（期望 {pinned_sha}），已拦截挂载",
+                                    item.id
+                                ),
+                                "请重新同步官方目录快照。",
+                            ));
+                        }
+                    }
+                    return Ok((
+                        payload.to_string(),
+                        "signed_snapshot_plugin_manifest".to_string(),
+                    ));
+                }
+                if !item.skill_markdown.trim().is_empty() {
+                    if !pinned_sha.is_empty()
+                        && !sha256_hex(item.skill_markdown.as_bytes())
+                            .eq_ignore_ascii_case(pinned_sha)
+                    {
+                        return Err(ext_err(
+                            ErrorCode::GuardrailSecretDetected,
+                            format!(
+                                "插件 `{}` 签名快照 Markdown SHA-256 不匹配（期望 {pinned_sha}），已拦截挂载",
+                                item.id
+                            ),
+                            "请重新同步官方目录快照。",
+                        ));
+                    }
+                    return Ok((
+                        item.skill_markdown.clone(),
+                        "signed_snapshot_inline".to_string(),
+                    ));
+                }
+                let candidates = candidate_raw_urls(&item.url, &item.slug, effective_kind);
+                if candidates.is_empty() {
+                    return Err(ext_err(
+                        ErrorCode::ValidationFailed,
+                        format!("插件 `{}` 缺少签名内联载荷或可拉取的上游 HTTPS 地址", item.id),
+                        "请提供合法的上游仓库或插件清单地址。",
+                    ));
+                }
+                let mut errors = Vec::new();
+                for url in &candidates {
+                    match fetch_upstream_text(url).await {
+                        Ok(body) => {
+                            if !pinned_sha.is_empty()
+                                && !sha256_hex(body.as_bytes()).eq_ignore_ascii_case(pinned_sha)
+                            {
+                                return Err(ext_err(
+                                    ErrorCode::GuardrailSecretDetected,
+                                    format!(
+                                        "上游插件 `{}` 内容 SHA-256 校验失败（期望 {pinned_sha}），已 Fail-Closed 拦截",
+                                        item.id
+                                    ),
+                                    "检测到上游内容与官方钉扎哈希不一致。",
+                                ));
+                            }
+                            return Ok((body, format!("upstream_https:{url}")));
+                        }
+                        Err(e) => errors.push(e),
+                    }
+                }
+                Err(ext_err(
+                    ErrorCode::EnvUnavailable,
+                    format!(
+                        "拉取插件 `{}` 上游真实内容失败 (Fail-Closed): {}",
+                        item.id,
+                        errors.join("; ")
+                    ),
+                    "请检查网络连接或上游仓库路径是否存在。",
+                ))
+            }
             _ => {
+                // Content-pinned signed snapshot payload takes precedence for `skill_md`
+                if !item.skill_markdown.trim().is_empty() {
+                    if !pinned_sha.is_empty()
+                        && !sha256_hex(item.skill_markdown.as_bytes())
+                            .eq_ignore_ascii_case(pinned_sha)
+                    {
+                        return Err(ext_err(
+                            ErrorCode::GuardrailSecretDetected,
+                            format!(
+                                "扩展 `{}` 签名快照内容 SHA-256 不匹配（期望 {pinned_sha}），已拦截挂载",
+                                item.id
+                            ),
+                            "请重新同步官方目录快照。",
+                        ));
+                    }
+                    return Ok((
+                        item.skill_markdown.clone(),
+                        "signed_snapshot_inline".to_string(),
+                    ));
+                }
                 let candidates = candidate_raw_urls(&item.url, &item.slug, effective_kind);
                 if candidates.is_empty() {
                     return Err(ext_err(
@@ -614,6 +775,18 @@ mod r15_lifecycle {
                 for url in &candidates {
                     match fetch_upstream_text(url).await {
                         Ok(body) => {
+                            if !pinned_sha.is_empty()
+                                && !sha256_hex(body.as_bytes()).eq_ignore_ascii_case(pinned_sha)
+                            {
+                                return Err(ext_err(
+                                    ErrorCode::GuardrailSecretDetected,
+                                    format!(
+                                        "上游扩展 `{}` 内容 SHA-256 校验失败（期望 {pinned_sha}），已 Fail-Closed 拦截",
+                                        item.id
+                                    ),
+                                    "检测到上游内容与官方钉扎哈希不一致。",
+                                ));
+                            }
                             return Ok((body, format!("upstream_https:{url}")));
                         }
                         Err(e) => errors.push(e),
@@ -632,6 +805,62 @@ mod r15_lifecycle {
         }
     }
 
+    fn build_plugin_bundle_for_item(
+        item: &SkillCatalogItem,
+        safe_slug: &str,
+        body: &str,
+    ) -> PluginBundleSpec {
+        if let Some(raw_manifest) = item
+            .plugin_manifest_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Ok(mut parsed) = serde_json::from_str::<PluginBundleSpec>(raw_manifest)
+        {
+            if parsed.slug.trim().is_empty() {
+                parsed.slug = safe_slug.to_string();
+            }
+            if parsed.plugin_id.trim().is_empty() {
+                parsed.plugin_id = item.id.clone();
+            }
+            if parsed.name.trim().is_empty() {
+                parsed.name = item.name.clone();
+            }
+            return parsed;
+        }
+        if let Ok(mut parsed) = serde_json::from_str::<PluginBundleSpec>(body.trim()) {
+            if parsed.slug.trim().is_empty() {
+                parsed.slug = safe_slug.to_string();
+            }
+            if parsed.plugin_id.trim().is_empty() {
+                parsed.plugin_id = item.id.clone();
+            }
+            return parsed;
+        }
+        PluginBundleSpec {
+            plugin_id: item.id.clone(),
+            slug: safe_slug.to_string(),
+            name: if item.name.trim().is_empty() {
+                safe_slug.to_string()
+            } else {
+                item.name.clone()
+            },
+            version: if item.version.trim().is_empty() {
+                "1.0.0".to_string()
+            } else {
+                item.version.clone()
+            },
+            description: item.description.clone(),
+            skills: vec![PluginSkillEntry {
+                slug: safe_slug.to_string(),
+                markdown: body.to_string(),
+            }],
+            mcp_servers: BTreeMap::new(),
+            rules_markdown: None,
+            slash_commands: Vec::new(),
+        }
+    }
+
     /// R15 Real Extension Install / Upgrade Handler (ready for `SkillVerifyAndMount` & `SkillUpgrade` routing).
     #[allow(clippy::too_many_arguments)]
     pub async fn handle_skill_install_or_upgrade(
@@ -645,7 +874,8 @@ mod r15_lifecycle {
         scope: Option<&str>,
         is_upgrade: bool,
     ) -> Result<Value, CommandError> {
-        handle_skill_install_or_upgrade_for_workspace(
+        let empty_map = BTreeMap::new();
+        handle_skill_install_or_upgrade_with_opts(
             bus,
             caller,
             None,
@@ -656,6 +886,9 @@ mod r15_lifecycle {
             project_dir_override,
             scope,
             is_upgrade,
+            &empty_map,
+            &empty_map,
+            &[],
         )
         .await
     }
@@ -672,6 +905,41 @@ mod r15_lifecycle {
         project_dir_override: Option<&str>,
         scope: Option<&str>,
         is_upgrade: bool,
+    ) -> Result<Value, CommandError> {
+        let empty_map = BTreeMap::new();
+        handle_skill_install_or_upgrade_with_opts(
+            bus,
+            caller,
+            workspace_id_override,
+            project_dir,
+            skill_id,
+            target_agents,
+            inline_content_override,
+            project_dir_override,
+            scope,
+            is_upgrade,
+            &empty_map,
+            &empty_map,
+            &[],
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_skill_install_or_upgrade_with_opts(
+        bus: &CommandBus,
+        caller: &CallerContext,
+        workspace_id_override: Option<&str>,
+        project_dir: Option<&Path>,
+        skill_id: &str,
+        target_agents: &[String],
+        inline_content_override: Option<&str>,
+        project_dir_override: Option<&str>,
+        scope: Option<&str>,
+        is_upgrade: bool,
+        env_vars: &BTreeMap<String, String>,
+        headers: &BTreeMap<String, String>,
+        extra_args: &[String],
     ) -> Result<Value, CommandError> {
         let (ws, store_dir) = if let Some(ws_id) = workspace_id_override.map(str::trim).filter(|s| !s.is_empty()) {
             let reg = bus.load_fade_registry()?;
@@ -731,6 +999,12 @@ mod r15_lifecycle {
                     content_sha256: String::new(),
                     lifecycle_state: "active".into(),
                     can_publish: true,
+                    tags: Vec::new(),
+                    license: String::new(),
+                    version: String::new(),
+                    required_env_keys: Vec::new(),
+                    default_args: Vec::new(),
+                    plugin_manifest_json: None,
                 }
             });
         if item.url.trim().is_empty() && inline_content_override.is_some_and(|s| !s.trim().is_empty()) {
@@ -837,13 +1111,18 @@ mod r15_lifecycle {
         let prev_cfgs = read_agent_configs(&agent_cfg_file)?;
         let mut cfgs = prev_cfgs.clone();
         let mut rollback_files: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+        let mut rollback_file_agents: Vec<(PathBuf, Option<String>)> = Vec::new();
         let mut mounted_paths = Vec::new();
         let mut agent_configs_updated = Vec::new();
         let mut verifications = Vec::new();
 
-        let snapshot_file = |p: &Path, snaps: &mut Vec<(PathBuf, Option<Vec<u8>>)>| {
+        let snapshot_file = |p: &Path,
+                             agent_opt: Option<&str>,
+                             snaps: &mut Vec<(PathBuf, Option<Vec<u8>>)>,
+                             agents_map: &mut Vec<(PathBuf, Option<String>)>| {
             if !snaps.iter().any(|(sp, _)| sp == p) {
                 snaps.push((p.to_path_buf(), fs::read(p).ok()));
+                agents_map.push((p.to_path_buf(), agent_opt.map(str::to_string)));
             }
         };
 
@@ -860,7 +1139,8 @@ mod r15_lifecycle {
         let record_external_rollback = |agent: &str,
                                         written: &Path,
                                         before_bks: &std::collections::BTreeSet<String>,
-                                        snaps: &mut Vec<(PathBuf, Option<Vec<u8>>)>|
+                                        snaps: &mut Vec<(PathBuf, Option<Vec<u8>>)>,
+                                        agents_map: &mut Vec<(PathBuf, Option<String>)>|
          -> Result<(), CommandError> {
             if snaps.iter().any(|(sp, _)| sp == written) {
                 return Ok(());
@@ -896,6 +1176,7 @@ mod r15_lifecycle {
             } else {
                 snaps.push((written.to_path_buf(), None));
             }
+            agents_map.push((written.to_path_buf(), Some(agent.to_string())));
             Ok(())
         };
 
@@ -907,7 +1188,12 @@ mod r15_lifecycle {
                     .join(&safe_ag)
                     .join(&safe_slug)
                     .join("SKILL.md");
-                snapshot_file(&mounted_md, &mut rollback_files);
+                snapshot_file(
+                    &mounted_md,
+                    Some(&safe_ag),
+                    &mut rollback_files,
+                    &mut rollback_file_agents,
+                );
                 if let Some(parent) = mounted_md.parent() {
                     fs::create_dir_all(parent).map_err(|e| {
                         ext_err(ErrorCode::InternalError, format!("创建 Skill 挂载目录失败: {e}"), "")
@@ -938,8 +1224,18 @@ mod r15_lifecycle {
                 };
 
                 match effective_kind.as_str() {
-                    "mcp_stdio" | "mcp_http" => {
-                        let server_spec = if effective_kind == "mcp_http"
+                    "mcp_stdio" | "mcp_http" | "mcp_sse" => {
+                        for arg in extra_args {
+                            if has_forbidden_shell_metacharacters(arg) {
+                                return Err(ext_err(
+                                    ErrorCode::GuardrailSecretDetected,
+                                    format!("MCP 扩展额外参数包含高危 Shell 元字符，已拦截: {arg}"),
+                                    "请移除 Shell 管道或命令替换字符。",
+                                ));
+                            }
+                        }
+                        let (spec, server_spec_json) = if effective_kind == "mcp_http"
+                            || effective_kind == "mcp_sse"
                             || item.install_cmd.trim().starts_with("http")
                         {
                             let url_s = if item.install_cmd.trim().starts_with("http") {
@@ -947,32 +1243,65 @@ mod r15_lifecycle {
                             } else {
                                 item.url.clone()
                             };
-                            json!({
-                                "type": "http",
-                                "url": url_s,
-                                "skill_id": item.id,
-                                "sha256": digest,
-                            })
+                            let transport = if effective_kind == "mcp_sse" {
+                                "sse"
+                            } else {
+                                "http"
+                            };
+                            let spec = McpExtensionSpec {
+                                transport: transport.to_string(),
+                                command: None,
+                                args: Vec::new(),
+                                url: Some(url_s.clone()),
+                                env: env_vars.clone(),
+                                headers: headers.clone(),
+                            };
+                            let mut obj = serde_json::Map::new();
+                            obj.insert("type".into(), Value::String(transport.into()));
+                            obj.insert("url".into(), Value::String(url_s));
+                            if !env_vars.is_empty() {
+                                obj.insert("env".into(), serde_json::to_value(env_vars).unwrap_or_default());
+                            }
+                            if !headers.is_empty() {
+                                obj.insert("headers".into(), serde_json::to_value(headers).unwrap_or_default());
+                            }
+                            (spec, Value::Object(obj))
                         } else {
-                            let (cmd_bin, cmd_args) =
+                            let (cmd_bin, mut cmd_args) =
                                 parse_mcp_stdio_command(&item.install_cmd, &safe_slug)?;
-                            json!({
-                                "type": "stdio",
-                                "command": cmd_bin,
-                                "args": cmd_args,
-                                "skill_id": item.id,
-                                "sha256": digest,
-                            })
+                            if cmd_args.is_empty() && !item.default_args.is_empty() {
+                                cmd_args.extend(item.default_args.iter().cloned());
+                            }
+                            cmd_args.extend(extra_args.iter().cloned());
+                            let spec = McpExtensionSpec {
+                                transport: "stdio".to_string(),
+                                command: Some(cmd_bin.clone()),
+                                args: cmd_args.clone(),
+                                url: None,
+                                env: env_vars.clone(),
+                                headers: headers.clone(),
+                            };
+                            let mut obj = serde_json::Map::new();
+                            obj.insert("type".into(), Value::String("stdio".into()));
+                            obj.insert("command".into(), Value::String(cmd_bin));
+                            obj.insert("args".into(), json!(cmd_args));
+                            if !env_vars.is_empty() {
+                                obj.insert("env".into(), serde_json::to_value(env_vars).unwrap_or_default());
+                            }
+                            if !headers.is_empty() {
+                                obj.insert("headers".into(), serde_json::to_value(headers).unwrap_or_default());
+                            }
+                            (spec, Value::Object(obj))
                         };
 
                         let before_bks = list_agent_backups(&safe_ag);
-                        let written_mcp = install_mcp_extension_for_agent(
+                        let written_mcp = install_mcp_extension_typed(
                             &home_dir,
                             target_pdir.as_deref(),
                             &backups_dir,
                             &safe_ag,
                             &safe_slug,
-                            &server_spec,
+                            &spec,
                             effective_scope,
                             override_opt,
                         )
@@ -983,7 +1312,13 @@ mod r15_lifecycle {
                                 "已回滚已写入的扩展配置更改。",
                             )
                         })?;
-                        record_external_rollback(&safe_ag, &written_mcp, &before_bks, &mut rollback_files)?;
+                        record_external_rollback(
+                            &safe_ag,
+                            &written_mcp,
+                            &before_bks,
+                            &mut rollback_files,
+                            &mut rollback_file_agents,
+                        )?;
                         mounted_paths.push(written_mcp.to_string_lossy().to_string());
                         let ver_msg = verify_agent_recognizes_extension(
                             &home_dir,
@@ -1010,7 +1345,7 @@ mod r15_lifecycle {
                             .remove("mcpServers")
                             .and_then(|v| v.as_object().cloned())
                             .unwrap_or_default();
-                        servers_obj.insert(safe_slug.clone(), server_spec);
+                        servers_obj.insert(safe_slug.clone(), server_spec_json);
                         root_map.insert("mcpServers".into(), Value::Object(servers_obj));
                         cfgs[cfg_idx].mcp_enabled = true;
                         cfgs[cfg_idx].mcp_extra_servers_json =
@@ -1022,27 +1357,46 @@ mod r15_lifecycle {
                         cfgs[cfg_idx].updated_at = Utc::now().to_rfc3339();
 
                         let mcp_manifest_path = plugins_root.join(&safe_ag).join("mcp_servers.json");
-                        snapshot_file(&mcp_manifest_path, &mut rollback_files);
+                        snapshot_file(
+                            &mcp_manifest_path,
+                            Some(&safe_ag),
+                            &mut rollback_files,
+                            &mut rollback_file_agents,
+                        );
                         atomic_write_json(&mcp_manifest_path, &Value::Object(root_map))
                             .map_err(|e| ext_err(ErrorCode::InternalError, format!("写入 MCP 挂载清单失败: {e}"), ""))?;
                         mounted_paths.push(mcp_manifest_path.to_string_lossy().to_string());
                         agent_configs_updated.push(safe_ag);
                     }
                     "agent_plugin" => {
+                        let bundle = build_plugin_bundle_for_item(&item, &safe_slug, &body);
                         let before_bks = list_agent_backups(&safe_ag);
-                        let skill_written = install_skill_for_agent(
+                        let written_paths = install_plugin_bundle_for_agent(
+                            &safe_ag,
+                            effective_scope,
                             &home_dir,
                             target_pdir.as_deref(),
                             &backups_dir,
-                            &safe_ag,
-                            &safe_slug,
-                            &body,
-                            effective_scope,
+                            &bundle,
                             override_opt,
                         )
-                        .map_err(|e| ext_err(ErrorCode::InternalError, format!("安装插件技能文件失败: {e}"), ""))?;
-                        record_external_rollback(&safe_ag, &skill_written, &before_bks, &mut rollback_files)?;
-                        mounted_paths.push(skill_written.to_string_lossy().to_string());
+                        .map_err(|e| {
+                            ext_err(
+                                ErrorCode::InternalError,
+                                format!("安装插件包 `{safe_slug}` 到 Agent `{safe_ag}` 失败: {e}"),
+                                "已回滚已写入的扩展配置更改。",
+                            )
+                        })?;
+                        for wp in &written_paths {
+                            record_external_rollback(
+                                &safe_ag,
+                                wp,
+                                &before_bks,
+                                &mut rollback_files,
+                                &mut rollback_file_agents,
+                            )?;
+                            mounted_paths.push(wp.to_string_lossy().to_string());
+                        }
 
                         if !cfgs[cfg_idx].enabled_plugins.contains(&safe_slug) {
                             cfgs[cfg_idx].enabled_plugins.push(safe_slug.clone());
@@ -1053,7 +1407,12 @@ mod r15_lifecycle {
                             .join(&safe_ag)
                             .join("plugins")
                             .join(format!("{safe_slug}.json"));
-                        snapshot_file(&plug_manifest, &mut rollback_files);
+                        snapshot_file(
+                            &plug_manifest,
+                            Some(&safe_ag),
+                            &mut rollback_files,
+                            &mut rollback_file_agents,
+                        );
                         if let Some(pp) = plug_manifest.parent() {
                             fs::create_dir_all(pp).map_err(|e| {
                                 ext_err(ErrorCode::InternalError, format!("创建插件清单目录失败: {e}"), "")
@@ -1068,28 +1427,54 @@ mod r15_lifecycle {
                                 "install_cmd": item.install_cmd,
                                 "sha256": digest,
                                 "upstream_source": upstream_source,
+                                "bundle": bundle,
                                 "enabled": true,
                             }),
                         )
                         .map_err(|e| ext_err(ErrorCode::InternalError, format!("写入插件清单失败: {e}"), ""))?;
                         mounted_paths.push(plug_manifest.to_string_lossy().to_string());
 
-                        let ver_msg = verify_agent_recognizes_extension(
-                            &home_dir,
-                            target_pdir.as_deref(),
-                            &safe_ag,
-                            &effective_kind,
-                            &safe_slug,
-                            effective_scope,
-                            override_opt,
-                        )
-                        .map_err(|e| {
-                            ext_err(
-                                ErrorCode::EnvUnavailable,
-                                format!("目标 Agent `{safe_ag}` 未能识别插件 `{safe_slug}`: {e}"),
-                                "",
+                        // Verify at least plugin.json + first bundled skill/MCP exists cleanly on disk
+                        let ver_msg = if let Some(first_sk) = bundle.skills.first() {
+                            verify_agent_recognizes_extension(
+                                &home_dir,
+                                target_pdir.as_deref(),
+                                &safe_ag,
+                                "skill_md",
+                                &first_sk.slug,
+                                effective_scope,
+                                override_opt,
                             )
-                        })?;
+                            .map_err(|e| {
+                                ext_err(
+                                    ErrorCode::EnvUnavailable,
+                                    format!("目标 Agent `{safe_ag}` 未能识别插件 `{safe_slug}` 的绑定 Skill: {e}"),
+                                    "",
+                                )
+                            })?
+                        } else if let Some((srv_key, _)) = bundle.mcp_servers.iter().next() {
+                            verify_agent_recognizes_extension(
+                                &home_dir,
+                                target_pdir.as_deref(),
+                                &safe_ag,
+                                "mcp_stdio",
+                                srv_key,
+                                effective_scope,
+                                override_opt,
+                            )
+                            .map_err(|e| {
+                                ext_err(
+                                    ErrorCode::EnvUnavailable,
+                                    format!("目标 Agent `{safe_ag}` 未能识别插件 `{safe_slug}` 的绑定 MCP: {e}"),
+                                    "",
+                                )
+                            })?
+                        } else {
+                            format!(
+                                "installed plugin bundle `{safe_slug}` ({} files)",
+                                written_paths.len()
+                            )
+                        };
                         verifications.push(json!({ "agent_id": safe_ag, "detail": ver_msg }));
                         agent_configs_updated.push(safe_ag);
                     }
@@ -1106,7 +1491,13 @@ mod r15_lifecycle {
                             override_opt,
                         )
                         .map_err(|e| ext_err(ErrorCode::InternalError, format!("安装 Skill 到目标 Agent 失败: {e}"), ""))?;
-                        record_external_rollback(&safe_ag, &skill_written, &before_bks, &mut rollback_files)?;
+                        record_external_rollback(
+                            &safe_ag,
+                            &skill_written,
+                            &before_bks,
+                            &mut rollback_files,
+                            &mut rollback_file_agents,
+                        )?;
                         mounted_paths.push(skill_written.to_string_lossy().to_string());
 
                         let ver_msg = verify_agent_recognizes_extension(
@@ -1178,6 +1569,34 @@ mod r15_lifecycle {
             .map_err(|e| ext_err(ErrorCode::InternalError, format!("更新 Agent 扩展配置失败: {e}"), ""))?;
 
         let now = Utc::now().to_rfc3339();
+        // Persist pre-write backup snapshot so `skill.installed_list` (`has_backup`) and `skill.rollback`
+        // can cleanly restore previous files/versions across target Agents.
+        let has_prev_backup_data = existing_rec.is_some()
+            || rollback_files.iter().any(|(_, prev)| prev.is_some());
+        if has_prev_backup_data {
+            let bak_files: Vec<ExtensionBackupEntry> = rollback_files
+                .iter()
+                .enumerate()
+                .map(|(idx, (p, prev))| ExtensionBackupEntry {
+                    path: p.to_string_lossy().to_string(),
+                    agent_id: rollback_file_agents.get(idx).and_then(|(_, a)| a.clone()),
+                    previous_content_b64: prev.as_ref().map(|b| B64.encode(b)),
+                })
+                .collect();
+            let bak_snap = ExtensionBackupSnapshot {
+                extension_id: item.id.clone(),
+                slug: safe_slug.clone(),
+                previous_record: existing_rec.clone(),
+                created_at: now.clone(),
+                files: bak_files,
+            };
+            let bak_path = plugins_root
+                .join(".backups")
+                .join(&safe_slug)
+                .join("latest.bak.json");
+            let _ = write_json_0600(&bak_path, &bak_snap);
+        }
+
         let version = if is_upgrade {
             existing_rec
                 .as_ref()
@@ -1189,6 +1608,8 @@ mod r15_lifecycle {
                     }
                 })
                 .unwrap_or_else(|| format!("sha256:{}", &digest[..12]))
+        } else if !item.version.trim().is_empty() {
+            item.version.trim().to_string()
         } else {
             format!("sha256:{}", &digest[..12])
         };
@@ -1196,6 +1617,11 @@ mod r15_lifecycle {
         let record = InstalledExtensionRecord {
             extension_id: item.id.clone(),
             slug: safe_slug.clone(),
+            name: if item.name.trim().is_empty() {
+                safe_slug.clone()
+            } else {
+                item.name.clone()
+            },
             kind: effective_kind.clone(),
             version,
             content_sha256: digest.clone(),
@@ -1330,7 +1756,7 @@ mod r15_lifecycle {
                 }
             }
 
-            if matches!(rec.kind.as_str(), "mcp_stdio" | "mcp_http") {
+            if matches!(rec.kind.as_str(), "mcp_stdio" | "mcp_http" | "mcp_sse") {
                 if let Some(p) = remove_mcp_extension_for_agent(
                     &home_dir,
                     target_pdir.as_deref(),
@@ -1362,6 +1788,61 @@ mod r15_lifecycle {
                     }
                     atomic_write_json(&mcp_manifest_path, &root)
                         .map_err(|e| ext_err(ErrorCode::InternalError, format!("更新 MCP 挂载清单失败: {e}"), ""))?;
+                }
+            } else if rec.kind == "agent_plugin" {
+                let plug_manifest = plugins_root
+                    .join(&safe_ag)
+                    .join("plugins")
+                    .join(format!("{}.json", rec.slug));
+                let stored_bundle: Option<PluginBundleSpec> = plug_manifest
+                    .is_file()
+                    .then(|| fs::read_to_string(&plug_manifest).ok())
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|v| serde_json::from_value::<PluginBundleSpec>(v["bundle"].clone()).ok());
+                if let Some(bundle) = stored_bundle {
+                    let removed = remove_plugin_bundle_for_agent(
+                        &safe_ag,
+                        effective_scope,
+                        &home_dir,
+                        target_pdir.as_deref(),
+                        &backups_dir,
+                        &bundle,
+                        override_opt,
+                    )
+                    .map_err(|e| {
+                        ext_err(
+                            ErrorCode::InternalError,
+                            format!("从 Agent `{safe_ag}` 卸载插件包 `{}` 失败: {e}", rec.slug),
+                            "",
+                        )
+                    })?;
+                    for p in removed {
+                        removed_paths.push(p.to_string_lossy().to_string());
+                    }
+                } else if let Some(p) = remove_skill_for_agent(
+                    &home_dir,
+                    target_pdir.as_deref(),
+                    &backups_dir,
+                    &safe_ag,
+                    &rec.slug,
+                    effective_scope,
+                    override_opt,
+                )
+                .map_err(|e| {
+                    ext_err(
+                        ErrorCode::InternalError,
+                        format!("从 Agent `{safe_ag}` 卸载插件 Skill `{}` 失败: {e}", rec.slug),
+                        "",
+                    )
+                })? {
+                    removed_paths.push(p.to_string_lossy().to_string());
+                }
+                if plug_manifest.is_file() {
+                    fs::remove_file(&plug_manifest).map_err(|e| {
+                        ext_err(ErrorCode::InternalError, format!("删除插件清单失败: {e}"), "")
+                    })?;
+                    removed_paths.push(plug_manifest.to_string_lossy().to_string());
                 }
             } else {
                 if let Some(p) = remove_skill_for_agent(
@@ -1526,7 +2007,7 @@ mod r15_lifecycle {
                     _ if target_pdir.as_ref().is_some_and(|p| p.is_dir()) => "project",
                     _ => "global",
                 };
-                if matches!(kind.as_str(), "mcp_stdio" | "mcp_http") {
+                if matches!(kind.as_str(), "mcp_stdio" | "mcp_http" | "mcp_sse") {
                     remove_mcp_extension_for_agent(
                         &home_dir,
                         target_pdir.as_deref(),
@@ -1603,12 +2084,668 @@ mod r15_lifecycle {
         let _ = fs::remove_dir_all(&backups_dir);
         res
     }
+
+    fn resolve_plugins_root_for_workspace(
+        bus: &CommandBus,
+        ws: &wpmmcc_protocol::FadeWorkspace,
+    ) -> Result<PathBuf, CommandError> {
+        if ws.workspace_type == FadeWorkspaceType::Organization {
+            Ok(bus.v2_store_dir_for_ws(&ws.workspace_id)?.join("mounted-skills"))
+        } else {
+            Ok(bus.membership_plugins_dir().join("mounted-skills"))
+        }
+    }
+
+    fn extension_has_backup(
+        plugins_root: &Path,
+        backups_dir: &Path,
+        rec: &InstalledExtensionRecord,
+    ) -> bool {
+        let snap_path = plugins_root
+            .join(".backups")
+            .join(&rec.slug)
+            .join("latest.bak.json");
+        if snap_path.is_file() {
+            return true;
+        }
+        for ag in &rec.target_agents {
+            let ag_bak_dir = backups_dir.join(ag);
+            if let Ok(rd) = fs::read_dir(&ag_bak_dir) {
+                for entry in rd.flatten() {
+                    let fname = entry.file_name().to_string_lossy().to_string();
+                    if fname.contains(&rec.slug)
+                        || fname.starts_with("SKILL.md.")
+                        || fname.contains(".bak")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Record an externally mounted extension (e.g. Org private MCP/Plugin) into `<plugins_root>/ledger.json`
+    /// and sync `partition_state.json`.
+    pub fn record_workspace_extension_mount(
+        bus: &CommandBus,
+        ws: &wpmmcc_protocol::FadeWorkspace,
+        record: InstalledExtensionRecord,
+    ) -> Result<(), CommandError> {
+        let plugins_root = resolve_plugins_root_for_workspace(bus, ws)?;
+        fs::create_dir_all(&plugins_root).map_err(|e| {
+            ext_err(
+                ErrorCode::InternalError,
+                format!("创建扩展挂载根目录失败: {e}"),
+                "",
+            )
+        })?;
+        let ledger_path = plugins_root.join("ledger.json");
+        let mut ledger = load_extension_ledger(&ledger_path)?;
+        ledger
+            .extensions
+            .retain(|r| r.extension_id != record.extension_id && r.slug != record.slug);
+        ledger.extensions.push(record);
+        write_json_0600(&ledger_path, &ledger)?;
+        sync_partition_installed_extensions(bus, &ws.workspace_id, &ledger.extensions)?;
+        Ok(())
+    }
+
+    /// Wave 2: `skill.installed_list` — reads `<plugins_root>/ledger.json` and returns `InstalledExtensionsListResp`.
+    pub async fn handle_installed_extensions_list(
+        bus: &CommandBus,
+        caller: &CallerContext,
+        workspace_id: Option<&str>,
+    ) -> Result<Value, CommandError> {
+        let reg = bus.load_fade_registry()?;
+        let ws_id = workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| reg.active_workspace_id.clone());
+        let ws = bus.check_workspace_auth(
+            &reg,
+            &ws_id,
+            None,
+            FadeAction::ProjectReadMeta,
+            caller,
+            false,
+        )?;
+        let plugins_root = resolve_plugins_root_for_workspace(bus, &ws)?;
+        let ledger_path = plugins_root.join("ledger.json");
+        let ledger = load_extension_ledger(&ledger_path)?;
+        let backups_dir = bus.membership_backups_dir();
+
+        let items: Vec<ProtocolInstalledExtensionRecord> = ledger
+            .extensions
+            .iter()
+            .map(|r| ProtocolInstalledExtensionRecord {
+                skill_id: r.extension_id.clone(),
+                slug: r.slug.clone(),
+                name: if r.name.trim().is_empty() {
+                    r.slug.clone()
+                } else {
+                    r.name.clone()
+                },
+                kind: r.kind.clone(),
+                version: r.version.clone(),
+                content_sha256: r.content_sha256.clone(),
+                scope: if r.scope.trim().is_empty() {
+                    "global".to_string()
+                } else {
+                    r.scope.clone()
+                },
+                target_agents: r.target_agents.clone(),
+                mounted_paths: r.mounted_paths.clone(),
+                installed_at: r.installed_at.clone(),
+                has_backup: extension_has_backup(&plugins_root, &backups_dir, r),
+            })
+            .collect();
+
+        let resp = InstalledExtensionsListResp { ok: true, items };
+        serde_json::to_value(resp).map_err(|e| ext_err(ErrorCode::InternalError, e.to_string(), ""))
+    }
+
+    /// Wave 2: `skill.rollback` — restores prior `.bak` / previous mounted content for `skill_id` across `target_agents`
+    /// and updates `ledger.json`.
+    pub async fn handle_skill_rollback(
+        bus: &CommandBus,
+        caller: &CallerContext,
+        project_dir: Option<&Path>,
+        req: &SkillRollbackReq,
+    ) -> Result<Value, CommandError> {
+        let ws = bus.enforce_v2_active_workspace_auth(
+            caller,
+            FadeAction::AgentExtensionInstall,
+            None,
+        )?;
+        let plugins_root = resolve_plugins_root_for_workspace(bus, &ws)?;
+        let ledger_path = plugins_root.join("ledger.json");
+        let mut ledger = load_extension_ledger(&ledger_path)?;
+
+        let key = req.skill_id.trim();
+        if key.is_empty() {
+            return Err(bad_req("skill_id 不能为空"));
+        }
+        let rec = ledger
+            .extensions
+            .iter()
+            .find(|r| r.extension_id == key || r.slug == key)
+            .cloned()
+            .ok_or_else(|| bad_req(format!("当前工作空间未安装扩展 `{key}`")))?;
+
+        let target_pdir: Option<PathBuf> = req
+            .project_dir_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| project_dir.map(Path::to_path_buf))
+            .or_else(|| {
+                rec.project_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            });
+
+        let filter_agents: std::collections::BTreeSet<String> = req
+            .target_agents
+            .iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect();
+
+        let bak_path = plugins_root
+            .join(".backups")
+            .join(&rec.slug)
+            .join("latest.bak.json");
+        let mut restored_paths = Vec::new();
+        let mut updated_agents = Vec::new();
+        let mut restored_record: Option<InstalledExtensionRecord> = None;
+
+        if bak_path.is_file() {
+            let raw = fs::read_to_string(&bak_path).map_err(|e| {
+                ext_err(
+                    ErrorCode::InternalError,
+                    format!("读取扩展回滚快照失败: {e}"),
+                    "",
+                )
+            })?;
+            let snap: ExtensionBackupSnapshot = serde_json::from_str(&raw).map_err(|e| {
+                ext_err(
+                    ErrorCode::CorruptTrustStore,
+                    format!("扩展回滚快照损坏: {e}"),
+                    "",
+                )
+            })?;
+
+            for entry in &snap.files {
+                if !filter_agents.is_empty()
+                    && let Some(ref ag) = entry.agent_id
+                    && !filter_agents.contains(ag)
+                {
+                    continue;
+                }
+                let p = PathBuf::from(&entry.path);
+                match entry.previous_content_b64.as_deref() {
+                    Some(b64) => {
+                        let bytes = B64.decode(b64.as_bytes()).map_err(|e| {
+                            ext_err(
+                                ErrorCode::CorruptTrustStore,
+                                format!("解码扩展回滚内容失败: {e}"),
+                                "",
+                            )
+                        })?;
+                        let opts = if let Some(ref pdir) = target_pdir
+                            && p.starts_with(pdir)
+                        {
+                            let canon_pdir =
+                                fs::canonicalize(pdir).unwrap_or_else(|_| pdir.clone());
+                            AtomicWriteOptions {
+                                symlink_policy: SymlinkPolicy::SandboxNoEscape(canon_pdir),
+                                ..Default::default()
+                            }
+                        } else if p.starts_with(&plugins_root) {
+                            AtomicWriteOptions::default()
+                        } else {
+                            AtomicWriteOptions {
+                                symlink_policy: SymlinkPolicy::FollowSymlink,
+                                ..Default::default()
+                            }
+                        };
+                        if let Some(parent) = p.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        atomic_write_bytes_with_options(&p, &bytes, &opts).map_err(|e| {
+                            ext_err(
+                                ErrorCode::InternalError,
+                                format!("恢复扩展文件 `{}` 失败: {e}", p.display()),
+                                "",
+                            )
+                        })?;
+                        restored_paths.push(entry.path.clone());
+                    }
+                    None => {
+                        if p.is_file() {
+                            let _ = fs::remove_file(&p);
+                            restored_paths.push(entry.path.clone());
+                            if p.file_name().and_then(|s| s.to_str()) == Some("SKILL.md")
+                                && let Some(parent) = p.parent()
+                            {
+                                let _ = fs::remove_dir(parent);
+                            }
+                        }
+                    }
+                }
+                if let Some(ref ag) = entry.agent_id
+                    && !updated_agents.contains(ag)
+                {
+                    updated_agents.push(ag.clone());
+                }
+            }
+            restored_record = snap.previous_record;
+            let _ = fs::remove_file(&bak_path);
+        } else {
+            // Fallback: check agent-adapters `<backups_dir>/<agent>/*` `.bak` files matching mounted_paths
+            let backups_dir = bus.membership_backups_dir();
+            let agents_list: Vec<String> = if filter_agents.is_empty() {
+                rec.target_agents.clone()
+            } else {
+                filter_agents.into_iter().collect()
+            };
+            for ag in &agents_list {
+                let ag_bak_dir = backups_dir.join(ag);
+                if !ag_bak_dir.is_dir() {
+                    continue;
+                }
+                for mp in &rec.mounted_paths {
+                    let target = Path::new(mp);
+                    let Some(fname) = target.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    let prefix = format!("{fname}.");
+                    let mut matching_baks: Vec<PathBuf> = fs::read_dir(&ag_bak_dir)
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter_map(|e| {
+                            let n = e.file_name().to_string_lossy().to_string();
+                            if n.starts_with(&prefix) {
+                                Some(e.path())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    matching_baks.sort();
+                    if let Some(latest) = matching_baks.pop() {
+                        let bytes = fs::read(&latest).map_err(|e| {
+                            ext_err(
+                                ErrorCode::InternalError,
+                                format!("读取备份文件 `{}` 失败: {e}", latest.display()),
+                                "",
+                            )
+                        })?;
+                        atomic_write_bytes(target, &bytes).map_err(|e| {
+                            ext_err(
+                                ErrorCode::InternalError,
+                                format!("恢复备份文件 `{}` 失败: {e}", target.display()),
+                                "",
+                            )
+                        })?;
+                        restored_paths.push(mp.clone());
+                        if !updated_agents.contains(ag) {
+                            updated_agents.push(ag.clone());
+                        }
+                    }
+                }
+            }
+            if restored_paths.is_empty() {
+                return Err(ext_err(
+                    ErrorCode::ValidationFailed,
+                    format!("扩展 `{}` 没有可用的历史备份快照可供回滚", rec.extension_id),
+                    "仅在升级或覆盖已存在配置后才存在可回滚备份。",
+                ));
+            }
+        }
+
+        // Update ledger.json & partition state
+        ledger
+            .extensions
+            .retain(|r| r.extension_id != rec.extension_id && r.slug != rec.slug);
+        if let Some(prev_rec) = restored_record.clone() {
+            ledger.extensions.push(prev_rec);
+        }
+        write_json_0600(&ledger_path, &ledger)?;
+        sync_partition_installed_extensions(bus, &ws.workspace_id, &ledger.extensions)?;
+
+        Ok(json!({
+            "ok": true,
+            "rolled_back": true,
+            "skill_id": rec.extension_id,
+            "slug": rec.slug,
+            "restored_paths": restored_paths,
+            "updated_agents": updated_agents,
+            "restored_record": restored_record,
+        }))
+    }
+
+    /// Wave 2: `mcp.custom_mount` — validates custom `mcp_stdio` / `mcp_http` / `mcp_sse` server,
+    /// mounts into `target_agents` at `scope` (`"global" | "project"`) with `env_vars` & `headers`,
+    /// verifies read-back, and records in `ledger.json`.
+    pub async fn handle_custom_mcp_mount(
+        bus: &CommandBus,
+        caller: &CallerContext,
+        project_dir: Option<&Path>,
+        req: &CustomMcpMountReq,
+    ) -> Result<Value, CommandError> {
+        let ws = bus.enforce_v2_active_workspace_auth(
+            caller,
+            FadeAction::AgentExtensionInstall,
+            None,
+        )?;
+        let store_dir = bus.v2_store_dir_pub()?;
+        let agent_cfg_file = store_dir.join("agent-configs.json");
+
+        let safe_slug = sanitize_slug(&req.slug)?;
+        let display_name = if req.name.trim().is_empty() {
+            safe_slug.clone()
+        } else {
+            req.name.trim().to_string()
+        };
+        let norm_kind = match req.transport.trim().to_ascii_lowercase().as_str() {
+            "stdio" | "mcp_stdio" => "mcp_stdio",
+            "http" | "mcp_http" | "streamable_http" | "streamable-http" => "mcp_http",
+            "sse" | "mcp_sse" => "mcp_sse",
+            other => {
+                return Err(ext_err(
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "不支持的自定义 MCP 传输协议 `{other}`（仅支持 mcp_stdio / mcp_http / mcp_sse）"
+                    ),
+                    "请选择 stdio、http 或 sse 传输协议。",
+                ));
+            }
+        };
+
+        let cmd_or_url = req.command_or_url.trim();
+        if cmd_or_url.is_empty() {
+            return Err(ext_err(
+                ErrorCode::ValidationFailed,
+                "自定义 MCP 的 command_or_url 不能为空",
+                "stdio 模式填写可执行命令，http/sse 模式填写 https:// 或本机回环 URL。",
+            ));
+        }
+
+        let (spec, canonical_digest_input) = if norm_kind == "mcp_stdio" {
+            if has_forbidden_shell_metacharacters(cmd_or_url) {
+                return Err(ext_err(
+                    ErrorCode::GuardrailSecretDetected,
+                    format!("自定义 MCP stdio 命令包含高危 Shell 元字符，已拦截: {cmd_or_url}"),
+                    "禁止使用管道、分号、重定向或子命令替换。",
+                ));
+            }
+            for a in &req.args {
+                if has_forbidden_shell_metacharacters(a) {
+                    return Err(ext_err(
+                        ErrorCode::GuardrailSecretDetected,
+                        format!("自定义 MCP stdio 参数包含高危 Shell 元字符，已拦截: {a}"),
+                        "禁止在参数中使用 Shell 元字符。",
+                    ));
+                }
+            }
+            let (cmd_bin, mut parsed_args) = parse_mcp_stdio_command(cmd_or_url, &safe_slug)?;
+            parsed_args.extend(req.args.iter().cloned());
+            let spec = McpExtensionSpec {
+                transport: "stdio".to_string(),
+                command: Some(cmd_bin),
+                args: parsed_args,
+                url: None,
+                env: req.env_vars.clone(),
+                headers: req.headers.clone(),
+            };
+            let digest_in = serde_json::to_string(&spec).unwrap_or_default();
+            (spec, digest_in)
+        } else {
+            let lower = cmd_or_url.to_ascii_lowercase();
+            let is_loopback = lower.starts_with("http://127.0.0.1")
+                || lower.starts_with("http://localhost")
+                || lower.starts_with("http://[::1]");
+            if !lower.starts_with("https://") && !is_loopback {
+                return Err(ext_err(
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "自定义 MCP {} 端点必须使用 HTTPS（本机回环开发调试除外）: {cmd_or_url}",
+                        norm_kind
+                    ),
+                    "请提供合法的 https:// 或 http://127.0.0.1 / http://localhost 地址。",
+                ));
+            }
+            let transport = if norm_kind == "mcp_sse" {
+                "sse"
+            } else {
+                "http"
+            };
+            let spec = McpExtensionSpec {
+                transport: transport.to_string(),
+                command: None,
+                args: Vec::new(),
+                url: Some(cmd_or_url.to_string()),
+                env: req.env_vars.clone(),
+                headers: req.headers.clone(),
+            };
+            let digest_in = serde_json::to_string(&spec).unwrap_or_default();
+            (spec, digest_in)
+        };
+
+        let target_pdir: Option<PathBuf> = req
+            .project_dir_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| project_dir.map(Path::to_path_buf));
+        let effective_scope = if req.scope.trim().eq_ignore_ascii_case("project") {
+            if target_pdir.is_none() {
+                return Err(bad_req("project 级 MCP 挂载需要提供项目目录"));
+            }
+            "project"
+        } else {
+            "global"
+        };
+
+        let agents: Vec<String> = if req.target_agents.is_empty() {
+            vec!["claude-code".to_string()]
+        } else {
+            req.target_agents.clone()
+        };
+
+        let home_dir = std::env::var_os("WPMMCC_AGENT_HOME_DIR")
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| bus.profile.data_dir.clone());
+        let backups_dir = bus.membership_backups_dir();
+        let adapters_override = bus.profile.resolve_registry_asset("agent-adapters.json");
+        let override_opt = adapters_override.is_file().then_some(adapters_override.as_path());
+
+        let plugins_root = resolve_plugins_root_for_workspace(bus, &ws)?;
+        fs::create_dir_all(&plugins_root).map_err(|e| {
+            ext_err(
+                ErrorCode::InternalError,
+                format!("创建扩展挂载根目录失败: {e}"),
+                "",
+            )
+        })?;
+        let ledger_path = plugins_root.join("ledger.json");
+        let mut ledger = load_extension_ledger(&ledger_path)?;
+        let existing_rec = ledger
+            .extensions
+            .iter()
+            .find(|r| r.slug == safe_slug)
+            .cloned();
+
+        let mut mounted_paths = Vec::new();
+        let mut updated_agents = Vec::new();
+        let mut verifications = Vec::new();
+        let mut backup_entries: Vec<ExtensionBackupEntry> = Vec::new();
+        let mut cfgs = read_agent_configs(&agent_cfg_file)?;
+
+        for ag in &agents {
+            let safe_ag = sanitize_slug(ag)?;
+            let before_bks: std::collections::BTreeSet<String> = fs::read_dir(backups_dir.join(&safe_ag))
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+
+            let written_mcp = install_mcp_extension_typed(
+                &home_dir,
+                target_pdir.as_deref(),
+                &backups_dir,
+                &safe_ag,
+                &safe_slug,
+                &spec,
+                effective_scope,
+                override_opt,
+            )
+            .map_err(|e| {
+                ext_err(
+                    ErrorCode::InternalError,
+                    format!("挂载自定义 MCP `{safe_slug}` 到 Agent `{safe_ag}` 失败: {e}"),
+                    "",
+                )
+            })?;
+
+            // Capture backup content if an existing config file was updated
+            let prefix = written_mcp
+                .file_name()
+                .map(|f| format!("{}.", f.to_string_lossy()))
+                .unwrap_or_default();
+            let mut created_baks: Vec<PathBuf> = fs::read_dir(backups_dir.join(&safe_ag))
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if !before_bks.contains(&name) && !prefix.is_empty() && name.starts_with(&prefix) {
+                        Some(e.path())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            created_baks.sort();
+            let prev_b64 = created_baks
+                .pop()
+                .and_then(|p| fs::read(p).ok())
+                .map(|b| B64.encode(b));
+            backup_entries.push(ExtensionBackupEntry {
+                path: written_mcp.to_string_lossy().to_string(),
+                agent_id: Some(safe_ag.clone()),
+                previous_content_b64: prev_b64,
+            });
+
+            let ver_msg = verify_agent_recognizes_extension(
+                &home_dir,
+                target_pdir.as_deref(),
+                &safe_ag,
+                norm_kind,
+                &safe_slug,
+                effective_scope,
+                override_opt,
+            )
+            .map_err(|e| {
+                ext_err(
+                    ErrorCode::EnvUnavailable,
+                    format!("目标 Agent `{safe_ag}` 未能识别已挂载的自定义 MCP `{safe_slug}`: {e}"),
+                    "",
+                )
+            })?;
+            verifications.push(json!({ "agent_id": safe_ag, "detail": ver_msg }));
+            mounted_paths.push(written_mcp.to_string_lossy().to_string());
+
+            if let Some(cfg) = cfgs.iter_mut().find(|c| c.agent_id == safe_ag) {
+                cfg.mcp_enabled = true;
+                if !cfg.enabled_plugins.contains(&safe_slug) {
+                    cfg.enabled_plugins.push(safe_slug.clone());
+                }
+                cfg.updated_at = Utc::now().to_rfc3339();
+            }
+            updated_agents.push(safe_ag);
+        }
+
+        if !cfgs.is_empty() {
+            let _ = atomic_write_json(&agent_cfg_file, &cfgs);
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let digest = sha256_hex(canonical_digest_input.as_bytes());
+        let ext_id = format!("custom_mcp_{safe_slug}");
+
+        if existing_rec.is_some()
+            || backup_entries.iter().any(|b| b.previous_content_b64.is_some())
+        {
+            let bak_snap = ExtensionBackupSnapshot {
+                extension_id: ext_id.clone(),
+                slug: safe_slug.clone(),
+                previous_record: existing_rec,
+                created_at: now.clone(),
+                files: backup_entries,
+            };
+            let bak_path = plugins_root
+                .join(".backups")
+                .join(&safe_slug)
+                .join("latest.bak.json");
+            let _ = write_json_0600(&bak_path, &bak_snap);
+        }
+
+        let record = InstalledExtensionRecord {
+            extension_id: ext_id.clone(),
+            slug: safe_slug.clone(),
+            name: display_name,
+            kind: norm_kind.to_string(),
+            version: format!("custom:{}", &digest[..12]),
+            content_sha256: digest.clone(),
+            target_agents: updated_agents.clone(),
+            mounted_paths: mounted_paths.clone(),
+            scope: effective_scope.to_string(),
+            project_dir: target_pdir.as_ref().map(|p| p.to_string_lossy().to_string()),
+            installed_at: now,
+        };
+        ledger
+            .extensions
+            .retain(|r| r.extension_id != record.extension_id && r.slug != record.slug);
+        ledger.extensions.push(record.clone());
+        write_json_0600(&ledger_path, &ledger)?;
+        sync_partition_installed_extensions(bus, &ws.workspace_id, &ledger.extensions)?;
+
+        Ok(json!({
+            "ok": true,
+            "mounted": true,
+            "skill_id": ext_id,
+            "slug": safe_slug,
+            "kind": norm_kind,
+            "scope": effective_scope,
+            "content_sha256": digest,
+            "target_agents": updated_agents,
+            "mounted_paths": mounted_paths,
+            "verifications": verifications,
+            "extension": record,
+        }))
+    }
 }
 
 #[allow(unused_imports)]
 pub use r15_lifecycle::{
-    InstalledExtensionLedger, InstalledExtensionRecord, handle_skill_install_or_upgrade,
-    handle_skill_install_or_upgrade_for_workspace, handle_skill_uninstall,
+    InstalledExtensionLedger, InstalledExtensionRecord, handle_custom_mcp_mount,
+    handle_installed_extensions_list, handle_skill_install_or_upgrade,
+    handle_skill_install_or_upgrade_for_workspace, handle_skill_install_or_upgrade_with_opts,
+    handle_skill_rollback, handle_skill_uninstall, record_workspace_extension_mount,
     uninstall_extension_record_for_revocation,
 };
 
@@ -1680,6 +2817,12 @@ mod tests {
             content_sha256: String::new(),
             lifecycle_state: "active".into(),
             can_publish: true,
+            tags: Vec::new(),
+            license: String::new(),
+            version: String::new(),
+            required_env_keys: Vec::new(),
+            default_args: Vec::new(),
+            plugin_manifest_json: None,
         };
         let html_res = resolve_verified_extension_payload(&html_item, "skill_md", None, &tmp).await;
         assert!(html_res.is_err(), "HTML error page MUST fail closed");
@@ -1816,6 +2959,218 @@ mod tests {
         uninstall_extension_record_for_revocation(&ok["extension"], &ws_root).unwrap();
         assert!(!proj_skill_existing.exists());
         assert!(keep_file.is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn wave2_extensions_list_custom_mcp_mount_skill_rollback_plugin_bundle_and_pinned_sha() {
+        // 1. No "(Mock)" header in rendered official skill markdown
+        let built_in = load_catalog().unwrap();
+        let rendered = skill_markdown(&built_in.skills[0]);
+        assert!(!rendered.contains("(Mock)"), "must remove Mock label from skill markdown");
+
+        // 2. Quoted shlex::split parsing + shell metacharacter blocking
+        let (bin, args) = r15_lifecycle::parse_mcp_stdio_command(
+            r#"npx -y "@scope/my mcp" --flag "hello world""#,
+            "demo",
+        )
+        .unwrap();
+        assert_eq!(bin, "npx");
+        assert_eq!(args, vec!["-y", "@scope/my mcp", "--flag", "hello world"]);
+        assert!(
+            r15_lifecycle::parse_mcp_stdio_command("npx demo | sh", "demo").is_err(),
+            "shell metacharacters must fail closed"
+        );
+
+        // 3. Content-pinned SHA-256 verification on inline snapshot payload
+        let good_md = "---\nname: pinned-skill\ndescription: pinned\n---\n# Pinned Skill\n";
+        let good_sha = r15_lifecycle::sha256_hex(good_md.as_bytes());
+        let mut pinned_item = SkillCatalogItem {
+            id: "sk_pinned_1".into(),
+            slug: "pinned-skill".into(),
+            name: "Pinned Skill".into(),
+            kind: "skill_md".into(),
+            source_tier: "official_vendor".into(),
+            primary_category: "ai-agents".into(),
+            subcategory: "test".into(),
+            category_id: "test".into(),
+            category_name: "Test".into(),
+            publisher: "WPMMCC".into(),
+            url: "https://example.invalid/SKILL.md".into(),
+            description: "Pinned".into(),
+            install_cmd: "SKILL.md".into(),
+            skill_markdown: good_md.into(),
+            compatible_agents: vec!["claude-code".into()],
+            content_sha256: good_sha,
+            lifecycle_state: "active".into(),
+            can_publish: true,
+            tags: vec![],
+            license: "MIT".into(),
+            version: "1.0.0".into(),
+            required_env_keys: vec![],
+            default_args: vec![],
+            plugin_manifest_json: None,
+        };
+        let tmp = std::env::temp_dir().join(format!("wpmmcc-w2-ext-{}", Uuid::new_v4().simple()));
+        let home = tmp.join("home");
+        let proj = tmp.join("proj");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+
+        let (resolved_body, src) =
+            resolve_verified_extension_payload(&pinned_item, "skill_md", None, &home)
+                .await
+                .unwrap();
+        assert_eq!(resolved_body, good_md);
+        assert_eq!(src, "signed_snapshot_inline");
+
+        pinned_item.content_sha256 = "0".repeat(64);
+        let bad_sha =
+            resolve_verified_extension_payload(&pinned_item, "skill_md", None, &home).await;
+        assert!(bad_sha.is_err(), "mismatched content_sha256 must fail closed");
+
+        let prof = ProfileConfig::resolve_with_home(&home, Some("w2ext"));
+        let bus = CommandBus::new_test_unlocked(prof);
+
+        // 4. CustomMcpMount: rejects shell metacharacters and non-HTTPS remote URLs
+        let bad_stdio = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                wpmmcc_protocol::CommandRequest::CustomMcpMount {
+                    req: CustomMcpMountReq {
+                        name: "Evil Stdio".into(),
+                        slug: "evil-stdio".into(),
+                        transport: "mcp_stdio".into(),
+                        command_or_url: "npx demo; rm -rf /".into(),
+                        args: vec![],
+                        env_vars: BTreeMap::new(),
+                        headers: BTreeMap::new(),
+                        scope: "project".into(),
+                        target_agents: vec!["claude-code".into()],
+                        project_dir_override: None,
+                    },
+                },
+            )
+            .await;
+        assert!(!bad_stdio.ok);
+
+        let bad_http = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                wpmmcc_protocol::CommandRequest::CustomMcpMount {
+                    req: CustomMcpMountReq {
+                        name: "Plaintext Remote".into(),
+                        slug: "plain-http".into(),
+                        transport: "mcp_sse".into(),
+                        command_or_url: "http://remote.example.invalid/sse".into(),
+                        args: vec![],
+                        env_vars: BTreeMap::new(),
+                        headers: BTreeMap::new(),
+                        scope: "project".into(),
+                        target_agents: vec!["claude-code".into()],
+                        project_dir_override: None,
+                    },
+                },
+            )
+            .await;
+        assert!(!bad_http.ok);
+
+        // Valid CustomMcpMount (mcp_sse with headers at project scope -> writes .mcp.json + records ledger)
+        let ok_mcp = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                wpmmcc_protocol::CommandRequest::CustomMcpMount {
+                    req: CustomMcpMountReq {
+                        name: "Custom SSE Server".into(),
+                        slug: "custom-sse-srv".into(),
+                        transport: "mcp_sse".into(),
+                        command_or_url: "https://mcp.example.invalid/sse".into(),
+                        args: vec![],
+                        env_vars: BTreeMap::new(),
+                        headers: BTreeMap::from([("Authorization".into(), "Bearer tok_1".into())]),
+                        scope: "project".into(),
+                        target_agents: vec!["claude-code".into()],
+                        project_dir_override: None,
+                    },
+                },
+            )
+            .await;
+        assert!(ok_mcp.ok, "{:?}", ok_mcp.error);
+        let mcp_json_raw = fs::read_to_string(proj.join(".mcp.json")).unwrap();
+        assert!(mcp_json_raw.contains("custom-sse-srv"));
+        assert!(mcp_json_raw.contains("https://mcp.example.invalid/sse"));
+
+        // 5. Skill install -> upgrade (creates backup) -> InstalledExtensionsList (`has_backup: true`) -> SkillRollback
+        let v1_md = "---\nname: rollback-demo\ndescription: v1\n---\n# Version 1 Content\n";
+        let v2_md = "---\nname: rollback-demo\ndescription: v2\n---\n# Version 2 Content\n";
+        let inst1 = handle_skill_install_or_upgrade(
+            &bus,
+            &CallerContext::HumanUi,
+            Some(&proj),
+            "rollback-demo",
+            &["claude-code".into()],
+            Some(v1_md),
+            None,
+            Some("project"),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inst1["can_publish"], true);
+        let inst2 = handle_skill_install_or_upgrade(
+            &bus,
+            &CallerContext::HumanUi,
+            Some(&proj),
+            "rollback-demo",
+            &["claude-code".into()],
+            Some(v2_md),
+            None,
+            Some("project"),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inst2["upgraded"], true);
+        let skill_path = proj.join(".claude/skills/rollback-demo/SKILL.md");
+        assert!(fs::read_to_string(&skill_path).unwrap().contains("Version 2 Content"));
+
+        let ext_list = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                wpmmcc_protocol::CommandRequest::InstalledExtensionsList { workspace_id: None },
+            )
+            .await;
+        assert!(ext_list.ok, "{:?}", ext_list.error);
+        let ext_items = ext_list.data.unwrap()["items"].as_array().unwrap().clone();
+        assert!(ext_items.iter().any(|i| i["slug"] == "custom-sse-srv"));
+        let rb_item = ext_items.iter().find(|i| i["slug"] == "rollback-demo").unwrap();
+        assert_eq!(rb_item["has_backup"], true);
+
+        let rb_res = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                wpmmcc_protocol::CommandRequest::SkillRollback {
+                    req: SkillRollbackReq {
+                        skill_id: "rollback-demo".into(),
+                        scope: "project".into(),
+                        target_agents: vec!["claude-code".into()],
+                        project_dir_override: None,
+                    },
+                },
+            )
+            .await;
+        assert!(rb_res.ok, "{:?}", rb_res.error);
+        assert_eq!(rb_res.data.unwrap()["rolled_back"], true);
+        assert!(
+            fs::read_to_string(&skill_path).unwrap().contains("Version 1 Content"),
+            "SkillRollback must restore v1 content on disk"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

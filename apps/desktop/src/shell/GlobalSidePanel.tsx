@@ -35,6 +35,7 @@ const CONTEXT_GUIDE: Record<
   workflows: { titleKey: "shellCtxWorkflowsTitle", bodyKey: "shellCtxWorkflowsBody" },
   containers: { titleKey: "shellCtxContainersTitle", bodyKey: "shellCtxContainersBody" },
   servers: { titleKey: "shellCtxServersTitle", bodyKey: "shellCtxServersBody" },
+  integrations: { titleKey: "shellCtxIntegrationsTitle", bodyKey: "shellCtxIntegrationsBody" },
   agents: { titleKey: "shellCtxAgentsTitle", bodyKey: "shellCtxAgentsBody" },
   org_admin: { titleKey: "shellCtxOrgAdminTitle", bodyKey: "shellCtxOrgAdminBody" },
   tasks: { titleKey: "shellCtxTasksTitle", bodyKey: "shellCtxTasksBody" },

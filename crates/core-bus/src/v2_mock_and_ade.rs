@@ -243,31 +243,48 @@ pub struct S3SigV4EndpointConfig {
     pub region: String,
     pub access_key_id: String,
     pub secret_access_key: String,
+    /// Optional provider hint (`"aliyun_oss"` | `"tencent_cos"` | `"aws_s3"` | `"huawei_obs"` | `"minio"` | `"r2"`).
+    /// Drives virtual-hosted vs path-style URL resolution (loopback/MinIO/R2 always stay path-style).
+    pub provider: Option<String>,
 }
 
-fn parse_endpoint_base_and_host(endpoint: &str) -> Result<(String, String, String), CommandError> {
-    let trimmed = endpoint.trim().trim_end_matches('/');
-    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        ("https", r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        ("http", r)
-    } else {
-        return Err(bad_req(format!(
-            "云存储 Endpoint 必须以 http:// 或 https:// 开头: {endpoint}"
-        )));
-    };
-    let (host_port, base_path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    if host_port.trim().is_empty() {
-        return Err(bad_req(format!("云存储 Endpoint 缺少主机名: {endpoint}")));
+/// Resolve SigV4 addressing style: virtual-hosted for `aliyun_oss` / `tencent_cos` / `aws_s3` / `huawei_obs`
+/// (or matching cloud endpoints), keeping path-style for loopback mock servers, MinIO, and Cloudflare R2.
+pub fn infer_sigv4_addressing_style(provider: Option<&str>, endpoint: &str) -> &'static str {
+    let ep_lower = endpoint.trim().to_ascii_lowercase();
+    if ep_lower.contains("127.0.0.1")
+        || ep_lower.contains("localhost")
+        || ep_lower.contains("[::1]")
+        || ep_lower.contains("r2.cloudflarestorage.com")
+    {
+        return "path_style";
     }
-    Ok((
-        format!("{scheme}://{host_port}"),
-        host_port.to_string(),
-        base_path.trim_end_matches('/').to_string(),
-    ))
+    if let Some(p) = provider.map(str::trim).map(str::to_ascii_lowercase) {
+        match p.as_str() {
+            "aliyun_oss" | "oss" | "tencent_cos" | "cos" | "aws_s3" | "s3" | "huawei_obs" | "obs" => {
+                return "virtual_hosted";
+            }
+            "minio" | "r2" | "cloudflare_r2" => return "path_style",
+            _ => {}
+        }
+    }
+    if ep_lower.contains("aliyuncs.com")
+        || ep_lower.contains("myqcloud.com")
+        || ep_lower.contains("amazonaws.com")
+        || ep_lower.contains("myhuaweicloud.com")
+    {
+        "virtual_hosted"
+    } else {
+        "path_style"
+    }
+}
+
+pub fn resolve_sigv4_object_request(
+    cfg: &S3SigV4EndpointConfig,
+    object_key: &str,
+) -> Result<(String, String, String), CommandError> {
+    let style = infer_sigv4_addressing_style(cfg.provider.as_deref(), &cfg.endpoint);
+    crate::backup_crypto::resolve_s3_url_and_host(&cfg.endpoint, &cfg.bucket, object_key, style)
 }
 
 fn build_http_client() -> Result<reqwest::Client, CommandError> {
@@ -284,10 +301,7 @@ pub async fn sigv4_put_object(
     body: &[u8],
     content_type: &str,
 ) -> Result<String, CommandError> {
-    let (origin, host_header, base_path) = parse_endpoint_base_and_host(&cfg.endpoint)?;
-    let clean_key = object_key.trim_start_matches('/');
-    let uri_path = format!("{base_path}/{}/{clean_key}", cfg.bucket.trim());
-    let full_url = format!("{origin}{uri_path}");
+    let (full_url, host_header, uri_path) = resolve_sigv4_object_request(cfg, object_key)?;
 
     let (amz_date, payload_sha, auth) = compute_sigv4_authorization(
         "PUT",
@@ -341,10 +355,7 @@ pub async fn sigv4_get_object(
     cfg: &S3SigV4EndpointConfig,
     object_key: &str,
 ) -> Result<Vec<u8>, CommandError> {
-    let (origin, host_header, base_path) = parse_endpoint_base_and_host(&cfg.endpoint)?;
-    let clean_key = object_key.trim_start_matches('/');
-    let uri_path = format!("{base_path}/{}/{clean_key}", cfg.bucket.trim());
-    let full_url = format!("{origin}{uri_path}");
+    let (full_url, host_header, uri_path) = resolve_sigv4_object_request(cfg, object_key)?;
 
     let (amz_date, payload_sha, auth) = compute_sigv4_authorization(
         "GET",
@@ -389,10 +400,7 @@ pub async fn sigv4_delete_object(
     cfg: &S3SigV4EndpointConfig,
     object_key: &str,
 ) -> Result<(), CommandError> {
-    let (origin, host_header, base_path) = parse_endpoint_base_and_host(&cfg.endpoint)?;
-    let clean_key = object_key.trim_start_matches('/');
-    let uri_path = format!("{base_path}/{}/{clean_key}", cfg.bucket.trim());
-    let full_url = format!("{origin}{uri_path}");
+    let (full_url, host_header, uri_path) = resolve_sigv4_object_request(cfg, object_key)?;
 
     let (amz_date, payload_sha, auth) = compute_sigv4_authorization(
         "DELETE",
@@ -432,8 +440,7 @@ pub async fn sigv4_list_objects(
     cfg: &S3SigV4EndpointConfig,
     prefix: &str,
 ) -> Result<String, CommandError> {
-    let (origin, host_header, base_path) = parse_endpoint_base_and_host(&cfg.endpoint)?;
-    let uri_path = format!("{base_path}/{}", cfg.bucket.trim());
+    let (base_url, host_header, uri_path) = resolve_sigv4_object_request(cfg, "")?;
     let query_pairs = vec![
         ("list-type".to_string(), "2".to_string()),
         ("prefix".to_string(), prefix.to_string()),
@@ -450,7 +457,7 @@ pub async fn sigv4_list_objects(
         None,
     );
     let full_url = format!(
-        "{origin}{uri_path}?list-type=2&prefix={}",
+        "{base_url}?list-type=2&prefix={}",
         aws_uri_encode(prefix, true)
     );
     let client = build_http_client()?;
@@ -2315,6 +2322,7 @@ impl CommandBus {
                     },
                     access_key_id: store.view.oss.access_key_id.clone(),
                     secret_access_key: store.oss_secret_key.clone(),
+                    provider: Some(store.view.oss.provider.clone()),
                 };
                 let probe_key = format!("_wpmmcc_probe/{}.txt", Uuid::new_v4().simple());
                 let probe_payload = b"wpmmcc-oss-sigv4-roundtrip-ok";
@@ -2379,6 +2387,7 @@ impl CommandBus {
                     region: "auto".into(),
                     access_key_id: store.view.r2.access_key_id.clone(),
                     secret_access_key: store.r2_secret_key.clone(),
+                    provider: Some("r2".into()),
                 };
                 let probe_key = format!("_wpmmcc_probe/{}.txt", Uuid::new_v4().simple());
                 let probe_payload = b"wpmmcc-r2-sigv4-roundtrip-ok";
@@ -2569,6 +2578,7 @@ impl CommandBus {
                     region: "auto".into(),
                     access_key_id: store.view.r2.access_key_id.clone(),
                     secret_access_key: store.r2_secret_key.clone(),
+                    provider: Some("r2".into()),
                 };
                 let etag = sigv4_put_object(
                     &cfg,
@@ -2599,6 +2609,7 @@ impl CommandBus {
                     },
                     access_key_id: store.view.oss.access_key_id.clone(),
                     secret_access_key: store.oss_secret_key.clone(),
+                    provider: Some(store.view.oss.provider.clone()),
                 };
                 let etag = sigv4_put_object(
                     &cfg,
@@ -2619,7 +2630,8 @@ impl CommandBus {
         }
     }
 
-    /// Push tunnel route registration to Cloudflare Tunnel API (or local Mock CF Tunnel server) if configured.
+    /// Push tunnel route registration to Cloudflare Tunnel API (or explicit loopback Mock CF Tunnel server).
+    /// Fail-closed: NEVER returns fake `"active_cf_tunnel"` when `api_base_url` is empty or credentials/account_id are missing.
     pub async fn sync_tunnel_route_remote(
         &self,
         project_id: &str,
@@ -2630,22 +2642,46 @@ impl CommandBus {
         let _ = self.ensure_mock_suite_hydrated().await;
         let integrations_file = self.v2_store_dir_pub().ok()?.join("integrations-vault.json");
         let store = self.load_integrations_store_pub(&integrations_file).ok()?;
-        if store.cf_tunnel_token.is_empty() || store.view.cf_tunnel.account_id.is_empty() {
+        let token = store.cf_tunnel_token.trim();
+        let account_id = store.view.cf_tunnel.account_id.trim();
+        if token.is_empty() || account_id.is_empty() {
+            tracing::warn!(
+                has_token = !token.is_empty(),
+                has_account_id = !account_id.is_empty(),
+                "Cloudflare Tunnel sync refused: missing cf_tunnel_token or cf_tunnel_account_id"
+            );
             return None;
         }
-        let api_base = store.view.cf_tunnel.api_base_url.trim();
-        if api_base.is_empty() {
-            return Some("active_cf_tunnel".to_string());
-        }
-        let url = format!(
-            "{}/client/v4/accounts/{}/cfd_tunnel/routes",
-            api_base.trim_end_matches('/'),
-            store.view.cf_tunnel.account_id.trim()
-        );
+        let configured_base = store.view.cf_tunnel.api_base_url.trim();
+        let url = if !configured_base.is_empty() {
+            format!(
+                "{}/client/v4/accounts/{account_id}/cfd_tunnel/routes",
+                configured_base.trim_end_matches('/')
+            )
+        } else if let Ok(sim) = self.load_simulation_mode()
+            && sim.enabled
+            && let Some(mock_url) = sim
+                .mock_service_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| {
+                    s.starts_with("http://127.0.0.1")
+                        || s.starts_with("http://localhost")
+                        || s.starts_with("http://[::1]")
+                })
+        {
+            format!(
+                "{}/mock-cf/client/v4/accounts/{account_id}/cfd_tunnel/routes",
+                mock_url.trim_end_matches('/')
+            )
+        } else {
+            format!("https://api.cloudflare.com/client/v4/accounts/{account_id}/cfd_tunnel")
+        };
+
         let client = build_http_client().ok()?;
-        let resp = client
+        let resp = match client
             .put(&url)
-            .header("Authorization", format!("Bearer {}", store.cf_tunnel_token))
+            .header("Authorization", format!("Bearer {token}"))
             .json(&json!({
                 "hostname": hostname,
                 "service": local_target_url,
@@ -2654,10 +2690,25 @@ impl CommandBus {
             }))
             .send()
             .await
-            .ok()?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(
+                    endpoint = %url,
+                    error = %e,
+                    "Cloudflare Tunnel remote sync request failed (fail-closed)"
+                );
+                return None;
+            }
+        };
         if resp.status().is_success() {
             Some("active_cf_tunnel_synced".to_string())
         } else {
+            tracing::warn!(
+                endpoint = %url,
+                status = resp.status().as_u16(),
+                "Cloudflare Tunnel remote sync returned non-2xx status (fail-closed)"
+            );
             None
         }
     }
@@ -2729,6 +2780,7 @@ impl CommandBus {
                     region: "auto".into(),
                     access_key_id: int_store.view.r2.access_key_id.clone(),
                     secret_access_key: int_store.r2_secret_key.clone(),
+                    provider: Some("r2".into()),
                 }
             } else {
                 S3SigV4EndpointConfig {
@@ -2741,6 +2793,7 @@ impl CommandBus {
                     },
                     access_key_id: int_store.view.oss.access_key_id.clone(),
                     secret_access_key: int_store.oss_secret_key.clone(),
+                    provider: Some(int_store.view.oss.provider.clone()),
                 }
             };
             let bytes = sigv4_get_object(&cfg, rkey).await?;
@@ -3401,24 +3454,26 @@ impl CommandBus {
                     continue;
                 }
                 let src_sk = mounted_root.join(&agent_id).join(&safe_sk).join("SKILL.md");
-                let dst_sk = wt_dir
-                    .join(".agents")
-                    .join("skills")
-                    .join(&safe_sk)
-                    .join("SKILL.md");
-                if let Some(p) = dst_sk.parent() {
-                    let _ = fs::create_dir_all(p);
-                }
-                let content = if src_sk.is_file() {
-                    fs::read(&src_sk).unwrap_or_default()
+                if src_sk.is_file() {
+                    let dst_sk = wt_dir
+                        .join(".agents")
+                        .join("skills")
+                        .join(&safe_sk)
+                        .join("SKILL.md");
+                    if let Some(p) = dst_sk.parent() {
+                        let _ = fs::create_dir_all(p);
+                    }
+                    if let Ok(content) = fs::read(&src_sk) {
+                        let _ = atomic_write_bytes(&dst_sk, &content);
+                    }
                 } else {
-                    format!(
-                        "---\nname: {safe_sk}\n---\n# Governed Skill `{safe_sk}`\nActive for deploy continuation `{}`.\n",
-                        assignments[idx].assignment_id
-                    )
-                    .into_bytes()
-                };
-                let _ = atomic_write_bytes(&dst_sk, &content);
+                    tracing::warn!(
+                        skill_slug = %safe_sk,
+                        agent_id = %agent_id,
+                        assignment_id = %assignments[idx].assignment_id,
+                        "Requested skill slug is not installed in verified cache; skipping mount instead of fabricating stub"
+                    );
+                }
             }
             let src_mcp = mounted_root.join(&agent_id).join("mcp_servers.json");
             if src_mcp.is_file()
@@ -3770,24 +3825,26 @@ impl CommandBus {
                     continue;
                 }
                 let src_sk = mounted_root.join(&agent_id).join(&safe_sk).join("SKILL.md");
-                let dst_sk = ctx_dir
-                    .join(".agents")
-                    .join("skills")
-                    .join(&safe_sk)
-                    .join("SKILL.md");
-                if let Some(p) = dst_sk.parent() {
-                    let _ = fs::create_dir_all(p);
-                }
-                let content = if src_sk.is_file() {
-                    fs::read(&src_sk).unwrap_or_default()
+                if src_sk.is_file() {
+                    let dst_sk = ctx_dir
+                        .join(".agents")
+                        .join("skills")
+                        .join(&safe_sk)
+                        .join("SKILL.md");
+                    if let Some(p) = dst_sk.parent() {
+                        let _ = fs::create_dir_all(p);
+                    }
+                    if let Ok(content) = fs::read(&src_sk) {
+                        let _ = atomic_write_bytes(&dst_sk, &content);
+                    }
                 } else {
-                    format!(
-                        "---\nname: {safe_sk}\n---\n# Governed Skill `{safe_sk}`\nActive for stateless ADE task `{}`.\n",
-                        assignments[idx].assignment_id
-                    )
-                    .into_bytes()
-                };
-                let _ = atomic_write_bytes(&dst_sk, &content);
+                    tracing::warn!(
+                        skill_slug = %safe_sk,
+                        agent_id = %agent_id,
+                        assignment_id = %assignments[idx].assignment_id,
+                        "Requested skill slug is not installed in verified cache; skipping mount for stateless ADE task"
+                    );
+                }
             }
             let src_mcp = mounted_root.join(&agent_id).join("mcp_servers.json");
             if src_mcp.is_file()
@@ -4097,27 +4154,32 @@ impl CommandBus {
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
                 .collect();
             if !safe_sk.is_empty() {
-                let sk_path = wt_agents_dir
-                    .join("skills")
-                    .join(&safe_sk)
-                    .join("SKILL.md");
-                if let Some(p) = sk_path.parent() {
-                    let _ = fs::create_dir_all(p);
-                }
                 let ws_candidate = ws_mounted_root.join(&agent_id).join(&safe_sk).join("SKILL.md");
                 let user_candidate = mounted_root.join(&agent_id).join(&safe_sk).join("SKILL.md");
-                let sk_bytes = if ws_candidate.is_file() {
-                    fs::read(&ws_candidate).unwrap_or_default()
+                let sk_bytes_opt = if ws_candidate.is_file() {
+                    fs::read(&ws_candidate).ok()
                 } else if user_candidate.is_file() {
-                    fs::read(&user_candidate).unwrap_or_default()
+                    fs::read(&user_candidate).ok()
                 } else {
-                    format!(
-                        "---\nname: {safe_sk}\n---\n# Governed Skill `{safe_sk}`\nMounted for ADE task `{}`.\n",
-                        assignments[idx].assignment_id
-                    )
-                    .into_bytes()
+                    None
                 };
-                let _ = atomic_write_bytes(&sk_path, &sk_bytes);
+                if let Some(sk_bytes) = sk_bytes_opt {
+                    let sk_path = wt_agents_dir
+                        .join("skills")
+                        .join(&safe_sk)
+                        .join("SKILL.md");
+                    if let Some(p) = sk_path.parent() {
+                        let _ = fs::create_dir_all(p);
+                    }
+                    let _ = atomic_write_bytes(&sk_path, &sk_bytes);
+                } else {
+                    tracing::warn!(
+                        skill_slug = %safe_sk,
+                        agent_id = %agent_id,
+                        assignment_id = %assignments[idx].assignment_id,
+                        "Requested skill slug is not installed in verified cache; skipping mount instead of fabricating stub"
+                    );
+                }
             }
         }
 
@@ -6819,6 +6881,7 @@ mod tests {
             region: "auto".into(),
             access_key_id: MOCK_R2_AK.into(),
             secret_access_key: "wrong_tampered_secret_key".into(),
+            provider: Some("r2".into()),
         };
         let bad_put = sigv4_put_object(&bad_cfg, "tamper.bin", b"hello", "application/octet-stream").await;
         assert!(bad_put.is_err(), "Tampered SigV4 secret key MUST be rejected with 403");
@@ -8148,5 +8211,60 @@ mod tests {
         assert!(tpl_launch.ok, "tpl-only TaskAgentLaunch with project_dir failed: {:?}", tpl_launch.error);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wave2_sigv4_addressing_style_virtual_hosted_for_cloud_oss_and_path_style_for_local_r2_minio() {
+        let oss_cfg = S3SigV4EndpointConfig {
+            endpoint: "https://oss-cn-hangzhou.aliyuncs.com".into(),
+            bucket: "my-prod-bak".into(),
+            region: "cn-hangzhou".into(),
+            access_key_id: "ak".into(),
+            secret_access_key: "sk".into(),
+            provider: Some("aliyun_oss".into()),
+        };
+        let (oss_url, oss_host, oss_uri) =
+            resolve_sigv4_object_request(&oss_cfg, "backups/a.wpmbak1").unwrap();
+        assert_eq!(oss_host, "my-prod-bak.oss-cn-hangzhou.aliyuncs.com");
+        assert_eq!(oss_uri, "/backups/a.wpmbak1");
+        assert_eq!(oss_url, "https://my-prod-bak.oss-cn-hangzhou.aliyuncs.com/backups/a.wpmbak1");
+
+        let cos_cfg = S3SigV4EndpointConfig {
+            endpoint: "https://cos.ap-guangzhou.myqcloud.com".into(),
+            bucket: "my-cos-1250000".into(),
+            region: "ap-guangzhou".into(),
+            access_key_id: "ak".into(),
+            secret_access_key: "sk".into(),
+            provider: Some("tencent_cos".into()),
+        };
+        let (_, cos_host, cos_uri) = resolve_sigv4_object_request(&cos_cfg, "k.bin").unwrap();
+        assert_eq!(cos_host, "my-cos-1250000.cos.ap-guangzhou.myqcloud.com");
+        assert_eq!(cos_uri, "/k.bin");
+
+        let r2_cfg = S3SigV4EndpointConfig {
+            endpoint: "https://acct123.r2.cloudflarestorage.com".into(),
+            bucket: "my-r2".into(),
+            region: "auto".into(),
+            access_key_id: "ak".into(),
+            secret_access_key: "sk".into(),
+            provider: Some("r2".into()),
+        };
+        let (r2_url, r2_host, r2_uri) = resolve_sigv4_object_request(&r2_cfg, "k.bin").unwrap();
+        assert_eq!(r2_host, "acct123.r2.cloudflarestorage.com");
+        assert_eq!(r2_uri, "/my-r2/k.bin");
+        assert_eq!(r2_url, "https://acct123.r2.cloudflarestorage.com/my-r2/k.bin");
+
+        let local_cfg = S3SigV4EndpointConfig {
+            endpoint: "http://127.0.0.1:9000".into(),
+            bucket: "minio-bkt".into(),
+            region: "us-east-1".into(),
+            access_key_id: "ak".into(),
+            secret_access_key: "sk".into(),
+            provider: Some("aliyun_oss".into()),
+        };
+        let (loc_url, loc_host, loc_uri) = resolve_sigv4_object_request(&local_cfg, "k.bin").unwrap();
+        assert_eq!(loc_host, "127.0.0.1:9000");
+        assert_eq!(loc_uri, "/minio-bkt/k.bin");
+        assert_eq!(loc_url, "http://127.0.0.1:9000/minio-bkt/k.bin");
     }
 }

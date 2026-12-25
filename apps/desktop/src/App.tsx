@@ -74,6 +74,7 @@ import TemplatesView, { type TemplateSubTab } from "./views/TemplatesView";
 import type { MachineSubTab } from "./views/MachineView";
 import ContainersView from "./views/ContainersView";
 import ServersView from "./views/ServersView";
+import IntegrationsView, { type IntegrationsSubTab } from "./views/IntegrationsView";
 import AgentsView from "./views/AgentsView";
 import CliView from "./views/CliView";
 import AccountView from "./views/AccountView";
@@ -178,6 +179,10 @@ const PURE_READ_COMMAND_IDS = new Set([
   "workspace.object_search",
   "project.doc.read",
   "project.doc.list",
+  "skill.installed_list",
+  "remote.target.probe",
+  "workflow.byo_model.test",
+  "workflow.templates.list",
 ]);
 
 export interface PendingCloudAuthConfirm {
@@ -348,6 +353,7 @@ export default function App() {
   const [mirrorProbing, setMirrorProbing] = useState(false);
   const [machineTab, setMachineTab] = useState<MachineSubTab>("hardware");
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("preferences");
+  const [integrationsSubTab, setIntegrationsSubTab] = useState<IntegrationsSubTab>("connectors");
   const [installTask, setInstallTask] = useState<{
     repository?: string;
     projectDir?: string;
@@ -1160,6 +1166,7 @@ export default function App() {
       "agents",
       "containers",
       "servers",
+      "integrations",
       "org_admin",
       "tasks",
       "settings",
@@ -1168,11 +1175,18 @@ export default function App() {
     ]);
     const onNavigateGlobal = (ev: Event) => {
       const detail = (
-        ev as CustomEvent<{ view?: GlobalViewId; focusId?: string | null }>
+        ev as CustomEvent<{
+          view?: GlobalViewId;
+          focusId?: string | null;
+          subTab?: IntegrationsSubTab;
+        }>
       ).detail;
       const nextView = detail?.view;
       if (nextView && validGlobalViews.has(nextView)) {
         const fid = detail?.focusId?.trim() || null;
+        if (nextView === "integrations" && detail?.subTab) {
+          setIntegrationsSubTab(detail.subTab);
+        }
         setFocusedWorkspaceObjectId(fid);
         setContinuationModalOpen(false);
         setLocation({ kind: "global", view: nextView });
@@ -2369,6 +2383,20 @@ export default function App() {
                 refreshToken={refreshToken}
                 activeWorkspace={activeFadeWorkspace}
                 focusId={focusedWorkspaceObjectId}
+                onGoContainers={() => setLocation({ kind: "global", view: "containers" })}
+              />
+            )}
+
+            {location.view === "integrations" && (
+              <IntegrationsView
+                key={activeFadeWorkspace.workspace_id}
+                activeWorkspace={activeFadeWorkspace}
+                projectDir={projectDir}
+                projects={workspaceProjects}
+                refreshToken={refreshToken}
+                initialSubTab={integrationsSubTab}
+                onProjectsChanged={() => void loadProjects()}
+                onOpenProjectDir={(dir) => openProjectDir(dir, "overview")}
                 onGoContainers={() => setLocation({ kind: "global", view: "containers" })}
               />
             )}

@@ -1102,15 +1102,36 @@ mod tests {
         let unchanged = load_tunnel_routes(&store_dir.join("tunnel-routes.json")).unwrap();
         assert_eq!(unchanged[0].local_target_url, "http://127.0.0.1:18080");
 
-        // 2) When api_base_url is empty with cf_tunnel_token present, sync_tunnel_route_remote returns active_cf_tunnel and updates route.status.
-        save_in.cf_tunnel_api_base_url = Some(String::new());
+        // 2) When a real loopback CF mock endpoint returns 200 OK, sync_tunnel_route_remote returns active_cf_tunnel_synced and updates route.status.
+        let cf_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cf_addr = cf_listener.local_addr().unwrap();
+        let cf_app = axum::Router::new().route(
+            "/client/v4/accounts/{account_id}/cfd_tunnel/routes",
+            axum::routing::put(|| async { (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "success": true }))) }),
+        );
+        let cf_srv = tokio::spawn(async move {
+            let _ = axum::serve(cf_listener, cf_app).await;
+        });
+        save_in.cf_tunnel_api_base_url = Some(format!("http://127.0.0.1:{}", cf_addr.port()));
         bus.save_integrations_store_pub(&int_vault_path, &save_in).unwrap();
         bus.apply_route_cutover_snapshots(ws, &snaps, true, Some("ctr_dst"))
             .await
             .unwrap();
         let synced = load_tunnel_routes(&store_dir.join("tunnel-routes.json")).unwrap();
-        assert_eq!(synced[0].status, "active_cf_tunnel");
+        assert_eq!(synced[0].status, "active_cf_tunnel_synced");
         assert_eq!(synced[0].local_target_url, "http://198.51.100.10:19090");
+        cf_srv.abort();
+
+        // 3) Missing account_id MUST fail closed (never fake active_cf_tunnel).
+        save_in.cf_tunnel_account_id = Some(String::new());
+        save_in.cf_tunnel_api_base_url = Some(String::new());
+        bus.save_integrations_store_pub(&int_vault_path, &save_in).unwrap();
+        assert!(
+            bus.sync_tunnel_route_remote("proj_1", "prod", "app.example.invalid", "http://127.0.0.1:18080")
+                .await
+                .is_none(),
+            "missing cf_tunnel_account_id must fail closed"
+        );
 
         let _ = fs::remove_dir_all(base);
     }

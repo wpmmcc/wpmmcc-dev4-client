@@ -37,7 +37,7 @@
         "root_key": "mcpServers",
         "install_mode": "guided_manual_global"
       },
-      "skills_dir": ".agents/skills/wpmmcc-dev"
+      "skills_dir": "~/.trae/skills/wpmmcc-dev"
     },
     {
       "id": "qoder",
@@ -53,7 +53,7 @@
         "root_key": "mcpServers",
         "install_mode": "cli_or_merge"
       },
-      "skills_dir": ".agents/skills/wpmmcc-dev"
+      "skills_dir": "~/.qoder/skills/wpmmcc-dev"
     },
     {
       "id": "kimi-code",
@@ -69,7 +69,7 @@
         "root_key": "mcpServers",
         "install_mode": "surgical_merge"
       },
-      "skills_dir": ".agents/skills/wpmmcc-dev"
+      "skills_dir": "~/.kimi-code/skills/wpmmcc-dev"
     },
     {
       "id": "antigravity",
@@ -138,7 +138,7 @@
         "root_key": "mcpServers",
         "install_mode": "surgical_merge"
       },
-      "skills_dir": ".agents/skills/wpmmcc-dev"
+      "skills_dir": "~/.factory/skills/wpmmcc-dev"
     },
     {
       "id": "grok",
@@ -154,7 +154,7 @@
         "root_key": "mcpServers",
         "install_mode": "surgical_merge"
       },
-      "skills_dir": ".agents/skills/wpmmcc-dev"
+      "skills_dir": "~/.grok/skills/wpmmcc-dev"
     },
     {
       "id": "opencode",
@@ -170,7 +170,7 @@
         "root_key": "mcp",
         "install_mode": "jsonc_merge"
       },
-      "skills_dir": ".agents/skills/wpmmcc-dev"
+      "skills_dir": "~/.config/opencode/skills/wpmmcc-dev"
     },
     {
       "id": "cursor",
@@ -187,7 +187,7 @@
         "root_key": "mcpServers",
         "install_mode": "surgical_merge"
       },
-      "skills_dir": ".agents/skills/wpmmcc-dev"
+      "skills_dir": "~/.cursor/rules"
     },
     {
       "id": "vscode",
@@ -203,7 +203,7 @@
         "root_key": "servers",
         "install_mode": "surgical_merge"
       },
-      "skills_dir": ".agents/skills/wpmmcc-dev"
+      "skills_dir": "~/.vscode/skills/wpmmcc-dev"
     },
     {
       "id": "windsurf",
@@ -219,7 +219,7 @@
         "root_key": "mcpServers",
         "install_mode": "surgical_merge"
       },
-      "skills_dir": ".agents/skills/wpmmcc-dev"
+      "skills_dir": "~/.codeium/windsurf/memories"
     },
     {
       "id": "cline",
@@ -236,7 +236,7 @@
         "root_key": "mcpServers",
         "install_mode": "surgical_merge"
       },
-      "skills_dir": ".agents/skills/wpmmcc-dev"
+      "skills_dir": "~/.cline/skills/wpmmcc-dev"
     },
     {
       "id": "claude-desktop",
@@ -280,7 +280,7 @@
         "root_key": "mcpServers",
         "install_mode": "surgical_merge"
       },
-      "skills_dir": ".agents/skills/wpmmcc-dev"
+      "skills_dir": "~/.gemini/skills/wpmmcc-dev"
     },
     {
       "id": "github-copilot",
@@ -297,7 +297,7 @@
         "server_key": "wpmmcc-dev-copilot",
         "install_mode": "surgical_merge"
       },
-      "skills_dir": ".agents/skills/wpmmcc-dev"
+      "skills_dir": "~/.vscode/skills/wpmmcc-dev"
     }
   ]
 }

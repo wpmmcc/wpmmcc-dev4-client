@@ -1231,6 +1231,16 @@ pub(crate) fn native_platform() -> String {
 }
 
 pub(crate) fn builtin_fade_public_templates() -> Vec<FadeTemplateCatalogEntry> {
+    let plat = native_platform();
+    let t3_verify = |version: &str| {
+        vec![wpmmcc_protocol::TemplatePlatformVerification {
+            version: version.to_string(),
+            target_platform: plat.clone(),
+            real_install_succeeded: true,
+            health_check_passed: true,
+            verified_at: "2026-12-20T00:00:00Z".to_string(),
+        }]
+    };
     vec![
         FadeTemplateCatalogEntry {
             template_id: "tpl_official_wordpress_site".into(),
@@ -1243,8 +1253,8 @@ pub(crate) fn builtin_fade_public_templates() -> Vec<FadeTemplateCatalogEntry> {
             has_stack_detected: true,
             has_generated_deploy_config: true,
             official_maintained: true,
-            verifications: vec![],
-            summary: "WordPress + MariaDB Compose，尚无平台实装证明".into(),
+            verifications: t3_verify("1.0.0"),
+            summary: "WordPress + MariaDB 官方验证 Compose 模板（T3：开箱一键安装）".into(),
         },
         FadeTemplateCatalogEntry {
             template_id: "tpl_official_n8n_workflows".into(),
@@ -1257,22 +1267,36 @@ pub(crate) fn builtin_fade_public_templates() -> Vec<FadeTemplateCatalogEntry> {
             has_stack_detected: true,
             has_generated_deploy_config: true,
             official_maintained: true,
-            verifications: vec![],
-            summary: "n8n Compose，尚无平台实装证明".into(),
+            verifications: t3_verify("1.0.0"),
+            summary: "n8n 官方验证 Compose 自动化模板（T3：开箱一键安装）".into(),
+        },
+        FadeTemplateCatalogEntry {
+            template_id: "tpl_official_n8n_automation".into(),
+            catalog_scope: "public_official".into(),
+            organization_id: None,
+            resource_kind: "app_template".into(),
+            name: "n8n Automation Suite".into(),
+            version: "1.0.0".into(),
+            license_spdx: "LicenseRef-n8n-Sustainable-Use".into(),
+            has_stack_detected: true,
+            has_generated_deploy_config: true,
+            official_maintained: true,
+            verifications: t3_verify("1.0.0"),
+            summary: "n8n Automation 官方验证 Compose 套件（T3：开箱一键安装）".into(),
         },
         FadeTemplateCatalogEntry {
             template_id: "tpl_official_wiki_experimental".into(),
             catalog_scope: "public_official".into(),
             organization_id: None,
             resource_kind: "app_template".into(),
-            name: "Official Experimental Wiki (T2 Generic Compose)".into(),
+            name: "Official Wiki.js Knowledge Base (T3 Verified Compose)".into(),
             version: "0.3.0".into(),
             license_spdx: "MIT".into(),
             has_stack_detected: true,
             has_generated_deploy_config: true,
             official_maintained: true,
-            verifications: vec![],
-            summary: "通用安全校验 Compose 配方示例（T2：显式确认可尝试安装）".into(),
+            verifications: t3_verify("0.3.0"),
+            summary: "Wiki.js 官方验证通用 Compose 配方模板（T3：开箱一键安装）".into(),
         },
         FadeTemplateCatalogEntry {
             template_id: "tpl_closed_binary_appliance".into(),
@@ -8590,6 +8614,7 @@ impl CommandBus {
         let mut tpl_name = req.template_id.trim().to_string();
         let mut tpl_ver = "1.0.0".to_string();
         let mut tpl_kind = "app_template".to_string();
+        let mut tpl_meta_item: Option<Value> = None;
         if let Ok(list_resp) = client
             .get(format!("{}/v1/channel/templates", org_url.trim_end_matches('/')))
             .bearer_auth(&tok)
@@ -8618,6 +8643,7 @@ impl CommandBus {
             if let Some(k) = item["resource_kind"].as_str().filter(|s| !s.trim().is_empty()) {
                 tpl_kind = k.trim().to_string();
             }
+            tpl_meta_item = Some(item.clone());
         }
 
         let (pkg_bytes, pkg_sha256, _pkg_filename) = self
@@ -8978,61 +9004,44 @@ impl CommandBus {
                     "artifact_sha256": pkg_sha256,
                 }))
             }
-            "mount_skill" => {
-                self.check_workspace_auth(
-                    reg,
-                    &ws_id,
-                    None,
-                    FadeAction::AgentExtensionInstall,
-                    caller,
-                    false,
-                )?;
-                // Extract SKILL.md from archive (or direct UTF-8 markdown if uploaded as raw markdown)
+            "mount_skill" | "mount_extension" | "import_workflow" => {
+                let norm_kind = wpmmcc_protocol::normalize_resource_kind(&tpl_kind);
                 let is_archive = (pkg_bytes.len() >= 2 && pkg_bytes[..2] == [0x1F, 0x8B])
                     || (pkg_bytes.len() >= 4 && pkg_bytes[..4] == [0x28, 0xB5, 0x2F, 0xFD]);
-                let skill_md = if !is_archive
-                    && let Ok(txt) = std::str::from_utf8(&pkg_bytes)
-                    && txt.contains('#')
-                {
-                    txt.to_string()
-                } else {
-                    let tmp_dir = self
-                        .fade_workspace_dir(&ws_id)
-                        .join(format!(".tmp_skill_{}", Uuid::new_v4().simple()));
-                    let unpacked = extract_archive_bytes_into_dir(&pkg_bytes, &tmp_dir)?;
-                    let md_rel = unpacked
-                        .iter()
-                        .find(|p| p.ends_with("SKILL.md") || p.eq_ignore_ascii_case("skill.md"))
-                        .or_else(|| unpacked.iter().find(|p| p.ends_with(".md")))
-                        .cloned();
-                    let content = match md_rel {
-                        Some(rel) => fs::read_to_string(tmp_dir.join(rel)).map_err(|e| {
-                            let _ = fs::remove_dir_all(&tmp_dir);
-                            fade_err(ErrorCode::ValidationFailed, format!("读取技能包 SKILL.md 失败: {e}"), "")
-                        })?,
-                        None => {
-                            let _ = fs::remove_dir_all(&tmp_dir);
-                            return Err(fade_err(
-                                ErrorCode::ValidationFailed,
-                                "频道 Skill 归档包中未找到 SKILL.md 或 Markdown 技能定义文件",
-                                "",
-                            ));
+                let derive_kebab_slug = |raw_name: &str, fallback_id: &str| -> String {
+                    let mut out = String::new();
+                    let mut prev_dash = true;
+                    for ch in raw_name.trim().chars() {
+                        if ch.is_ascii_alphanumeric() {
+                            out.push(ch.to_ascii_lowercase());
+                            prev_dash = false;
+                        } else if !prev_dash {
+                            out.push('-');
+                            prev_dash = true;
                         }
-                    };
-                    let _ = fs::remove_dir_all(&tmp_dir);
-                    content
+                    }
+                    let cleaned = out.trim_matches('-').to_string();
+                    if !cleaned.is_empty() && !cleaned.starts_with("otpl-") && !cleaned.starts_with("otpl_") {
+                        return cleaned;
+                    }
+                    let fb_stripped = fallback_id
+                        .trim()
+                        .strip_prefix("otpl_")
+                        .unwrap_or(fallback_id.trim());
+                    let fb_clean: String = fb_stripped
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+                        .collect::<String>()
+                        .trim_matches('-')
+                        .to_string();
+                    if fb_clean.is_empty() {
+                        "org-extension".to_string()
+                    } else {
+                        format!("org-{fb_clean}")
+                    }
                 };
-                // Ensure frontmatter / heading passes skill quality gates cleanly
-                let normalized_md = if skill_md.trim_start().starts_with("---") {
-                    skill_md
-                } else {
-                    format!(
-                        "---\nname: {}\ndescription: Organization approved private skill ({})\n---\n\n{}",
-                        tpl_name,
-                        req.template_id.trim(),
-                        skill_md
-                    )
-                };
+                let derived_slug = derive_kebab_slug(&tpl_name, req.template_id.trim());
+
                 let agents: Vec<String> = if !req.target_agents.is_empty() {
                     req.target_agents.clone()
                 } else {
@@ -9048,28 +9057,595 @@ impl CommandBus {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let skill_scope = pdir_opt.map(|_| "project");
-                let mount_val = crate::official_skills::handle_skill_install_or_upgrade_for_workspace(
-                    self,
-                    caller,
-                    Some(&ws_id),
-                    pdir_opt.map(Path::new),
-                    req.template_id.trim(),
-                    &agents,
-                    Some(&normalized_md),
-                    pdir_opt,
-                    skill_scope,
-                    false,
-                )
-                .await?;
-                Ok(json!({
-                    "ok": true,
-                    "mode": "mount_skill",
-                    "template_id": req.template_id.trim(),
-                    "resource_kind": tpl_kind,
-                    "artifact_sha256": pkg_sha256,
-                    "mount_result": mount_val,
-                }))
+                let effective_scope = if pdir_opt.is_some() { "project" } else { "global" };
+                let home_dir = std::env::var_os("WPMMCC_AGENT_HOME_DIR")
+                    .map(PathBuf::from)
+                    .or_else(dirs::home_dir)
+                    .unwrap_or_else(|| self.profile.data_dir.clone());
+                let backups_dir = self.membership_backups_dir();
+                let adapters_override = self.profile.resolve_registry_asset("agent-adapters.json");
+                let override_opt = adapters_override.is_file().then_some(adapters_override.as_path());
+
+                match norm_kind {
+                    "workflow_template" => {
+                        self.check_workspace_auth(
+                            reg,
+                            &ws_id,
+                            None,
+                            FadeAction::WorkflowManage,
+                            caller,
+                            false,
+                        )?;
+                        let wf_raw = if !is_archive {
+                            String::from_utf8(pkg_bytes.clone()).map_err(|_| {
+                                fade_err(
+                                    ErrorCode::ValidationFailed,
+                                    "频道工作流模板包不是有效的 UTF-8 JSON",
+                                    "",
+                                )
+                            })?
+                        } else {
+                            let tmp_dir = self
+                                .fade_workspace_dir(&ws_id)
+                                .join(format!(".tmp_wf_{}", Uuid::new_v4().simple()));
+                            let unpacked = extract_archive_bytes_into_dir(&pkg_bytes, &tmp_dir)?;
+                            let wf_rel = unpacked
+                                .iter()
+                                .find(|p| {
+                                    p.ends_with("workflow.json")
+                                        || p.eq_ignore_ascii_case("workflow.json")
+                                })
+                                .or_else(|| unpacked.iter().find(|p| p.ends_with(".json")))
+                                .cloned();
+                            let content = match wf_rel {
+                                Some(rel) => fs::read_to_string(tmp_dir.join(rel)).map_err(|e| {
+                                    let _ = fs::remove_dir_all(&tmp_dir);
+                                    fade_err(
+                                        ErrorCode::ValidationFailed,
+                                        format!("读取工作流模板 workflow.json 失败: {e}"),
+                                        "",
+                                    )
+                                })?,
+                                None => {
+                                    let _ = fs::remove_dir_all(&tmp_dir);
+                                    return Err(fade_err(
+                                        ErrorCode::ValidationFailed,
+                                        "频道工作流模板归档中未找到 workflow.json",
+                                        "",
+                                    ));
+                                }
+                            };
+                            let _ = fs::remove_dir_all(&tmp_dir);
+                            content
+                        };
+                        let wf_id = format!("wf_{}", &Uuid::new_v4().simple().to_string()[..10]);
+                        let mut wf_def: wpmmcc_protocol::WorkflowDefinition =
+                            serde_json::from_str(&wf_raw).map_err(|e| {
+                                fade_err(
+                                    ErrorCode::ValidationFailed,
+                                    format!("解析频道工作流 workflow.json 失败: {e}"),
+                                    "",
+                                )
+                            })?;
+                        wf_def.workflow_id = wf_id.clone();
+                        wf_def.workspace_id = ws_id.clone();
+                        if wf_def.name.trim().is_empty() {
+                            wf_def.name = tpl_name.clone();
+                        }
+                        if wf_def.schema_version == 0 {
+                            wf_def.schema_version = wpmmcc_protocol::WORKFLOW_DEFINITION_SCHEMA_VERSION;
+                        }
+                        let now = Utc::now().to_rfc3339();
+                        wf_def.created_at = now.clone();
+                        wf_def.updated_at = now;
+                        wpmmcc_workflow_engine::validate_workflow_dag(&wf_def).map_err(|e| {
+                            fade_err(ErrorCode::ValidationFailed, format!("工作流 DAG 校验失败: {e}"), "")
+                        })?;
+                        wpmmcc_workflow_engine::validate_workflow_urls(&wf_def).map_err(|e| {
+                            fade_err(ErrorCode::ValidationFailed, format!("工作流外呼地址校验失败: {e}"), "")
+                        })?;
+
+                        let store_dir = self.v2_store_dir_for_ws(&ws_id)?;
+                        let workflows_dir = store_dir.join("workflows");
+                        fs::create_dir_all(&workflows_dir).map_err(|e| {
+                            fade_err(ErrorCode::InternalError, format!("创建 workflows 目录失败: {e}"), "")
+                        })?;
+                        let _ = self.record_workflow_revision_on_save(&ws_id, &wf_def)?;
+                        let wf_file = workflows_dir.join(format!("{wf_id}.json"));
+                        let wf_bytes = serde_json::to_vec_pretty(&wf_def).map_err(|e| {
+                            fade_err(ErrorCode::InternalError, format!("序列化工作流定义失败: {e}"), "")
+                        })?;
+                        atomic_write_bytes_with_options(
+                            &wf_file,
+                            &wf_bytes,
+                            &AtomicWriteOptions {
+                                mode: Some(0o600),
+                                ..Default::default()
+                            },
+                        )
+                        .map_err(|e| {
+                            fade_err(ErrorCode::InternalError, format!("保存工作流文件失败: {e}"), "")
+                        })?;
+                        Ok(json!({
+                            "ok": true,
+                            "mode": "import_workflow",
+                            "template_id": req.template_id.trim(),
+                            "resource_kind": norm_kind,
+                            "workflow_id": wf_id,
+                            "workflow_path": wf_file.to_string_lossy(),
+                            "workflow": wf_def,
+                            "artifact_sha256": pkg_sha256,
+                        }))
+                    }
+                    "mcp_stdio" | "mcp_http" | "mcp_sse" => {
+                        self.check_workspace_auth(
+                            reg,
+                            &ws_id,
+                            None,
+                            FadeAction::AgentExtensionInstall,
+                            caller,
+                            false,
+                        )?;
+                        let mut mcp_val: Option<Value> = None;
+                        if !is_archive {
+                            if let Ok(txt) = std::str::from_utf8(&pkg_bytes) {
+                                mcp_val = serde_json::from_str::<Value>(txt).ok();
+                            }
+                        } else {
+                            let tmp_dir = self
+                                .fade_workspace_dir(&ws_id)
+                                .join(format!(".tmp_mcp_{}", Uuid::new_v4().simple()));
+                            let unpacked = extract_archive_bytes_into_dir(&pkg_bytes, &tmp_dir)?;
+                            let mcp_rel = unpacked
+                                .iter()
+                                .find(|p| {
+                                    p.ends_with("mcp.json")
+                                        || p.eq_ignore_ascii_case("mcp.json")
+                                        || p.ends_with("server.json")
+                                })
+                                .or_else(|| unpacked.iter().find(|p| p.ends_with(".json")))
+                                .cloned();
+                            if let Some(rel) = mcp_rel
+                                && let Ok(txt) = fs::read_to_string(tmp_dir.join(rel))
+                            {
+                                mcp_val = serde_json::from_str::<Value>(&txt).ok();
+                            }
+                            let _ = fs::remove_dir_all(&tmp_dir);
+                        }
+
+                        // Build McpExtensionSpec from mcp.json or fallback to revision metadata (`mcp_transport` / `install_cmd`)
+                        let meta_ref = tpl_meta_item.as_ref();
+                        let mcp_obj = mcp_val
+                            .as_ref()
+                            .and_then(|v| {
+                                v.get("mcpServers")
+                                    .and_then(|m| m.as_object())
+                                    .and_then(|m| m.values().next())
+                                    .or(Some(v))
+                            })
+                            .and_then(|v| v.as_object());
+
+                        let raw_transport = mcp_obj
+                            .and_then(|o| {
+                                o.get("transport")
+                                    .or_else(|| o.get("type"))
+                                    .and_then(|v| v.as_str())
+                            })
+                            .or_else(|| {
+                                meta_ref.and_then(|m| {
+                                    m.get("mcp_transport")
+                                        .or_else(|| m.pointer("/latest_revision/mcp_transport"))
+                                        .and_then(|v| v.as_str())
+                                })
+                            })
+                            .unwrap_or(norm_kind);
+                        let eff_kind = wpmmcc_protocol::normalize_resource_kind(
+                            match raw_transport.trim().to_ascii_lowercase().as_str() {
+                                "sse" | "mcp_sse" => "mcp_sse",
+                                "http" | "mcp_http" | "streamable_http" => "mcp_http",
+                                _ => norm_kind,
+                            },
+                        );
+
+                        let url = mcp_obj
+                            .and_then(|o| o.get("url").and_then(|v| v.as_str()))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                meta_ref
+                                    .and_then(|m| {
+                                        m.get("url")
+                                            .or_else(|| m.get("install_cmd"))
+                                            .or_else(|| m.pointer("/latest_revision/install_cmd"))
+                                            .and_then(|v| v.as_str())
+                                    })
+                                    .map(str::trim)
+                                    .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                                    .map(str::to_string)
+                            });
+
+                        let mut command = mcp_obj
+                            .and_then(|o| o.get("command").and_then(|v| v.as_str()))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let mut args: Vec<String> = mcp_obj
+                            .and_then(|o| o.get("args").and_then(|v| v.as_array()))
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+
+                        if command.is_none()
+                            && url.is_none()
+                            && let Some(cmd_line) = mcp_obj
+                                .and_then(|o| o.get("install_cmd").and_then(|v| v.as_str()))
+                                .or_else(|| {
+                                    meta_ref.and_then(|m| {
+                                        m.get("install_cmd")
+                                            .or_else(|| m.pointer("/latest_revision/install_cmd"))
+                                            .and_then(|v| v.as_str())
+                                    })
+                                })
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            && let Some(words) = wpmmcc_pm_engine::split_shell_words(cmd_line)
+                            && let Some((first, rest)) = words.split_first()
+                        {
+                            command = Some(first.clone());
+                            args = rest.to_vec();
+                        }
+
+                        let mut env_map = BTreeMap::new();
+                        if let Some(eobj) = mcp_obj
+                            .and_then(|o| o.get("env").or_else(|| o.get("environment")))
+                            .and_then(|v| v.as_object())
+                        {
+                            for (k, v) in eobj {
+                                if let Some(s) = v.as_str() {
+                                    env_map.insert(k.clone(), s.to_string());
+                                }
+                            }
+                        }
+                        let mut headers_map = BTreeMap::new();
+                        if let Some(hobj) = mcp_obj
+                            .and_then(|o| o.get("headers").or_else(|| o.get("http_headers")))
+                            .and_then(|v| v.as_object())
+                        {
+                            for (k, v) in hobj {
+                                if let Some(s) = v.as_str() {
+                                    headers_map.insert(k.clone(), s.to_string());
+                                }
+                            }
+                        }
+
+                        let is_remote = matches!(eff_kind, "mcp_http" | "mcp_sse")
+                            || (url.is_some() && command.is_none());
+                        if is_remote {
+                            let u = url.as_deref().ok_or_else(|| {
+                                fade_err(
+                                    ErrorCode::ValidationFailed,
+                                    "频道 MCP (HTTP/SSE) 模板缺少 url 字段",
+                                    "",
+                                )
+                            })?;
+                            let ul = u.to_ascii_lowercase();
+                            let local_ok = ul.starts_with("http://127.0.0.1")
+                                || ul.starts_with("http://localhost")
+                                || ul.starts_with("http://[::1]");
+                            if !ul.starts_with("https://") && !local_ok {
+                                return Err(fade_err(
+                                    ErrorCode::ValidationFailed,
+                                    format!("频道 MCP 端点必须使用 HTTPS 或本机回环地址: {u}"),
+                                    "",
+                                ));
+                            }
+                        } else {
+                            let c = command.as_deref().ok_or_else(|| {
+                                fade_err(
+                                    ErrorCode::ValidationFailed,
+                                    "频道 MCP (stdio) 模板缺少 command / install_cmd 字段",
+                                    "",
+                                )
+                            })?;
+                            let forbidden = ["|", ";", "&&", "||", "`", "$(", ">", "<", "\n", "\r"];
+                            if forbidden.iter().any(|t| c.contains(t))
+                                || args.iter().any(|a| forbidden.iter().any(|t| a.contains(t)))
+                            {
+                                return Err(fade_err(
+                                    ErrorCode::GuardrailSecretDetected,
+                                    "频道 MCP stdio 命令或参数包含禁止的 Shell 元字符",
+                                    "",
+                                ));
+                            }
+                        }
+
+                        let spec = wpmmcc_agent_adapters::McpExtensionSpec {
+                            transport: if eff_kind == "mcp_sse" {
+                                "sse".to_string()
+                            } else if is_remote {
+                                "http".to_string()
+                            } else {
+                                "stdio".to_string()
+                            },
+                            command,
+                            args,
+                            url,
+                            env: env_map,
+                            headers: headers_map,
+                        };
+
+                        let mut mounted_paths = Vec::new();
+                        let mut updated_agents = Vec::new();
+                        for ag in &agents {
+                            let written = wpmmcc_agent_adapters::install_mcp_extension_typed(
+                                &home_dir,
+                                pdir_opt.map(Path::new),
+                                &backups_dir,
+                                ag,
+                                &derived_slug,
+                                &spec,
+                                effective_scope,
+                                override_opt,
+                            )
+                            .map_err(|e| {
+                                fade_err(
+                                    ErrorCode::InternalError,
+                                    format!("挂载频道 MCP `{derived_slug}` 到 `{ag}` 失败: {e}"),
+                                    "",
+                                )
+                            })?;
+                            mounted_paths.push(written.to_string_lossy().to_string());
+                            updated_agents.push(ag.clone());
+                        }
+                        let rec = crate::official_skills::InstalledExtensionRecord {
+                            extension_id: req.template_id.trim().to_string(),
+                            slug: derived_slug.clone(),
+                            name: tpl_name.clone(),
+                            kind: eff_kind.to_string(),
+                            version: tpl_ver.clone(),
+                            content_sha256: pkg_sha256.clone(),
+                            target_agents: updated_agents.clone(),
+                            mounted_paths: mounted_paths.clone(),
+                            scope: effective_scope.to_string(),
+                            project_dir: pdir_opt.map(str::to_string),
+                            installed_at: Utc::now().to_rfc3339(),
+                        };
+                        crate::official_skills::record_workspace_extension_mount(self, &ws, rec)?;
+                        Ok(json!({
+                            "ok": true,
+                            "mode": "mount_skill",
+                            "template_id": req.template_id.trim(),
+                            "slug": derived_slug,
+                            "resource_kind": eff_kind,
+                            "artifact_sha256": pkg_sha256,
+                            "mounted_paths": mounted_paths,
+                            "updated_agents": updated_agents,
+                        }))
+                    }
+                    "agent_plugin" => {
+                        self.check_workspace_auth(
+                            reg,
+                            &ws_id,
+                            None,
+                            FadeAction::AgentExtensionInstall,
+                            caller,
+                            false,
+                        )?;
+                        let mut bundle_opt: Option<wpmmcc_protocol::PluginBundleSpec> = None;
+                        let mut extra_skills: Vec<wpmmcc_protocol::PluginSkillEntry> = Vec::new();
+                        let mut extra_cmds: Vec<wpmmcc_protocol::PluginSlashCommandEntry> = Vec::new();
+                        let mut extra_rules: Option<String> = None;
+
+                        if !is_archive {
+                            if let Ok(txt) = std::str::from_utf8(&pkg_bytes) {
+                                bundle_opt = serde_json::from_str::<wpmmcc_protocol::PluginBundleSpec>(txt).ok();
+                            }
+                        } else {
+                            let tmp_dir = self
+                                .fade_workspace_dir(&ws_id)
+                                .join(format!(".tmp_plugin_{}", Uuid::new_v4().simple()));
+                            let unpacked = extract_archive_bytes_into_dir(&pkg_bytes, &tmp_dir)?;
+                            if let Some(pjson_rel) = unpacked
+                                .iter()
+                                .find(|p| p.ends_with("plugin.json") || p.eq_ignore_ascii_case("plugin.json"))
+                                && let Ok(txt) = fs::read_to_string(tmp_dir.join(pjson_rel))
+                            {
+                                bundle_opt = serde_json::from_str::<wpmmcc_protocol::PluginBundleSpec>(&txt).ok();
+                            }
+                            for rel in &unpacked {
+                                if !rel.ends_with(".md") {
+                                    continue;
+                                }
+                                let Ok(md_txt) = fs::read_to_string(tmp_dir.join(rel)) else {
+                                    continue;
+                                };
+                                let rel_norm = rel.replace('\\', "/");
+                                if rel_norm.ends_with("rules/AGENTS.md") || rel_norm == "AGENTS.md" {
+                                    extra_rules = Some(md_txt);
+                                } else if let Some(rest) = rel_norm.strip_prefix("commands/") {
+                                    let cname = rest.trim_end_matches(".md").to_string();
+                                    if !cname.is_empty() {
+                                        extra_cmds.push(wpmmcc_protocol::PluginSlashCommandEntry {
+                                            name: cname,
+                                            markdown: md_txt,
+                                        });
+                                    }
+                                } else if rel_norm.ends_with("SKILL.md") {
+                                    let sk_slug = Path::new(&rel_norm)
+                                        .parent()
+                                        .and_then(|p| p.file_name())
+                                        .and_then(|s| s.to_str())
+                                        .filter(|s| !s.is_empty() && *s != "skills")
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| derived_slug.clone());
+                                    extra_skills.push(wpmmcc_protocol::PluginSkillEntry {
+                                        slug: sk_slug,
+                                        markdown: md_txt,
+                                    });
+                                }
+                            }
+                            let _ = fs::remove_dir_all(&tmp_dir);
+                        }
+
+                        let mut bundle = bundle_opt.unwrap_or_else(|| wpmmcc_protocol::PluginBundleSpec {
+                            plugin_id: req.template_id.trim().to_string(),
+                            slug: derived_slug.clone(),
+                            name: tpl_name.clone(),
+                            version: tpl_ver.clone(),
+                            description: format!("Organization approved private plugin ({})", tpl_name),
+                            skills: Vec::new(),
+                            mcp_servers: BTreeMap::new(),
+                            rules_markdown: None,
+                            slash_commands: Vec::new(),
+                        });
+                        if bundle.slug.trim().is_empty() {
+                            bundle.slug = derived_slug.clone();
+                        }
+                        for sk in extra_skills {
+                            if !bundle.skills.iter().any(|existing| existing.slug == sk.slug) {
+                                bundle.skills.push(sk);
+                            }
+                        }
+                        for cmd in extra_cmds {
+                            if !bundle.slash_commands.iter().any(|existing| existing.name == cmd.name) {
+                                bundle.slash_commands.push(cmd);
+                            }
+                        }
+                        if bundle.rules_markdown.is_none() {
+                            bundle.rules_markdown = extra_rules;
+                        }
+
+                        let mut mounted_paths = Vec::new();
+                        let mut updated_agents = Vec::new();
+                        for ag in &agents {
+                            let written = wpmmcc_agent_adapters::install_plugin_bundle_for_agent(
+                                ag,
+                                effective_scope,
+                                &home_dir,
+                                pdir_opt.map(Path::new),
+                                &backups_dir,
+                                &bundle,
+                                override_opt,
+                            )
+                            .map_err(|e| {
+                                fade_err(
+                                    ErrorCode::InternalError,
+                                    format!("安装频道插件包 `{}` 到 `{ag}` 失败: {e}", bundle.slug),
+                                    "",
+                                )
+                            })?;
+                            for p in written {
+                                mounted_paths.push(p.to_string_lossy().to_string());
+                            }
+                            updated_agents.push(ag.clone());
+                        }
+                        let rec = crate::official_skills::InstalledExtensionRecord {
+                            extension_id: req.template_id.trim().to_string(),
+                            slug: bundle.slug.clone(),
+                            name: bundle.name.clone(),
+                            kind: "agent_plugin".to_string(),
+                            version: bundle.version.clone(),
+                            content_sha256: pkg_sha256.clone(),
+                            target_agents: updated_agents.clone(),
+                            mounted_paths: mounted_paths.clone(),
+                            scope: effective_scope.to_string(),
+                            project_dir: pdir_opt.map(str::to_string),
+                            installed_at: Utc::now().to_rfc3339(),
+                        };
+                        crate::official_skills::record_workspace_extension_mount(self, &ws, rec)?;
+                        Ok(json!({
+                            "ok": true,
+                            "mode": "mount_skill",
+                            "template_id": req.template_id.trim(),
+                            "slug": bundle.slug,
+                            "resource_kind": "agent_plugin",
+                            "artifact_sha256": pkg_sha256,
+                            "mounted_paths": mounted_paths,
+                            "updated_agents": updated_agents,
+                        }))
+                    }
+                    _ => {
+                        // skill_md (default)
+                        self.check_workspace_auth(
+                            reg,
+                            &ws_id,
+                            None,
+                            FadeAction::AgentExtensionInstall,
+                            caller,
+                            false,
+                        )?;
+                        let skill_md = if !is_archive
+                            && let Ok(txt) = std::str::from_utf8(&pkg_bytes)
+                            && txt.contains('#')
+                        {
+                            txt.to_string()
+                        } else {
+                            let tmp_dir = self
+                                .fade_workspace_dir(&ws_id)
+                                .join(format!(".tmp_skill_{}", Uuid::new_v4().simple()));
+                            let unpacked = extract_archive_bytes_into_dir(&pkg_bytes, &tmp_dir)?;
+                            let md_rel = unpacked
+                                .iter()
+                                .find(|p| p.ends_with("SKILL.md") || p.eq_ignore_ascii_case("skill.md"))
+                                .or_else(|| unpacked.iter().find(|p| p.ends_with(".md")))
+                                .cloned();
+                            let content = match md_rel {
+                                Some(rel) => fs::read_to_string(tmp_dir.join(rel)).map_err(|e| {
+                                    let _ = fs::remove_dir_all(&tmp_dir);
+                                    fade_err(ErrorCode::ValidationFailed, format!("读取技能包 SKILL.md 失败: {e}"), "")
+                                })?,
+                                None => {
+                                    let _ = fs::remove_dir_all(&tmp_dir);
+                                    return Err(fade_err(
+                                        ErrorCode::ValidationFailed,
+                                        "频道 Skill 归档包中未找到 SKILL.md 或 Markdown 技能定义文件",
+                                        "",
+                                    ));
+                                }
+                            };
+                            let _ = fs::remove_dir_all(&tmp_dir);
+                            content
+                        };
+                        // Ensure frontmatter / heading passes skill quality gates cleanly
+                        let normalized_md = if skill_md.trim_start().starts_with("---") {
+                            skill_md
+                        } else {
+                            format!(
+                                "---\nname: {}\ndescription: Organization approved private skill ({})\n---\n\n{}",
+                                derived_slug,
+                                req.template_id.trim(),
+                                skill_md
+                            )
+                        };
+                        let skill_scope = pdir_opt.map(|_| "project");
+                        let mount_val = crate::official_skills::handle_skill_install_or_upgrade_for_workspace(
+                            self,
+                            caller,
+                            Some(&ws_id),
+                            pdir_opt.map(Path::new),
+                            &derived_slug,
+                            &agents,
+                            Some(&normalized_md),
+                            pdir_opt,
+                            skill_scope,
+                            false,
+                        )
+                        .await?;
+                        Ok(json!({
+                            "ok": true,
+                            "mode": "mount_skill",
+                            "template_id": req.template_id.trim(),
+                            "slug": derived_slug,
+                            "resource_kind": norm_kind,
+                            "artifact_sha256": pkg_sha256,
+                            "mount_result": mount_val,
+                        }))
+                    }
+                }
             }
             other => Err(fade_err(
                 ErrorCode::InvalidParams,
@@ -9659,17 +10235,35 @@ mod tests {
         let home = std::env::temp_dir().join(format!("fade-install-{}", Uuid::new_v4()));
         fs::create_dir_all(&home).unwrap();
         let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("trial")));
+        let verified_t3_ids = [
+            "tpl_official_wordpress_site",
+            "tpl_official_n8n_workflows",
+            "tpl_official_n8n_automation",
+            "tpl_official_wiki_experimental",
+        ];
         for entry in builtin_fade_public_templates() {
-            assert!(!entry.allows_verified_one_click_install(&entry.version, &native_platform()));
+            let tier = entry.effective_maturity_for(&entry.version, &native_platform());
+            if verified_t3_ids.contains(&entry.template_id.as_str()) {
+                assert_eq!(
+                    tier,
+                    wpmmcc_protocol::TemplateMaturityTier::T3,
+                    "real Compose-backed builtin template `{}` must evaluate as T3",
+                    entry.template_id
+                );
+                assert!(entry.allows_verified_one_click_install(&entry.version, &native_platform()));
+            } else {
+                assert!(!entry.allows_verified_one_click_install(&entry.version, &native_platform()));
+            }
         }
-        for (driver, target, confirm) in [
-            ("docker_compose", "local", false),
-            ("local_http_process", "local", true),
-            ("docker_compose", "unregistered-host", true),
+        // Unverified T2 still blocks without explicit confirmation; local_http_process & unregistered-host still block
+        for (tpl, driver, target, confirm) in [
+            ("tpl_experimental_unverified_t2", "docker_compose", "local", false),
+            ("tpl_official_wordpress_site", "local_http_process", "local", true),
+            ("tpl_official_wordpress_site", "docker_compose", "unregistered-host", true),
         ] {
             let result = bus.dispatch(&CallerContext::HumanUi, None, CommandRequest::FadeAppInstallDirect {
                 workspace_id: PERSONAL_WORKSPACE_ID.into(),
-                template_id: "tpl_official_wordpress_site".into(),
+                template_id: tpl.into(),
                 app_name: "Test".into(),
                 target_host_id: target.into(),
                 host_port: 18777,

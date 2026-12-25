@@ -649,10 +649,10 @@ export default function ContainersView({
                   <>
                     <option value="node-ts">Node.js 22 + TypeScript</option>
                     <option value="python-ai">Python 3.12 + AI</option>
-                    <option value="rust-sys">Rust Toolchain</option>
-                    <option value="go-cloud">Go 1.23 Cloud</option>
-                    <option value="fullstack-pg-redis">Fullstack + PG + Redis</option>
-                    <option value="java-spring">Java 21 LTS</option>
+                    <option value="web-fullstack">Web Fullstack + Postgres + Redis</option>
+                    <option value="rust-go">Rust + Go Cloud</option>
+                    <option value="php-caddy">PHP 8.3 + Caddy</option>
+                    <option value="clean-linux">Clean Debian 12 Linux</option>
                   </>
                 )}
               </select>

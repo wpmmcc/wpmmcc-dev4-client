@@ -58,6 +58,7 @@ const SHORT_LABEL: Record<GlobalViewId, MessageKey> = {
   agents: "shellActivityShortAgents",
   containers: "shellActivityShortContainers",
   servers: "shellActivityShortServers",
+  integrations: "shellActivityShortIntegrations",
   org_admin: "shellActivityShortOrgAdmin",
   tasks: "shellActivityShortTasks",
   settings: "shellActivityShortSettings",

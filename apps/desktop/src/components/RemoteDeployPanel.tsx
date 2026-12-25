@@ -194,6 +194,10 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
   const [envMapDrafts, setEnvMapDrafts] = useState<Record<number, string>>({});
 
   const [probeBusy, setProbeBusy] = useState(false);
+  const [probingTargetId, setProbingTargetId] = useState<string | null>(null);
+  const [targetProbeById, setTargetProbeById] = useState<
+    Record<string, { ok: boolean; detail: string; hostKey?: string | null }>
+  >({});
   const [probeReport, setProbeReport] = useState<RemoteProbeReportDto | null>(null);
   const [deployVersion, setDeployVersion] = useState("1.0.0");
   const [deployBusy, setDeployBusy] = useState(false);
@@ -309,6 +313,75 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
       return { ...b, cross_node_env_map: map };
     });
     return { ...draftProfile, bindings };
+  };
+
+  const handleProbeStandaloneTarget = async (targetId: string) => {
+    if (probingTargetId) return;
+    setProbingTargetId(targetId);
+    setStatusError(null);
+    setStatusNote(null);
+    try {
+      const res = await dispatch(null, {
+        command: "remote_target_probe",
+        params: { target_id: targetId },
+      });
+      if (res.ok && res.data && typeof res.data === "object") {
+        const d = res.data as {
+          ok?: boolean;
+          reachable?: boolean;
+          healthy?: boolean;
+          detail?: string;
+          error_message?: string | null;
+          panel_version?: string | null;
+          os?: string | null;
+          arch?: string | null;
+          host_key_sha256?: string | null;
+          node?: {
+            reachable?: boolean;
+            os?: string | null;
+            arch?: string | null;
+            panel_version?: string | null;
+            error_message?: string | null;
+            host_key_sha256?: string | null;
+          };
+        };
+        const node = d.node ?? d;
+        const reachable =
+          node.reachable === true || d.ok === true || d.healthy === true;
+        const summary =
+          d.detail ||
+          node.error_message ||
+          [node.os, node.arch, node.panel_version].filter(Boolean).join(" / ") ||
+          (reachable ? "OK" : "ERR");
+        setTargetProbeById((prev) => ({
+          ...prev,
+          [targetId]: {
+            ok: reachable,
+            detail: summary,
+            hostKey: node.host_key_sha256 ?? null,
+          },
+        }));
+        if (reachable) {
+          setStatusNote(t("remoteTargetProbeOkMsg", { id: targetId, detail: summary }));
+        } else {
+          setStatusError(t("remoteTargetProbeFailMsg", { id: targetId, detail: summary }));
+        }
+      } else {
+        const msg =
+          res.error?.code === "PANEL_IP_WHITELIST_BLOCKED"
+            ? `${res.error?.message ?? ""} · ${t("remoteErrWhitelistHint")}`
+            : res.error?.code === "REMOTE_HOST_KEY_MISMATCH"
+              ? `${res.error?.message ?? ""} · ${t("remoteErrHostKeyHint")}`
+              : formatHumanErrorText(res.error, lang);
+        setTargetProbeById((prev) => ({
+          ...prev,
+          [targetId]: { ok: false, detail: msg },
+        }));
+        setStatusError(t("remoteTargetProbeFailMsg", { id: targetId, detail: msg }));
+      }
+    } finally {
+      setProbingTargetId(null);
+    }
   };
 
   const handleRunProbe = async () => {
@@ -1045,8 +1118,35 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
                       {tgt.mesh_ip ? ` · mesh ${tgt.mesh_ip}` : ""}
                       {tgt.ssh?.host_key_sha256 ? ` · ${tgt.ssh.host_key_sha256.slice(0, 18)}...` : ""}
                     </div>
+                    {targetProbeById[tgt.target_id] && (
+                      <div
+                        data-testid={`remote-target-probe-result-${tgt.target_id}`}
+                        className={`mt-1 text-[10px] font-medium ${
+                          targetProbeById[tgt.target_id].ok ? "text-emerald-700" : "text-rose-700"
+                        }`}
+                      >
+                        {targetProbeById[tgt.target_id].detail}
+                      </div>
+                    )}
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      data-testid={`remote-target-probe-btn-${tgt.target_id}`}
+                      disabled={probingTargetId === tgt.target_id}
+                      onClick={() => void handleProbeStandaloneTarget(tgt.target_id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-1 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+                      title={t("remoteTargetProbeBtn")}
+                    >
+                      <Activity
+                        className={`h-3 w-3 ${probingTargetId === tgt.target_id ? "animate-pulse" : ""}`}
+                      />
+                      <span>
+                        {probingTargetId === tgt.target_id
+                          ? t("remoteTargetProbingBtn")
+                          : t("remoteTargetProbeBtn")}
+                      </span>
+                    </button>
                     {!associated && projectDir.trim() ? (
                       <button
                         type="button"
@@ -1071,6 +1171,7 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
                     ) : null}
                     <button
                       type="button"
+                      aria-label={t("remoteTargetRemoveBtn")}
                       onClick={() =>
                         setPendingL3({
                           kind: "target_remove",

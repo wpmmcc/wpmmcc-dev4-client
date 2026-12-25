@@ -23,7 +23,8 @@ use wpmmcc_protocol::{
     IndustrySolutionInstallReq, IndustrySolutionInstallResult, IndustrySolutionItem,
     IndustrySolutionListResponse, ManagedContainerRecord, OfficialCatalogSnapshotManifest,
     WORKFLOW_DEFINITION_SCHEMA_VERSION, WorkflowDefinition, WorkflowEdge, WorkflowNode,
-    WorkflowNodeDescriptor, WorkflowNodeKind, WorkflowTriggerSpec,
+    WorkflowNodeDescriptor, WorkflowNodeKind, WorkflowTemplateItem, WorkflowTemplateListResponse,
+    WorkflowTriggerSpec, infer_primary_category,
 };
 
 use crate::{CallerContext, CommandBus, OFFICIAL_CLOUD_API_BASE_URL};
@@ -42,10 +43,294 @@ struct CachedIndustrySolutionsFile {
     pub skills_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub industry_solutions_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connectors_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taxonomy_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_templates_sha256: Option<String>,
     pub public_key_b64: String,
     pub signature_b64: String,
     #[serde(default)]
     pub items: Vec<IndustrySolutionItem>,
+}
+
+/// Normalize legacy short Agent identifiers (`"claude"` -> `"claude-code"`, `"gemini"` -> `"gemini-cli"`).
+pub fn normalize_legacy_agent_id(raw: &str) -> String {
+    let clean = raw.trim();
+    if clean.eq_ignore_ascii_case("claude") {
+        "claude-code".to_string()
+    } else if clean.eq_ignore_ascii_case("gemini") {
+        "gemini-cli".to_string()
+    } else {
+        clean.to_string()
+    }
+}
+
+/// Six clean offline built-in Workflow Template DAG seeds (`workflow.templates.list` fallback & merge).
+pub fn builtin_curated_workflow_templates() -> Vec<WorkflowTemplateItem> {
+    let mk_seed = |template_id: &str,
+                   slug: &str,
+                   name: &str,
+                   primary_category: &str,
+                   subcategory: &str,
+                   description: &str,
+                   tags: &[&str],
+                   wf_def: WorkflowDefinition|
+     -> WorkflowTemplateItem {
+        let wf_json = serde_json::to_string(&wf_def).unwrap_or_else(|_| "{}".to_string());
+        let sha = sha256_hex_bytes(wf_json.as_bytes());
+        WorkflowTemplateItem {
+            template_id: template_id.to_string(),
+            slug: slug.to_string(),
+            name: name.to_string(),
+            primary_category: primary_category.to_string(),
+            subcategory: subcategory.to_string(),
+            description: description.to_string(),
+            tags: tags.iter().map(|s| (*s).to_string()).collect(),
+            version: "1.0.0".to_string(),
+            workflow_json: wf_json,
+            sha256: sha,
+            status: "active".to_string(),
+            updated_at: "2026-12-20T00:00:00Z".to_string(),
+        }
+    };
+
+    let build_dag = |id: &str,
+                     name: &str,
+                     desc: &str,
+                     trigger_kind: WorkflowNodeKind,
+                     cron: Option<&str>,
+                     webhook_path: Option<&str>,
+                     step1_id: &str,
+                     step1_label: &str,
+                     step1_kind: WorkflowNodeKind,
+                     step1_cfg: Value,
+                     step2_id: &str,
+                     step2_label: &str,
+                     step2_kind: WorkflowNodeKind,
+                     step2_cfg: Value|
+     -> WorkflowDefinition {
+        WorkflowDefinition {
+            schema_version: WORKFLOW_DEFINITION_SCHEMA_VERSION,
+            workflow_id: id.to_string(),
+            workspace_id: "personal".to_string(),
+            name: name.to_string(),
+            description: desc.to_string(),
+            triggers: vec![WorkflowTriggerSpec {
+                trigger_id: "trig_1".to_string(),
+                kind: trigger_kind,
+                enabled: true,
+                cron_expr: cron.map(str::to_string),
+                webhook_path: webhook_path.map(str::to_string),
+                config: json!({}),
+            }],
+            nodes: vec![
+                WorkflowNode {
+                    node_id: "trigger_start".to_string(),
+                    kind: trigger_kind,
+                    label: "触发入口".to_string(),
+                    position_x: 80.0,
+                    position_y: 120.0,
+                    config: json!({}),
+                    retry_count: 0,
+                    timeout_secs: Some(30),
+                },
+                WorkflowNode {
+                    node_id: step1_id.to_string(),
+                    kind: step1_kind,
+                    label: step1_label.to_string(),
+                    position_x: 340.0,
+                    position_y: 120.0,
+                    config: step1_cfg,
+                    retry_count: 1,
+                    timeout_secs: Some(60),
+                },
+                WorkflowNode {
+                    node_id: step2_id.to_string(),
+                    kind: step2_kind,
+                    label: step2_label.to_string(),
+                    position_x: 620.0,
+                    position_y: 120.0,
+                    config: step2_cfg,
+                    retry_count: 1,
+                    timeout_secs: Some(60),
+                },
+            ],
+            edges: vec![
+                WorkflowEdge {
+                    edge_id: "e_1".to_string(),
+                    source: "trigger_start".to_string(),
+                    target: step1_id.to_string(),
+                    source_handle: None,
+                    condition_expr: None,
+                },
+                WorkflowEdge {
+                    edge_id: "e_2".to_string(),
+                    source: step1_id.to_string(),
+                    target: step2_id.to_string(),
+                    source_handle: None,
+                    condition_expr: None,
+                },
+            ],
+            target_execution_host: "local".to_string(),
+            created_at: "2026-12-20T00:00:00Z".to_string(),
+            updated_at: "2026-12-20T00:00:00Z".to_string(),
+        }
+    };
+
+    vec![
+        mk_seed(
+            "wft_daily_standup_digest",
+            "daily-standup-digest",
+            "每日站会与研发进展自动汇总",
+            "collab-office",
+            "im-bot",
+            "定时拉取项目看板进展与提交记录，汇总生成每日站会简报并推送至协同频道。",
+            &["standup", "feishu", "slack", "digest"],
+            build_dag(
+                "wft_daily_standup_digest",
+                "每日站会与研发进展自动汇总",
+                "定时汇总看板与提交摘要并输出结构化站会播报。",
+                WorkflowNodeKind::TriggerCron,
+                Some("0 9 * * 1-5"),
+                None,
+                "collect_summary",
+                "整理项目进展摘要",
+                WorkflowNodeKind::Skill,
+                json!({ "skill_slug": "wpmmcc-workflow", "prompt": "Summarize daily board & commit progress" }),
+                "publish_brief",
+                "推送站会简报至协同频道",
+                WorkflowNodeKind::AppDataConnection,
+                json!({ "platform_id": "feishu", "tool_name": "send_message", "channel": "standup-digest" }),
+            ),
+        ),
+        mk_seed(
+            "wft_pr_code_review_gate",
+            "pr-code-review-gate",
+            "PR 代码安全审查与质量门禁",
+            "automation-ops",
+            "cicd-devops",
+            "接收代码变更事件，运行规范检查与安全审查提示，输出审查清单与风险评级。",
+            &["git", "code-review", "security", "ci"],
+            build_dag(
+                "wft_pr_code_review_gate",
+                "PR 代码安全审查与质量门禁",
+                "自动化 PR 变更静态审查与安全门禁报告。",
+                WorkflowNodeKind::TriggerWebhook,
+                None,
+                Some("hooks/pr-review"),
+                "parse_diff_meta",
+                "安全与规范审查",
+                WorkflowNodeKind::AgentDecision,
+                json!({ "agent_id": "claude-code", "prompt": "Review PR diff for security and regressions" }),
+                "emit_review_checklist",
+                "质量门禁条件判定",
+                WorkflowNodeKind::Condition,
+                json!({ "expression": "severity != 'critical'" }),
+            ),
+        ),
+        mk_seed(
+            "wft_ai_rag_kb_ingest",
+            "ai-rag-kb-ingest",
+            "文档解析与知识库增量入库",
+            "ai-agents",
+            "rag-knowledge",
+            "手动触发将项目文档/规范切片清洗，生成结构化知识库条目供 Agent 检索。",
+            &["rag", "knowledge", "docs", "agent"],
+            build_dag(
+                "wft_ai_rag_kb_ingest",
+                "文档解析与知识库增量入库",
+                "文档清洗分片与知识索引更新流水线。",
+                WorkflowNodeKind::TriggerManual,
+                None,
+                None,
+                "chunk_documents",
+                "文档清洗与分片",
+                WorkflowNodeKind::Skill,
+                json!({ "skill_slug": "wpmmcc-workflow", "chunk_size": 800, "overlap": 120 }),
+                "emit_index_manifest",
+                "写入知识库检索索引",
+                WorkflowNodeKind::AppContainer,
+                json!({ "service_slug": "ragflow", "index_name": "workspace-knowledge" }),
+            ),
+        ),
+        mk_seed(
+            "wft_nightly_backup_audit",
+            "nightly-backup-audit",
+            "夜间备份巡检与容量告警",
+            "automation-ops",
+            "monitoring",
+            "每日凌晨检查对象存储备份快照完整性与保留策略，发现异常即时生成巡检工单。",
+            &["backup", "audit", "s3", "ops"],
+            build_dag(
+                "wft_nightly_backup_audit",
+                "夜间备份巡检与容量告警",
+                "巡检加密备份完整性与保留窗口。",
+                WorkflowNodeKind::TriggerCron,
+                Some("30 2 * * *"),
+                None,
+                "check_retention",
+                "核验备份保留与校验状态",
+                WorkflowNodeKind::Condition,
+                json!({ "expression": "snapshot_count >= 3" }),
+                "emit_audit_report",
+                "汇总备份巡检报告",
+                WorkflowNodeKind::Skill,
+                json!({ "skill_slug": "wpmmcc-workflow", "report_kind": "backup_health" }),
+            ),
+        ),
+        mk_seed(
+            "wft_bi_metrics_weekly_report",
+            "bi-metrics-weekly-report",
+            "业务指标周报自动采集与归档",
+            "data-bi",
+            "bi-analytics",
+            "每周定时汇总关键业务 KPI、环比趋势与异常波动，输出可直接分发的周报草稿。",
+            &["bi", "analytics", "weekly-report", "metrics"],
+            build_dag(
+                "wft_bi_metrics_weekly_report",
+                "业务指标周报自动采集与归档",
+                "定时汇总业务核心 KPI 并输出周报。",
+                WorkflowNodeKind::TriggerCron,
+                Some("0 8 * * 1"),
+                None,
+                "aggregate_kpis",
+                "汇总周期核心指标",
+                WorkflowNodeKind::AppContainer,
+                json!({ "service_slug": "metabase", "window_days": 7 }),
+                "render_weekly_md",
+                "生成 Markdown 指标周报",
+                WorkflowNodeKind::Agent,
+                json!({ "agent_id": "claude-code", "format": "markdown" }),
+            ),
+        ),
+        mk_seed(
+            "wft_release_smoke_verify",
+            "release-smoke-verify",
+            "版本发布冒烟验证与回滚预检",
+            "app-backend",
+            "fullstack-starter",
+            "发版后执行端到端接口健康检查与关键路径验证，汇总发布验收报告。",
+            &["release", "smoke", "deploy", "qa"],
+            build_dag(
+                "wft_release_smoke_verify",
+                "版本发布冒烟验证与回滚预检",
+                "发布后关键接口冒烟检查与验收记录。",
+                WorkflowNodeKind::TriggerManual,
+                None,
+                None,
+                "prepare_smoke_matrix",
+                "执行发布健康探针",
+                WorkflowNodeKind::AppContainer,
+                json!({ "checks": ["healthz", "readyz", "auth"] }),
+                "finalize_release_signoff",
+                "验收条件门禁",
+                WorkflowNodeKind::Condition,
+                json!({ "expression": "all_checks_green == true" }),
+            ),
+        ),
+    ]
 }
 
 fn bad_req(msg: impl Into<String>) -> CommandError {
@@ -638,6 +923,9 @@ impl CommandBus {
             oss_sha256: cached.oss_sha256.clone(),
             skills_sha256: cached.skills_sha256.clone(),
             industry_solutions_sha256: cached.industry_solutions_sha256.clone(),
+            connectors_sha256: cached.connectors_sha256.clone(),
+            taxonomy_sha256: cached.taxonomy_sha256.clone(),
+            workflow_templates_sha256: cached.workflow_templates_sha256.clone(),
             public_key_b64: cached.public_key_b64.clone(),
             signature_b64: cached.signature_b64.clone(),
         };
@@ -760,6 +1048,21 @@ impl CommandBus {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            connectors_sha256: body["connectors_sha256"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            taxonomy_sha256: body["taxonomy_sha256"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            workflow_templates_sha256: body["workflow_templates_sha256"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             public_key_b64: body["public_key_b64"].as_str().unwrap_or("").trim().to_string(),
             signature_b64: body["signature_b64"].as_str().unwrap_or("").trim().to_string(),
         };
@@ -871,6 +1174,9 @@ impl CommandBus {
             } else {
                 None
             },
+            connectors_sha256: manifest.connectors_sha256.clone(),
+            taxonomy_sha256: manifest.taxonomy_sha256.clone(),
+            workflow_templates_sha256: manifest.workflow_templates_sha256.clone(),
             public_key_b64: manifest.public_key_b64.clone(),
             signature_b64: manifest.signature_b64.clone(),
             items: items.clone(),
@@ -995,9 +1301,8 @@ impl CommandBus {
         let selected_agents: Vec<String> = req
             .target_agents
             .iter()
-            .map(|s| s.trim())
+            .map(|s| normalize_legacy_agent_id(s))
             .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
             .collect();
         self.check_workspace_auth(&reg, &ws_id, None, needed_action, caller, false)?;
         if !selected_agents.is_empty() {
@@ -1076,7 +1381,10 @@ impl CommandBus {
                 };
                 match Box::pin(self.handle_v2_hub_command(caller, project_dir, &install_req)).await {
                     Ok(res) => {
-                        let cid_opt = res["container"]["container_id"].as_str().map(str::to_string);
+                        let cid_opt = res["container_id"]
+                            .as_str()
+                            .or_else(|| res["container"]["container_id"].as_str())
+                            .map(str::to_string);
                         let host_port = res["container"]["host_port"]
                             .as_u64()
                             .and_then(|p| u16::try_from(p).ok())
@@ -1488,6 +1796,183 @@ impl CommandBus {
         }
         Ok(out_val)
     }
+
+    async fn resolve_merged_workflow_templates(
+        &self,
+    ) -> (Vec<WorkflowTemplateItem>, String, u64, String) {
+        let mut merged: Vec<WorkflowTemplateItem> = Vec::new();
+        let mut seen_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut seen_slugs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut catalog_version = "builtin-seed".to_string();
+        let mut sequence = 0u64;
+        let mut sync_source = "builtin_seed".to_string();
+
+        if let Ok((snap, src)) = self.resolve_official_catalog_for_read(None, false).await
+            && !snap.workflow_templates.is_empty()
+        {
+            catalog_version = snap.catalog_version;
+            sequence = snap.sequence;
+            sync_source = src;
+            for item in snap.workflow_templates {
+                if !item.status.is_empty() && item.status != "active" {
+                    continue;
+                }
+                seen_ids.insert(item.template_id.clone());
+                seen_slugs.insert(item.slug.clone());
+                merged.push(item);
+            }
+        }
+
+        for seed in builtin_curated_workflow_templates() {
+            if !seen_ids.contains(&seed.template_id) && !seen_slugs.contains(&seed.slug) {
+                merged.push(seed);
+            }
+        }
+        (merged, catalog_version, sequence, sync_source)
+    }
+
+    /// Wave 2: `workflow.templates.list` — merges synced portal workflow templates with 6 clean offline DAG seeds.
+    pub(crate) async fn handle_workflow_templates_list(
+        &self,
+        query: Option<&str>,
+        primary_category: Option<&str>,
+    ) -> Result<Value, CommandError> {
+        let (mut items, catalog_version, sequence, sync_source) =
+            self.resolve_merged_workflow_templates().await;
+
+        if let Some(cat) = primary_category
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let norm_cat = infer_primary_category(cat);
+            items.retain(|it| {
+                it.primary_category.eq_ignore_ascii_case(cat)
+                    || it.subcategory.eq_ignore_ascii_case(cat)
+                    || it.primary_category.eq_ignore_ascii_case(norm_cat)
+            });
+        }
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            let ql = q.to_ascii_lowercase();
+            items.retain(|it| {
+                it.name.to_ascii_lowercase().contains(&ql)
+                    || it.slug.to_ascii_lowercase().contains(&ql)
+                    || it.description.to_ascii_lowercase().contains(&ql)
+                    || it.tags.iter().any(|t| t.to_ascii_lowercase().contains(&ql))
+            });
+        }
+
+        let resp = WorkflowTemplateListResponse {
+            ok: true,
+            catalog_version,
+            sequence,
+            items,
+            sync_source,
+        };
+        serde_json::to_value(resp).map_err(|e| io_err(e.to_string()))
+    }
+
+    /// Wave 2: `workflow.templates.instantiate` — instantiates a standalone workflow template into
+    /// `<v2_store_dir>/workflows/<wf_id>.json` ready to edit and run in `WorkflowsView`.
+    pub(crate) async fn handle_workflow_template_instantiate(
+        &self,
+        caller: &CallerContext,
+        workspace_id: &str,
+        template_id: &str,
+        project_dir: Option<&str>,
+    ) -> Result<Value, CommandError> {
+        let reg = self.load_fade_registry()?;
+        let ws_id = if workspace_id.trim().is_empty() {
+            reg.active_workspace_id.clone()
+        } else {
+            workspace_id.trim().to_string()
+        };
+        self.check_workspace_auth(
+            &reg,
+            &ws_id,
+            None,
+            FadeAction::WorkflowManage,
+            caller,
+            false,
+        )?;
+
+        let needle = template_id.trim();
+        if needle.is_empty() {
+            return Err(bad_req("template_id 不能为空"));
+        }
+        let (items, _, _, _) = self.resolve_merged_workflow_templates().await;
+        let tpl = items
+            .into_iter()
+            .find(|it| it.template_id == needle || it.slug == needle)
+            .ok_or_else(|| bad_req(format!("未找到工作流模板 `{needle}`")))?;
+
+        let wf_id = format!("wf_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let now = Utc::now().to_rfc3339();
+        let mut wf_def: WorkflowDefinition = serde_json::from_str(&tpl.workflow_json)
+            .map_err(|e| bad_req(format!("解析工作流模板 `{}` 定义失败: {e}", tpl.template_id)))?;
+        wf_def.schema_version = WORKFLOW_DEFINITION_SCHEMA_VERSION;
+        wf_def.workflow_id = wf_id.clone();
+        wf_def.workspace_id = ws_id.clone();
+        if wf_def.name.trim().is_empty() {
+            wf_def.name = tpl.name.clone();
+        }
+        if wf_def.description.trim().is_empty() {
+            wf_def.description = tpl.description.clone();
+        }
+        if wf_def.target_execution_host.trim().is_empty() {
+            wf_def.target_execution_host = "local".to_string();
+        }
+        if let Some(pdir) = project_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            for node in &mut wf_def.nodes {
+                if let Some(obj) = node.config.as_object_mut() {
+                    obj.entry("project_dir".to_string())
+                        .or_insert_with(|| Value::String(pdir.to_string()));
+                }
+            }
+        }
+        // Normalize any legacy agent_id references inside instantiated template nodes
+        for node in &mut wf_def.nodes {
+            if let Some(obj) = node.config.as_object_mut()
+                && let Some(aid) = obj.get("agent_id").and_then(Value::as_str).map(str::to_string)
+            {
+                obj.insert("agent_id".into(), Value::String(normalize_legacy_agent_id(&aid)));
+            }
+        }
+        wf_def.created_at = now.clone();
+        wf_def.updated_at = now;
+
+        wpmmcc_workflow_engine::validate_workflow_dag(&wf_def)
+            .map_err(|e| bad_req(format!("工作流模板 DAG 校验失败: {e}")))?;
+        wpmmcc_workflow_engine::validate_workflow_urls(&wf_def)
+            .map_err(|e| bad_req(format!("工作流模板外呼地址校验失败: {e}")))?;
+
+        let store_dir = self.v2_store_dir_for_ws(&ws_id)?;
+        let workflows_dir = store_dir.join("workflows");
+        fs::create_dir_all(&workflows_dir)
+            .map_err(|e| io_err(format!("创建 workflows 目录失败: {e}")))?;
+        let _ = self.record_workflow_revision_on_save(&ws_id, &wf_def)?;
+
+        let wf_file = workflows_dir.join(format!("{wf_id}.json"));
+        let wf_bytes = serde_json::to_vec_pretty(&wf_def).map_err(|e| io_err(e.to_string()))?;
+        atomic_write_bytes_with_options(
+            &wf_file,
+            &wf_bytes,
+            &AtomicWriteOptions {
+                mode: Some(0o600),
+                symlink_policy: SymlinkPolicy::RejectSymlink,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| io_err(format!("保存实例化工作流 `{}` 失败: {e}", wf_file.display())))?;
+
+        Ok(json!({
+            "ok": true,
+            "workspace_id": ws_id,
+            "workflow_id": wf_id,
+            "source_template_id": tpl.template_id,
+            "workflow_path": wf_file.to_string_lossy(),
+            "workflow": wf_def,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -1543,6 +2028,9 @@ mod tests {
             oss_sha256: oss_sha.clone(),
             skills_sha256: sk_sha.clone(),
             industry_solutions_sha256: Some(sol_sha.clone()),
+            connectors_sha256: None,
+            taxonomy_sha256: None,
+            workflow_templates_sha256: None,
             public_key_b64: pub_b64.clone(),
             signature_b64: String::new(),
         };
@@ -1618,6 +2106,101 @@ mod tests {
         fs::write(&cache_file, tampered).unwrap();
         let err = bus.load_verified_cached_solutions().unwrap_err();
         assert_eq!(err.code, ErrorCode::GuardrailSecretDetected);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wave2_workflow_templates_list_instantiate_and_legacy_agent_normalization() {
+        assert_eq!(normalize_legacy_agent_id("claude"), "claude-code");
+        assert_eq!(normalize_legacy_agent_id("Claude"), "claude-code");
+        assert_eq!(normalize_legacy_agent_id("gemini"), "gemini-cli");
+        assert_eq!(normalize_legacy_agent_id("GEMINI"), "gemini-cli");
+        assert_eq!(normalize_legacy_agent_id("codex"), "codex");
+
+        let dir = std::env::temp_dir().join(format!("wf_tpl_w2_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let bus = CommandBus::new_test_unlocked(crate::ProfileConfig::resolve_with_home(
+            &dir,
+            Some("wftpl"),
+        ));
+
+        // 1. Offline WorkflowTemplatesList returns all 6 valid DAG seeds
+        let list_all = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::WorkflowTemplatesList {
+                    query: None,
+                    primary_category: None,
+                },
+            )
+            .await;
+        assert!(list_all.ok, "{:?}", list_all.error);
+        let all_data = list_all.data.unwrap();
+        let items = all_data["items"].as_array().unwrap();
+        assert_eq!(items.len(), 6);
+        assert_eq!(all_data["sync_source"], "builtin_seed");
+
+        // 2. Category & query filtering work accurately
+        let filtered = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::WorkflowTemplatesList {
+                    query: Some("standup".into()),
+                    primary_category: Some("collab-office".into()),
+                },
+            )
+            .await;
+        assert!(filtered.ok);
+        let f_items = filtered.data.unwrap()["items"].as_array().unwrap().clone();
+        assert_eq!(f_items.len(), 1);
+        assert_eq!(f_items[0]["template_id"], "wft_daily_standup_digest");
+
+        // 3. WorkflowTemplateInstantiate creates `<v2_store_dir>/workflows/<wf_id>.json` ready for WorkflowsView
+        let inst = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::WorkflowTemplateInstantiate {
+                    workspace_id: "personal".into(),
+                    template_id: "wft_daily_standup_digest".into(),
+                    project_dir: Some(dir.to_string_lossy().to_string()),
+                },
+            )
+            .await;
+        assert!(inst.ok, "{:?}", inst.error);
+        let inst_data = inst.data.unwrap();
+        let wf_id = inst_data["workflow_id"].as_str().unwrap();
+        assert!(wf_id.starts_with("wf_"));
+        let wf_path = bus
+            .v2_store_dir_for_ws("personal")
+            .unwrap()
+            .join("workflows")
+            .join(format!("{wf_id}.json"));
+        assert!(wf_path.is_file(), "instantiated workflow must exist on disk");
+
+        // 4. WorkflowList immediately surfaces the newly instantiated workflow
+        let listed = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::WorkflowList {
+                    workspace_id: Some("personal".into()),
+                    limit: None,
+                    offset: None,
+                },
+            )
+            .await;
+        assert!(listed.ok);
+        assert!(
+            listed.data.unwrap()["workflows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["workflow_id"].as_str() == Some(wf_id))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

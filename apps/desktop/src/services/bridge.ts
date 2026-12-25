@@ -1599,6 +1599,10 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "project_doc_read",
   "project_doc_list",
   "project_resource_bindings_get",
+  "installed_extensions_list",
+  "remote_target_probe",
+  "byo_model_config_test",
+  "workflow_templates_list",
 ]);
 
 export function createUserIntentIdempotencyKey(prefix = "ui"): string {
@@ -2234,6 +2238,25 @@ export async function subscribeCloudAuthCallback(
   }
   return listen<CloudAuthCallbackPayload>("wpmmcc://cloud-auth-callback", (event) => {
     onPayload(event.payload);
+  });
+}
+
+export interface OAuthCallbackPayload {
+  code?: string | null;
+  state?: string | null;
+  error?: string | null;
+  error_description?: string | null;
+  platform_id?: string | null;
+}
+
+export async function subscribeOAuthCallback(
+  onPayload: (payload: OAuthCallbackPayload) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<OAuthCallbackPayload>("wpmmcc-oauth-callback", (event) => {
+    onPayload(event.payload ?? {});
   });
 }
 

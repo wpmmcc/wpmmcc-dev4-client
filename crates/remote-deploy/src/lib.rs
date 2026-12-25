@@ -29,9 +29,9 @@ use wpmmcc_env_providers::load_workspace_recipe;
 use wpmmcc_pm_engine::secrets::{SecretBackend, resolve_runtime_secrets};
 use wpmmcc_pm_engine::{atomic_write_json, create_dir_in_sandbox, resolve_sandbox_path_no_symlink};
 use wpmmcc_protocol::{
-    HardwareReport, RemoteDeployReportDto, RemoteDeployStepDto, RemoteLogsReportDto,
-    RemoteNodeProbeDto, RemotePlanProfileDto, RemoteProbeReportDto, RemoteServiceBindingDto,
-    WpmmccProject,
+    HardwareReport, ProjectMode, ProjectProfile, RemoteDeployReportDto, RemoteDeployStepDto,
+    RemoteLogsReportDto, RemoteNodeProbeDto, RemotePlanProfileDto, RemoteProbeReportDto,
+    RemoteServiceBindingDto, WpmmccProject,
 };
 use wpmmcc_recipe_parser::ServiceSpec;
 
@@ -414,6 +414,89 @@ pub async fn probe_plan(
         cross_arch_warnings,
         healthy,
     })
+}
+
+/// Standalone read-only probe of a single target in `remote-targets.json` without requiring a `project_dir`
+/// (`remote.target.probe`). Loads target metadata + Vault credentials and invokes the matching SSH or panel
+/// driver's `probe_readonly`.
+pub async fn probe_single_target(
+    data_dir: &Path,
+    secrets: &SecretBackend,
+    target_id: &str,
+    mirror_preset: &str,
+    mirrors_override_path: Option<&Path>,
+) -> Result<RemoteNodeProbeDto, RemoteDeployError> {
+    let clean_id = validate_identifier(target_id, "target_id")?;
+    let targets_store = load_targets_store(data_dir)?;
+    let target = targets_store
+        .targets
+        .iter()
+        .find(|t| t.target_id == clean_id)
+        .ok_or_else(|| {
+            RemoteDeployError::NotFound(format!(
+                "未找到远端目标 `{clean_id}`，请先通过 remote.target.upsert 登记"
+            ))
+        })?;
+    let auth = load_target_auth(secrets, &target.target_id)?;
+    let drv = select_driver(target, None)?;
+    let standalone_project = WpmmccProject {
+        schema_version: "1.0".to_string(),
+        project_id: format!("standalone_probe_{clean_id}"),
+        slug: clean_id.clone(),
+        name: target.display_name.clone(),
+        profile: ProjectProfile::Web,
+        mode: ProjectMode::DeployProd,
+        governance_level: "standard".to_string(),
+        created_at: Utc::now().to_rfc3339(),
+        spec_frozen: false,
+        code_baseline: None,
+    };
+    let ctx = DriverContext {
+        project: &standalone_project,
+        project_root: data_dir,
+        target,
+        auth: &auth,
+        mirror_preset,
+        mirrors_override_path,
+    };
+    match drv.probe_readonly(&ctx).await {
+        Ok(np) => Ok(np),
+        Err(err) => {
+            let observed_fp = match &err {
+                RemoteDeployError::HostKeyNotPinned { observed_sha256 } => {
+                    Some(observed_sha256.clone())
+                }
+                _ => None,
+            };
+            Ok(RemoteNodeProbeDto {
+                target_id: target.target_id.clone(),
+                host: target.host.clone(),
+                reachable: false,
+                host_key_sha256: observed_fp,
+                host_key_trusted: false,
+                os: target.os.clone(),
+                arch: target.arch.clone(),
+                distro: None,
+                cpu_cores: None,
+                mem_total_mb: None,
+                disk_free_mb: None,
+                docker_installed: false,
+                compose_v2: false,
+                systemd_available: false,
+                launchd_available: false,
+                caddy_installed: false,
+                tailscale_ip: None,
+                wireguard_ifaces: vec![],
+                gpu_summary: None,
+                panel_version: None,
+                mirror_compat_warnings: vec![],
+                error_code: serde_json::to_value(err.protocol_error_code())
+                    .ok()
+                    .and_then(|v| v.as_str().map(ToOwned::to_owned)),
+                error_message: Some(scrub_remote_output(&err.to_string(), Some(&auth))),
+            })
+        }
+    }
 }
 
 /// Offline / dry-run DAG & compatibility diff planning (`remote.plan.diff`).
@@ -1786,6 +1869,69 @@ mod tests {
             "panel must never be contacted on tier mismatch"
         );
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn wave2_standalone_probe_single_target_works_without_project_dir() {
+        use axum::{Router, routing::get};
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/api/status",
+            get(|| async { axum::Json(serde_json::json!({ "Version": "2.21.5" })) }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let root = std::env::temp_dir().join(format!("rd_probe_w2_{}", Uuid::new_v4().simple()));
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let mut secrets = SecretBackend::ProfileFileVault {
+            vault_path: data_dir.join("vault.json"),
+        };
+        secrets
+            .vault_set_master_password(None, "test-pass", Some(3600))
+            .unwrap();
+        crate::broker::store_target_secrets(&secrets, "portainer_standalone", None, None, None, Some("ptr_tok_123"))
+            .unwrap();
+        let store = RemoteTargetsStore {
+            schema_version: "1.0".into(),
+            targets: vec![StoredRemoteTarget {
+                target_id: "portainer_standalone".into(),
+                display_name: "Standalone Portainer".into(),
+                env_tier: "staging".into(),
+                connection_kind: "panel_portainer".into(),
+                host: "127.0.0.1".into(),
+                mesh_ip: None,
+                port: addr.port(),
+                os: Some("linux".into()),
+                arch: Some("amd64".into()),
+                capabilities: vec!["docker".into()],
+                labels: vec![],
+                public_port_map: BTreeMap::new(),
+                ssh_config: None,
+                panel_config: Some(StoredPanelConfig {
+                    api_base: format!("http://127.0.0.1:{}", addr.port()),
+                    tls_insecure: false,
+                    endpoint_id: Some("1".into()),
+                    api_token_ref: Some("vault://portainer_standalone/panel_token".into()),
+                }),
+            }],
+        };
+        config::save_targets_store(&data_dir, &store).unwrap();
+
+        let probe = probe_single_target(&data_dir, &secrets, "portainer_standalone", "auto", None)
+            .await
+            .unwrap();
+        assert!(probe.reachable, "panel probe must succeed without project_dir: {:?}", probe.error_message);
+        assert_eq!(probe.target_id, "portainer_standalone");
+        assert_eq!(probe.panel_version.as_deref(), Some("2.21.5"));
+
+        srv.abort();
         let _ = fs::remove_dir_all(root);
     }
 }

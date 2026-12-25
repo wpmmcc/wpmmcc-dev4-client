@@ -1321,7 +1321,7 @@ pub struct TemplateCategoryPrimarySpec {
     pub subcategories: &'static [TemplateCategorySubSpec],
 }
 
-/// Canonical two-tier template marketplace taxonomy (8 primary groups x 33 leaf categories).
+/// Canonical two-tier template marketplace taxonomy (9 primary groups x 37 leaf categories).
 pub const TEMPLATE_CATEGORY_TAXONOMY: &[TemplateCategoryPrimarySpec] = &[
     TemplateCategoryPrimarySpec {
         id: "web-content",
@@ -1405,6 +1405,17 @@ pub const TEMPLATE_CATEGORY_TAXONOMY: &[TemplateCategoryPrimarySpec] = &[
         ],
     },
     TemplateCategoryPrimarySpec {
+        id: "collab-office",
+        label_zh: "协同办公与知识库",
+        label_en: "Collaboration, Docs & Office",
+        subcategories: &[
+            TemplateCategorySubSpec { id: "collab-docs", label_zh: "协同文档与知识库", label_en: "Collaborative Docs & Knowledge" },
+            TemplateCategorySubSpec { id: "im-bot", label_zh: "即时通讯与机器人", label_en: "IM & Chat Bots" },
+            TemplateCategorySubSpec { id: "project-mgmt", label_zh: "项目协同与工单", label_en: "Project Management & Ticketing" },
+            TemplateCategorySubSpec { id: "crm-erp", label_zh: "CRM 与企业管理", label_en: "CRM & Enterprise ERP" },
+        ],
+    },
+    TemplateCategoryPrimarySpec {
         id: "general",
         label_zh: "通用脚本与自定义模板",
         label_en: "General & Custom",
@@ -1429,14 +1440,183 @@ pub fn infer_primary_category(raw: &str) -> &'static str {
         }
     }
     match clean.as_str() {
-        "frontend" | "backend" | "web" | "starter" | "saas" | "monorepo" => "app-backend",
-        "site" | "blog" | "ecommerce" | "wiki" => "web-content",
-        "ai" | "llm" | "agent" | "agents" => "ai-agents",
-        "data" | "etl" | "db" => "data-bi",
-        "devops" | "ops" | "monitoring" | "workflow" => "automation-ops",
-        "desktop" | "mobile" | "app" | "client" => "client-apps",
-        "hardware" | "embedded" | "firmware" | "serial" => "hardware-iot",
+        "frontend"
+        | "backend"
+        | "web"
+        | "starter"
+        | "saas"
+        | "monorepo"
+        | "fullstack-starter"
+        | "baas-auth"
+        | "headless-data"
+        | "inventory-assets" => "app-backend",
+        "site"
+        | "blog"
+        | "ecommerce"
+        | "wiki"
+        | "docs-wiki"
+        | "payments-billing"
+        | "publishing-newsletter"
+        | "web-scraping" => "web-content",
+        "ai"
+        | "llm"
+        | "agent"
+        | "agents"
+        | "agent-orchestration"
+        | "coding-assistant"
+        | "llm-runtime"
+        | "mcp-server"
+        | "rag-knowledge" => "ai-agents",
+        "data"
+        | "etl"
+        | "db"
+        | "bi-analytics"
+        | "cache-kv"
+        | "in-memory-cache"
+        | "relational-db" => "data-bi",
+        "devops"
+        | "ops"
+        | "monitoring"
+        | "workflow"
+        | "cicd-devops"
+        | "git-cicd"
+        | "gateway-proxy"
+        | "security-audit"
+        | "testing-qa"
+        | "workflow-automation" => "automation-ops",
+        "desktop"
+        | "mobile"
+        | "app"
+        | "client"
+        | "desktop-tauri-electron"
+        | "desktop-mobile-framework"
+        | "browser-automation"
+        | "dev-cli"
+        | "cli-tools"
+        | "ui-components" => "client-apps",
+        "hardware" | "embedded" | "firmware" | "serial" | "mqtt-messaging" => "hardware-iot",
+        "collab-office"
+        | "collab-docs"
+        | "im-bot"
+        | "project-mgmt"
+        | "crm-erp"
+        | "office"
+        | "collab"
+        | "im"
+        | "crm"
+        | "erp"
+        | "doc-office"
+        | "knowledge-base"
+        | "calendar-booking" => "collab-office",
         _ => "general",
+    }
+}
+
+/// Canonical business-domain category descriptor for official MCP platform connectors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectorCategorySpec {
+    pub id: &'static str,
+    pub label_zh: &'static str,
+    pub label_en: &'static str,
+}
+
+/// Six canonical business-domain categories for the 39-platform CN + Global MCP Connector catalog.
+pub const CONNECTOR_BUSINESS_CATEGORIES: &[ConnectorCategorySpec] = &[
+    ConnectorCategorySpec {
+        id: "collab-im",
+        label_zh: "协同与通讯",
+        label_en: "Collaboration & IM",
+    },
+    ConnectorCategorySpec {
+        id: "docs-knowledge",
+        label_zh: "文档与知识库",
+        label_en: "Docs & Knowledge",
+    },
+    ConnectorCategorySpec {
+        id: "code-devops",
+        label_zh: "代码与研发运维",
+        label_en: "Code & DevOps",
+    },
+    ConnectorCategorySpec {
+        id: "cloud-infra",
+        label_zh: "云厂商与基础设施",
+        label_en: "Cloud & Infrastructure",
+    },
+    ConnectorCategorySpec {
+        id: "data-storage",
+        label_zh: "数据库与存储",
+        label_en: "Data & Storage",
+    },
+    ConnectorCategorySpec {
+        id: "crm-commerce",
+        label_zh: "商业、支付与营销",
+        label_en: "CRM, Commerce & Growth",
+    },
+];
+
+/// Map any of the 39 CN + Global official MCP connector platform IDs into its business category.
+/// Falls back to `"collab-im"` for unknown platform IDs.
+pub fn infer_connector_category(platform_id: &str) -> &'static str {
+    match platform_id.trim().to_ascii_lowercase().as_str() {
+        "feishu"
+        | "dingding"
+        | "wecom"
+        | "slack"
+        | "discord"
+        | "telegram"
+        | "google-workspace"
+        | "microsoft-365" => "collab-im",
+        "yuque" | "tencent-docs" | "notion" | "figma" => "docs-knowledge",
+        "github" | "gitlab" | "atlassian" | "linear" | "sentry" => "code-devops",
+        "aliyun"
+        | "tencent-cloud"
+        | "huawei-cloud"
+        | "cloudflare"
+        | "amap"
+        | "baidu-maps" => "cloud-infra",
+        "supabase"
+        | "airtable"
+        | "postgres"
+        | "mysql"
+        | "redis"
+        | "mongodb"
+        | "sqlite"
+        | "minio"
+        | "s3"
+        | "r2" => "data-storage",
+        "alipay"
+        | "youzan"
+        | "kingdee"
+        | "yonyou"
+        | "wechat-mp"
+        | "douyin-open"
+        | "xiaohongshu"
+        | "jd-taobao-open"
+        | "stripe"
+        | "shopify"
+        | "salesforce"
+        | "hubspot"
+        | "zendesk"
+        | "paypal" => "crm-commerce",
+        _ => "collab-im",
+    }
+}
+
+/// Normalize catalog/org resource kinds into canonical identifiers, mapping legacy aliases seamlessly.
+/// Falls back to `"project_template"` for unrecognized inputs.
+pub fn normalize_resource_kind(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "project_template" | "dev_template" => "project_template",
+        "app_template" => "app_template",
+        "app_recipe" => "app_recipe",
+        "workflow_template" => "workflow_template",
+        "skill_md" | "skill" => "skill_md",
+        "mcp_stdio" | "mcp" => "mcp_stdio",
+        "mcp_http" => "mcp_http",
+        "mcp_sse" => "mcp_sse",
+        "agent_plugin" | "plugin" => "agent_plugin",
+        "mcp_connector" => "mcp_connector",
+        _ => "project_template",
     }
 }
 
@@ -4377,6 +4557,14 @@ pub enum CommandRequest {
         inline_content_override: Option<String>,
         #[serde(default)]
         project_dir_override: Option<String>,
+        #[serde(default)]
+        env_vars: BTreeMap<String, String>,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+        #[serde(default)]
+        extra_args: Vec<String>,
+        #[serde(default)]
+        scope: Option<String>,
     },
     SkillUpgrade {
         skill_id: String,
@@ -5006,6 +5194,43 @@ pub enum CommandRequest {
     OrgTemplateMaterialize {
         req: OrgTemplateMaterializeReq,
     },
+    // --- Wave 1 Contracts (Extensions Management, Custom MCP, Backup/Remote/BYO Probes, Workflow Templates) ---
+    InstalledExtensionsList {
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
+    SkillRollback {
+        req: SkillRollbackReq,
+    },
+    CustomMcpMount {
+        req: CustomMcpMountReq,
+    },
+    BackupPlanTest {
+        plan_id: String,
+    },
+    RemoteTargetProbe {
+        target_id: String,
+    },
+    ByoModelConfigDelete {
+        workspace_id: String,
+        config_id: String,
+    },
+    ByoModelConfigTest {
+        workspace_id: String,
+        config_id: String,
+    },
+    WorkflowTemplatesList {
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        primary_category: Option<String>,
+    },
+    WorkflowTemplateInstantiate {
+        workspace_id: String,
+        template_id: String,
+        #[serde(default)]
+        project_dir: Option<String>,
+    },
 }
 
 fn default_docker_assist_action() -> String {
@@ -5373,6 +5598,15 @@ const DESC_FADE_APP_SHORTCUT_LAUNCH: CommandDescriptor = desc("fade.app.shortcut
 const DESC_PROJECT_RESOURCE_BINDINGS_GET: CommandDescriptor = desc("project.resource_bindings.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_resource_bindings_get.v2", "wpmmcc.res.project_resource_bindings.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_PROJECT_RESOURCE_BINDINGS_SAVE: CommandDescriptor = desc("project.resource_bindings.save", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.project_resource_bindings_save.v2", "wpmmcc.res.project_resource_bindings.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_ORG_TEMPLATE_MATERIALIZE: CommandDescriptor = desc("org.template.materialize", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.org_template_materialize.v2", "wpmmcc.res.org_template_materialize.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_INSTALLED_EXTENSIONS_LIST: CommandDescriptor = desc("skill.installed_list", PermissionLevel::L0Read, None, "wpmmcc.cmd.installed_extensions_list.v2", "wpmmcc.res.installed_extensions_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_SKILL_ROLLBACK: CommandDescriptor = desc("skill.rollback", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.skill_rollback.v2", "wpmmcc.res.skill_rollback.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_CUSTOM_MCP_MOUNT: CommandDescriptor = desc("mcp.custom_mount", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.custom_mcp_mount.v2", "wpmmcc.res.custom_mcp_mount.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_BACKUP_PLAN_TEST: CommandDescriptor = desc("backup.plan.test", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.backup_plan_test.v2", "wpmmcc.res.backup_plan_test.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_REMOTE_TARGET_PROBE: CommandDescriptor = desc("remote.target.probe", PermissionLevel::L0Read, None, "wpmmcc.cmd.remote_target_probe.v2", "wpmmcc.res.remote_target_probe.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_BYO_MODEL_CONFIG_DELETE: CommandDescriptor = desc("workflow.byo_model.delete", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.byo_model_delete.v2", "wpmmcc.res.byo_model_delete.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_BYO_MODEL_CONFIG_TEST: CommandDescriptor = desc("workflow.byo_model.test", PermissionLevel::L0Read, None, "wpmmcc.cmd.byo_model_test.v2", "wpmmcc.res.byo_model_test.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_WORKFLOW_TEMPLATES_LIST: CommandDescriptor = desc("workflow.templates.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.workflow_templates_list.v2", "wpmmcc.res.workflow_templates_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_WORKFLOW_TEMPLATE_INSTANTIATE: CommandDescriptor = desc("workflow.templates.instantiate", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.workflow_template_instantiate.v2", "wpmmcc.res.workflow_definition.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 
 /// Complete registry of all control-plane commands and their security classifications.
 pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
@@ -5639,6 +5873,15 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_PROJECT_RESOURCE_BINDINGS_GET,
     DESC_PROJECT_RESOURCE_BINDINGS_SAVE,
     DESC_ORG_TEMPLATE_MATERIALIZE,
+    DESC_INSTALLED_EXTENSIONS_LIST,
+    DESC_SKILL_ROLLBACK,
+    DESC_CUSTOM_MCP_MOUNT,
+    DESC_BACKUP_PLAN_TEST,
+    DESC_REMOTE_TARGET_PROBE,
+    DESC_BYO_MODEL_CONFIG_DELETE,
+    DESC_BYO_MODEL_CONFIG_TEST,
+    DESC_WORKFLOW_TEMPLATES_LIST,
+    DESC_WORKFLOW_TEMPLATE_INSTANTIATE,
 ];
 
 impl CommandRequest {
@@ -5912,6 +6155,15 @@ impl CommandRequest {
             Self::ProjectResourceBindingsGet { .. } => &DESC_PROJECT_RESOURCE_BINDINGS_GET,
             Self::ProjectResourceBindingsSave { .. } => &DESC_PROJECT_RESOURCE_BINDINGS_SAVE,
             Self::OrgTemplateMaterialize { .. } => &DESC_ORG_TEMPLATE_MATERIALIZE,
+            Self::InstalledExtensionsList { .. } => &DESC_INSTALLED_EXTENSIONS_LIST,
+            Self::SkillRollback { .. } => &DESC_SKILL_ROLLBACK,
+            Self::CustomMcpMount { .. } => &DESC_CUSTOM_MCP_MOUNT,
+            Self::BackupPlanTest { .. } => &DESC_BACKUP_PLAN_TEST,
+            Self::RemoteTargetProbe { .. } => &DESC_REMOTE_TARGET_PROBE,
+            Self::ByoModelConfigDelete { .. } => &DESC_BYO_MODEL_CONFIG_DELETE,
+            Self::ByoModelConfigTest { .. } => &DESC_BYO_MODEL_CONFIG_TEST,
+            Self::WorkflowTemplatesList { .. } => &DESC_WORKFLOW_TEMPLATES_LIST,
+            Self::WorkflowTemplateInstantiate { .. } => &DESC_WORKFLOW_TEMPLATE_INSTANTIATE,
         }
     }
 
@@ -6021,7 +6273,11 @@ impl CommandRequest {
             | Self::WorkspaceObjectSearch { .. }
             | Self::ProjectDocRead { .. }
             | Self::ProjectDocList { .. }
-            | Self::ProjectResourceBindingsGet { .. } => PermissionLevel::L0Read,
+            | Self::ProjectResourceBindingsGet { .. }
+            | Self::InstalledExtensionsList { .. }
+            | Self::RemoteTargetProbe { .. }
+            | Self::ByoModelConfigTest { .. }
+            | Self::WorkflowTemplatesList { .. } => PermissionLevel::L0Read,
             Self::EnvControl {
                 action: EnvAction::Status,
                 ..
@@ -6135,7 +6391,8 @@ impl CommandRequest {
             | Self::BackupPlanUpsert { .. }
             | Self::OrgTemplateSubmit { .. }
             | Self::DataConnectionTest { .. }
-            | Self::ProjectResourceBindingsSave { .. } => PermissionLevel::L1LocalSoftWrite,
+            | Self::ProjectResourceBindingsSave { .. }
+            | Self::BackupPlanTest { .. } => PermissionLevel::L1LocalSoftWrite,
             Self::ProjectInit { .. }
             | Self::ProjectSmartInit { .. }
             | Self::TemplateSmartConfigure { .. }
@@ -6194,7 +6451,11 @@ impl CommandRequest {
             | Self::FadeAppShortcutLaunch { .. }
             | Self::OrgTemplateMaterialize { .. }
             | Self::BackupPlanRun { .. }
-            | Self::GitRepoOperate { .. } => PermissionLevel::L2ControlledEnv,
+            | Self::GitRepoOperate { .. }
+            | Self::SkillRollback { .. }
+            | Self::CustomMcpMount { .. }
+            | Self::ByoModelConfigDelete { .. }
+            | Self::WorkflowTemplateInstantiate { .. } => PermissionLevel::L2ControlledEnv,
             Self::AgentInstall { .. }
             | Self::AgentUninstall { .. }
             | Self::SpecFreeze
@@ -6699,7 +6960,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 263);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 272);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -7392,6 +7653,10 @@ mod tests {
                 target_agents: vec!["claude-code".into()],
                 inline_content_override: None,
                 project_dir_override: None,
+                env_vars: BTreeMap::new(),
+                headers: BTreeMap::new(),
+                extra_args: vec![],
+                scope: None,
             },
             CommandRequest::SkillUpgrade {
                 skill_id: "registry_0001".into(),
@@ -7979,6 +8244,52 @@ mod tests {
                     project_name: None,
                     target_agents: vec![],
                 },
+            },
+            CommandRequest::InstalledExtensionsList { workspace_id: None },
+            CommandRequest::SkillRollback {
+                req: SkillRollbackReq {
+                    skill_id: "sk_1".into(),
+                    scope: "global".into(),
+                    target_agents: vec!["claude-code".into()],
+                    project_dir_override: None,
+                },
+            },
+            CommandRequest::CustomMcpMount {
+                req: CustomMcpMountReq {
+                    name: "Custom MCP".into(),
+                    slug: "custom-mcp".into(),
+                    transport: "mcp_http".into(),
+                    command_or_url: "https://mcp.example.invalid".into(),
+                    args: vec![],
+                    env_vars: BTreeMap::new(),
+                    headers: BTreeMap::new(),
+                    scope: "global".into(),
+                    target_agents: vec!["claude-code".into()],
+                    project_dir_override: None,
+                },
+            },
+            CommandRequest::BackupPlanTest {
+                plan_id: "bplan_1".into(),
+            },
+            CommandRequest::RemoteTargetProbe {
+                target_id: "rt_1".into(),
+            },
+            CommandRequest::ByoModelConfigDelete {
+                workspace_id: "personal".into(),
+                config_id: "byo_1".into(),
+            },
+            CommandRequest::ByoModelConfigTest {
+                workspace_id: "personal".into(),
+                config_id: "byo_1".into(),
+            },
+            CommandRequest::WorkflowTemplatesList {
+                query: None,
+                primary_category: None,
+            },
+            CommandRequest::WorkflowTemplateInstantiate {
+                workspace_id: "personal".into(),
+                template_id: "wft_1".into(),
+                project_dir: None,
             },
         ];
 
@@ -9048,5 +9359,178 @@ mod tests {
                 offset: None,
             }
         );
+    }
+
+    #[test]
+    fn wave1_taxonomy_connectors_resource_kind_and_commands_contract() {
+        // 1. Unified 9-primary taxonomy including collab-office & general
+        assert_eq!(TEMPLATE_CATEGORY_TAXONOMY.len(), 9);
+        assert!(TEMPLATE_CATEGORY_TAXONOMY.iter().any(|g| g.id == "collab-office"));
+        assert!(TEMPLATE_CATEGORY_TAXONOMY.iter().any(|g| g.id == "general"));
+
+        for (raw, expected) in [
+            ("collab-office", "collab-office"),
+            ("collab-docs", "collab-office"),
+            ("im-bot", "collab-office"),
+            ("project-mgmt", "collab-office"),
+            ("crm-erp", "collab-office"),
+            ("office", "collab-office"),
+            ("collab", "collab-office"),
+            ("im", "collab-office"),
+            ("crm", "collab-office"),
+            ("erp", "collab-office"),
+            ("doc-office", "collab-office"),
+            ("knowledge-base", "collab-office"),
+            ("cicd-devops", "automation-ops"),
+            ("git-cicd", "automation-ops"),
+            ("workflow-automation", "automation-ops"),
+            ("desktop-tauri-electron", "client-apps"),
+            ("desktop-mobile-framework", "client-apps"),
+            ("fullstack-starter", "app-backend"),
+            ("baas-auth", "app-backend"),
+            ("agent-orchestration", "ai-agents"),
+            ("rag-knowledge", "ai-agents"),
+            ("relational-db", "data-bi"),
+            ("mqtt-messaging", "hardware-iot"),
+            ("docs-wiki", "web-content"),
+            ("unknown-custom-slug", "general"),
+        ] {
+            assert_eq!(
+                infer_primary_category(raw),
+                expected,
+                "infer_primary_category({raw:?})"
+            );
+        }
+
+        // 2. 6 Connector business categories & all 39 CN + Global platform IDs
+        assert_eq!(CONNECTOR_BUSINESS_CATEGORIES.len(), 6);
+        let valid_connector_cats: BTreeSet<&str> = CONNECTOR_BUSINESS_CATEGORIES
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        let all_39_platforms = [
+            // 18 CN
+            "feishu",
+            "dingding",
+            "wecom",
+            "wechat-mp",
+            "aliyun",
+            "tencent-cloud",
+            "huawei-cloud",
+            "amap",
+            "baidu-maps",
+            "alipay",
+            "youzan",
+            "kingdee",
+            "yuque",
+            "tencent-docs",
+            "yonyou",
+            "douyin-open",
+            "xiaohongshu",
+            "jd-taobao-open",
+            // 21 Global
+            "github",
+            "gitlab",
+            "slack",
+            "notion",
+            "google-workspace",
+            "microsoft-365",
+            "atlassian",
+            "linear",
+            "figma",
+            "stripe",
+            "shopify",
+            "salesforce",
+            "hubspot",
+            "airtable",
+            "cloudflare",
+            "sentry",
+            "discord",
+            "telegram",
+            "supabase",
+            "zendesk",
+            "paypal",
+        ];
+        assert_eq!(all_39_platforms.len(), 39);
+        for pid in all_39_platforms {
+            let cat = infer_connector_category(pid);
+            assert!(
+                valid_connector_cats.contains(cat),
+                "platform {pid} mapped to invalid category {cat}"
+            );
+        }
+        assert_eq!(infer_connector_category("feishu"), "collab-im");
+        assert_eq!(infer_connector_category("notion"), "docs-knowledge");
+        assert_eq!(infer_connector_category("github"), "code-devops");
+        assert_eq!(infer_connector_category("aliyun"), "cloud-infra");
+        assert_eq!(infer_connector_category("supabase"), "data-storage");
+        assert_eq!(infer_connector_category("stripe"), "crm-commerce");
+        assert_eq!(infer_connector_category("unknown-platform"), "collab-im");
+
+        // 3. Canonical resource_kind & legacy aliases
+        for (raw, expected) in [
+            ("project_template", "project_template"),
+            ("dev_template", "project_template"),
+            ("app_template", "app_template"),
+            ("app_recipe", "app_recipe"),
+            ("workflow_template", "workflow_template"),
+            ("skill_md", "skill_md"),
+            ("skill", "skill_md"),
+            ("mcp_stdio", "mcp_stdio"),
+            ("mcp", "mcp_stdio"),
+            ("mcp_http", "mcp_http"),
+            ("mcp_sse", "mcp_sse"),
+            ("agent_plugin", "agent_plugin"),
+            ("plugin", "agent_plugin"),
+            ("mcp_connector", "mcp_connector"),
+        ] {
+            assert_eq!(
+                normalize_resource_kind(raw),
+                expected,
+                "normalize_resource_kind({raw:?})"
+            );
+        }
+
+        // 4. Legacy SkillVerifyAndMount JSON without new fields deserializes cleanly (N-1 compat)
+        let legacy_mount: CommandRequest = serde_json::from_str(
+            r#"{"command":"skill_verify_and_mount","params":{"skill_id":"sk_1","target_agents":["claude-code"]}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_mount,
+            CommandRequest::SkillVerifyAndMount {
+                ref env_vars,
+                ref headers,
+                ref extra_args,
+                scope: None,
+                ..
+            } if env_vars.is_empty() && headers.is_empty() && extra_args.is_empty()
+        ));
+
+        // 5. All 9 new commands never expose MCP tools and keep exact 20 MCP tools total
+        let wave1_cmds = [
+            "skill.installed_list",
+            "skill.rollback",
+            "mcp.custom_mount",
+            "backup.plan.test",
+            "remote.target.probe",
+            "workflow.byo_model.delete",
+            "workflow.byo_model.test",
+            "workflow.templates.list",
+            "workflow.templates.instantiate",
+        ];
+        for cid in wave1_cmds {
+            let d = ALL_COMMAND_DESCRIPTORS
+                .iter()
+                .find(|d| d.command_id == cid)
+                .unwrap_or_else(|| panic!("missing descriptor {cid}"));
+            assert!(d.mcp_tool_name.is_none(), "{cid} must have mcp_tool_name: None");
+            assert!(!d.supported_surfaces.contains(&CommandSurface::Mcp));
+        }
+        let mcp_tools: BTreeSet<&str> = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter_map(|d| d.mcp_tool_name)
+            .collect();
+        assert_eq!(mcp_tools.len(), 20);
     }
 }

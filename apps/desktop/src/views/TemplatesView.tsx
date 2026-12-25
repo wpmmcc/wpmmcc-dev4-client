@@ -13,16 +13,23 @@ import {
   Layers,
   Package,
   Play,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
   Server,
   ShieldCheck,
-
+  SlidersHorizontal,
+  Trash2,
   Upload,
   Workflow,
   X,
 } from "lucide-react";
+import type {
+  CatalogTaxonomyBundle,
+  InstalledExtensionRecord,
+} from "../bindings";
+import { mergeRegisteredAgents } from "../utils/agentAdapters";
 export interface IndustrySolutionItemDto {
   solution_id: string;
   slug: string;
@@ -278,11 +285,32 @@ interface SkillItem {
   name: string;
   kind: string;
   primary_category?: string;
+  subcategory?: string;
   category_name: string;
   publisher: string;
   description: string;
   install_cmd: string;
   content_sha256?: string;
+  tags?: string[];
+  compatible_agents?: string[];
+  required_env_keys?: string[];
+  default_args?: string[];
+  version?: string;
+  license?: string;
+}
+
+function parseKeyValueLines(raw: string, sep: "=" | ":"): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const idx = trimmed.indexOf(sep);
+    if (idx <= 0) continue;
+    const k = trimmed.slice(0, idx).trim();
+    const v = trimmed.slice(idx + 1).trim();
+    if (k) out[k] = v;
+  }
+  return out;
 }
 
 interface Props {
@@ -365,18 +393,19 @@ export default function TemplatesView({
   >("idle");
   const [autoSyncError, setAutoSyncError] = useState<string | null>(null);
   const requestVersionRef = useRef(0);
-  const autoSyncedRef = useRef(false);
+  const autoSyncedTabsRef = useRef<Set<string>>(new Set());
   const isPersonalFadeWorkspace = activeWorkspace?.workspace_type !== "organization";
   const activeWorkspaceId = activeWorkspace?.workspace_id ?? "personal";
 
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  // Official Remote Catalog Sync & 2-D Taxonomy state
+  // Official Remote Catalog Sync & Dynamic 2-D Taxonomy state
   const [catalogApiUrl, setCatalogApiUrl] = useState("");
   const [catalogVersion, setCatalogVersion] = useState("2026.12.1");
   const [catalogSeq, setCatalogSeq] = useState(0);
   const [catalogSyncSource, setCatalogSyncSource] = useState("uninitialized_offline");
+  const [dynamicTaxonomy, setDynamicTaxonomy] = useState<CatalogTaxonomyBundle | null>(null);
 
   const loadTemplateCatalogs = useCallback(async () => {
     const reqVersion = ++requestVersionRef.current;
@@ -609,13 +638,22 @@ export default function TemplatesView({
       return;
     }
     if (onUseTemplateInWizard) {
+      const mappedOfficialId =
+        item.entry.template_id === "tpl_official_dev_starter_t1"
+          ? officialTemplates.find(
+              (x) =>
+                x.template_id === "official-web-fullstack-ts" ||
+                x.template_id === "official-web-vite-api" ||
+                x.template_id === "official-monorepo-fullstack"
+            )?.template_id ?? "official-web-vite-api"
+          : item.entry.template_id;
       const prefill: WizardTemplatePrefill & {
         templateVersion?: string;
         templateDigest?: string | null;
         templateName?: string;
       } = {
         mode: "official",
-        officialTemplateId: item.entry.template_id,
+        officialTemplateId: mappedOfficialId,
         profile: item.entry.resource_kind === "app_template" ? "web" : null,
         templateVersion: item.entry.version,
         templateDigest: item.digest ?? item.package_sha256 ?? null,
@@ -720,15 +758,41 @@ export default function TemplatesView({
   const [taskStatus, setTaskStatus] = useState("in_progress");
   const [taskNote, setTaskNote] = useState("");
 
-  // 3. Skills Catalog state
+  // 3. Skills / MCP / Plugins Catalog & Installed Extensions state
   const [skillQuery, setSkillQuery] = useState("");
   const [skillDomainFilter, setSkillDomainFilter] = useState("all");
+  const [skillSubCatFilter, setSkillSubCatFilter] = useState("all");
+  const [skillTagFilter, setSkillTagFilter] = useState("");
+  const [skillCompatAgentFilter, setSkillCompatAgentFilter] = useState("all");
   const [transport, setTransport] = useState<"mcp_stdio" | "mcp_http">("mcp_stdio");
   const skillKindFilter = subTab === "mcp" ? transport : subTab === "plugins" ? "agent_plugin" : "skill_md";
   const skillRequest = useRef(0);
   const [skillTotal, setSkillTotal] = useState(0);
   const [skillItems, setSkillItems] = useState<SkillItem[]>([]);
   const [mountAgent, setMountAgent] = useState("claude-code");
+  const [mountScope, setMountScope] = useState<"global" | "project">("global");
+
+  // Env / Headers / Args mount dialog state
+  const [envMountSkill, setEnvMountSkill] = useState<SkillItem | null>(null);
+  const [envVarsDraft, setEnvVarsDraft] = useState("");
+  const [headersDraft, setHeadersDraft] = useState("");
+  const [extraArgsDraft, setExtraArgsDraft] = useState("");
+
+  // Custom MCP Server modal state (`custom_mcp_mount`)
+  const [customMcpModalOpen, setCustomMcpModalOpen] = useState(false);
+  const [customMcpName, setCustomMcpName] = useState("");
+  const [customMcpSlug, setCustomMcpSlug] = useState("");
+  const [customMcpTransport, setCustomMcpTransport] = useState<"mcp_stdio" | "mcp_http" | "mcp_sse">("mcp_stdio");
+  const [customMcpCmdOrUrl, setCustomMcpCmdOrUrl] = useState("");
+  const [customMcpArgs, setCustomMcpArgs] = useState("");
+  const [customMcpEnv, setCustomMcpEnv] = useState("");
+  const [customMcpHeaders, setCustomMcpHeaders] = useState("");
+  const [customMcpScope, setCustomMcpScope] = useState<"global" | "project">("global");
+  const [customMcpTargetAgents, setCustomMcpTargetAgents] = useState<string[]>(["claude-code"]);
+
+  // Installed Extensions Ledger (`installed_extensions_list` / `skill_upgrade` / `skill_rollback` / `skill_uninstall`)
+  const [installedExtensions, setInstalledExtensions] = useState<InstalledExtensionRecord[]>([]);
+  const [confirmUninstallId, setConfirmUninstallId] = useState<string | null>(null);
 
   // 4. Paid Project Templates state
   const [exportSourceDir, setExportSourceDir] = useState(projectDir);
@@ -753,7 +817,7 @@ export default function TemplatesView({
     null
   );
   const [installTargetHost, setInstallTargetHost] = useState("local");
-  const [installTargetAgents, setInstallTargetAgents] = useState<string[]>(["claude"]);
+  const [installTargetAgents, setInstallTargetAgents] = useState<string[]>(["claude-code"]);
   const [installSampleWorkflow, setInstallSampleWorkflow] = useState(true);
   const [installRemoteConfirmed, setInstallRemoteConfirmed] = useState(false);
   const [industryInstallReport, setIndustryInstallReport] = useState<{
@@ -791,12 +855,14 @@ export default function TemplatesView({
           catalog_version?: string;
           sequence?: number;
           sync_source?: string;
+          taxonomy?: CatalogTaxonomyBundle | null;
         };
         setOssTotal(d.total ?? 0);
         setOssItems(d.items ?? []);
         if (d.catalog_version) setCatalogVersion(d.catalog_version);
         if (typeof d.sequence === "number") setCatalogSeq(d.sequence);
         if (d.sync_source) setCatalogSyncSource(d.sync_source);
+        if (d.taxonomy && typeof d.taxonomy === "object") setDynamicTaxonomy(d.taxonomy);
         return d;
       }
       return null;
@@ -846,6 +912,7 @@ export default function TemplatesView({
           catalog_version?: string;
           sequence?: number;
           sync_source?: string;
+          taxonomy?: CatalogTaxonomyBundle | null;
         };
         const matches = (d.items ?? []).filter((item) => item.kind === kind);
         setSkillTotal(matches.length === d.items?.length ? d.total ?? matches.length : matches.length);
@@ -853,6 +920,7 @@ export default function TemplatesView({
         if (d.catalog_version) setCatalogVersion(d.catalog_version);
         if (typeof d.sequence === "number") setCatalogSeq(d.sequence);
         if (d.sync_source) setCatalogSyncSource(d.sync_source);
+        if (d.taxonomy && typeof d.taxonomy === "object") setDynamicTaxonomy(d.taxonomy);
         return d;
       }
       return null;
@@ -871,15 +939,22 @@ export default function TemplatesView({
         },
       }).catch(() => null);
       if (res?.ok && res.data && typeof res.data === "object") {
-        const d = res.data as IndustrySolutionListResponseDto;
+        const d = res.data as IndustrySolutionListResponseDto & {
+          taxonomy?: CatalogTaxonomyBundle | null;
+        };
         if (Array.isArray(d.items)) {
           setIndustrySolutions(d.items);
         }
         if (d.catalog_version) setCatalogVersion(d.catalog_version);
         if (typeof d.sequence === "number" && d.sequence > 0) setCatalogSeq(d.sequence);
+        if (d.taxonomy && typeof d.taxonomy === "object") setDynamicTaxonomy(d.taxonomy);
         if (d.sync_source) {
           setCatalogSyncSource(
-            d.sync_source === "cloud_api" ? "official_cloud_synced" : "local_verified_cache"
+            d.sync_source === "cloud_api"
+              ? "official_cloud_synced"
+              : d.sync_source === "uninitialized_offline"
+                ? "uninitialized_offline"
+                : "local_verified_cache"
           );
         }
         return d;
@@ -969,18 +1044,27 @@ export default function TemplatesView({
     t,
   ]);
 
+  const loadInstalledExtensions = useCallback(async () => {
+    const res = await dispatch(projectDir.trim() || null, {
+      command: "installed_extensions_list",
+      params: { workspace_id: activeWorkspaceId },
+    }).catch(() => null);
+    if (res?.ok && res.data && typeof res.data === "object") {
+      const items = (res.data as { items?: InstalledExtensionRecord[] }).items;
+      setInstalledExtensions(Array.isArray(items) ? items : []);
+    }
+  }, [activeWorkspaceId, projectDir]);
+
   useEffect(() => {
     if (subTab !== "oss") return;
     void (async () => {
       const d = await loadOss(ossQuery, ossDomainFilter, ossFormFilter);
-      // U04: In personal workspace, automatically sync official catalog once on first mount when catalog is empty.
       if (
-        (isPersonalFadeWorkspace || !activeWorkspace) &&
-        !autoSyncedRef.current &&
+        !autoSyncedTabsRef.current.has("oss") &&
         (hasUiBridge() || isTauriRuntime()) &&
-        (!d || ((d.items?.length ?? 0) === 0 && d.sync_source === "uninitialized_offline"))
+        (!d || d.sync_source === "uninitialized_offline")
       ) {
-        autoSyncedRef.current = true;
+        autoSyncedTabsRef.current.add("oss");
         await handleSyncOfficialCatalogNow();
       } else if (d?.sync_source === "official_cloud_synced") {
         setAutoSyncStatus("synced");
@@ -992,17 +1076,43 @@ export default function TemplatesView({
 
   useEffect(() => {
     if (!extensionKind) return;
-    void loadSkills(skillQuery, skillDomainFilter, skillKindFilter);
+    void (async () => {
+      const [d] = await Promise.all([
+        loadSkills(skillQuery, skillDomainFilter, skillKindFilter),
+        loadInstalledExtensions(),
+      ]);
+      if (
+        !autoSyncedTabsRef.current.has(subTab) &&
+        (hasUiBridge() || isTauriRuntime()) &&
+        (!d || d.sync_source === "uninitialized_offline")
+      ) {
+        autoSyncedTabsRef.current.add(subTab);
+        await handleSyncOfficialCatalogNow();
+      }
+    })();
     return () => { skillRequest.current += 1; };
-  }, [extensionKind, skillDomainFilter, skillKindFilter, refreshToken]);
+  }, [extensionKind, subTab, skillDomainFilter, skillKindFilter, refreshToken, loadInstalledExtensions]);
 
   useEffect(() => {
-    if (subTab === "industrySolutions") void loadIndustrySolutions(false);
+    if (subTab !== "industrySolutions") return;
+    void (async () => {
+      const d = await loadIndustrySolutions(false);
+      if (
+        !autoSyncedTabsRef.current.has("industrySolutions") &&
+        (hasUiBridge() || isTauriRuntime()) &&
+        (!d || d.sync_source === "uninitialized_offline")
+      ) {
+        autoSyncedTabsRef.current.add("industrySolutions");
+        await handleSyncOfficialCatalogNow();
+      }
+    })();
   }, [subTab, loadIndustrySolutions, refreshToken]);
 
   useEffect(() => {
-    if (subTab === "industrySolutions") void loadInstallTargetsAndAgents();
-  }, [subTab, loadInstallTargetsAndAgents, refreshToken]);
+    if (subTab === "oss" || extensionKind || subTab === "industrySolutions") {
+      void loadInstallTargetsAndAgents();
+    }
+  }, [subTab, extensionKind, loadInstallTargetsAndAgents, refreshToken]);
 
   useEffect(() => {
     if (initialSubTab === "oss") void loadContainersAndTasks();
@@ -1139,25 +1249,195 @@ export default function TemplatesView({
     }
   };
 
-  const handleVerifyMountSkill = async (skillId: string) => {
+  const executeVerifyMountSkill = async (
+    skillId: string,
+    opts?: {
+      envVars?: Record<string, string>;
+      headers?: Record<string, string>;
+      extraArgs?: string[];
+    }
+  ) => {
     setBusy(true);
     setNotice(null);
     try {
-      const res = await dispatch(null, {
+      const res = await dispatch(mountScope === "project" ? projectDir.trim() || null : null, {
         command: "skill_verify_and_mount",
         params: {
           skill_id: skillId,
           target_agents: [mountAgent],
           inline_content_override: null,
+          project_dir_override: mountScope === "project" ? projectDir.trim() || null : null,
+          env_vars: opts?.envVars ?? {},
+          headers: opts?.headers ?? {},
+          extra_args: opts?.extraArgs ?? [],
+          scope: mountScope,
         },
       });
       if (res.ok && res.data) {
-        const v = res.data as { can_publish: boolean; lifecycle_state: string };
+        const v = res.data as { can_publish?: boolean; lifecycle_state?: string };
         setNotice(
-          v.can_publish
+          v.can_publish !== false
             ? t("v2SkillMountedOkMsg", { agent: mountAgent })
-            : t("v2SkillBlockedMsg", { state: v.lifecycle_state })
+            : t("v2SkillBlockedMsg", { state: v.lifecycle_state ?? "blocked" })
         );
+        setEnvMountSkill(null);
+        await loadInstalledExtensions();
+      } else {
+        setNotice(formatHumanErrorText(res.error, lang));
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openEnvMountDialog = (sk: SkillItem) => {
+    setEnvMountSkill(sk);
+    const reqKeys = Array.isArray(sk.required_env_keys) ? sk.required_env_keys : [];
+    setEnvVarsDraft(reqKeys.map((k) => `${k}=`).join("\n"));
+    setHeadersDraft("");
+    setExtraArgsDraft(Array.isArray(sk.default_args) ? sk.default_args.join(" ") : "");
+  };
+
+  const handleVerifyMountSkill = async (sk: SkillItem) => {
+    if (Array.isArray(sk.required_env_keys) && sk.required_env_keys.length > 0) {
+      openEnvMountDialog(sk);
+      return;
+    }
+    await executeVerifyMountSkill(sk.id);
+  };
+
+  const handleSubmitEnvMount = async () => {
+    if (!envMountSkill) return;
+    await executeVerifyMountSkill(envMountSkill.id, {
+      envVars: parseKeyValueLines(envVarsDraft, "="),
+      headers: parseKeyValueLines(headersDraft, ":"),
+      extraArgs: extraArgsDraft.split(/\s+/).map((s) => s.trim()).filter(Boolean),
+    });
+  };
+
+  const handleSubmitCustomMcpMount = async () => {
+    const cleanName = customMcpName.trim();
+    const cleanSlug =
+      customMcpSlug.trim() ||
+      cleanName
+        .toLowerCase()
+        .replace(/[^a-z0-9-_]+/g, "-")
+        .replace(/^-+|-+$/g, "");
+    const cleanCmdOrUrl = customMcpCmdOrUrl.trim();
+    if (!cleanName || !cleanSlug || !cleanCmdOrUrl) {
+      setNotice(t("v2OpFailed"));
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await dispatch(customMcpScope === "project" ? projectDir.trim() || null : null, {
+        command: "custom_mcp_mount",
+        params: {
+          req: {
+            name: cleanName,
+            slug: cleanSlug,
+            transport: customMcpTransport,
+            command_or_url: cleanCmdOrUrl,
+            args: customMcpArgs.split(/\s+/).map((s) => s.trim()).filter(Boolean),
+            env_vars: parseKeyValueLines(customMcpEnv, "="),
+            headers: parseKeyValueLines(customMcpHeaders, ":"),
+            scope: customMcpScope,
+            target_agents:
+              customMcpTargetAgents.length > 0 ? customMcpTargetAgents : [mountAgent],
+            project_dir_override:
+              customMcpScope === "project" ? projectDir.trim() || null : null,
+          },
+        },
+      });
+      if (!res.ok) {
+        setNotice(formatHumanErrorText(res.error, lang));
+      } else {
+        setCustomMcpModalOpen(false);
+        setCustomMcpName("");
+        setCustomMcpSlug("");
+        setCustomMcpCmdOrUrl("");
+        setCustomMcpArgs("");
+        setCustomMcpEnv("");
+        setCustomMcpHeaders("");
+        setNotice(t("mcpCustomMountedOk", { name: cleanName }));
+        await loadInstalledExtensions();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUpgradeInstalledExtension = async (ext: InstalledExtensionRecord) => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await dispatch(ext.scope === "project" ? projectDir.trim() || null : null, {
+        command: "skill_upgrade",
+        params: {
+          skill_id: ext.skill_id,
+          target_agents: ext.target_agents ?? [mountAgent],
+          inline_content_override: null,
+          project_dir_override: ext.scope === "project" ? projectDir.trim() || null : null,
+          scope: ext.scope || "global",
+        },
+      });
+      if (!res.ok) {
+        setNotice(formatHumanErrorText(res.error, lang));
+      } else {
+        setNotice(t("installedExtUpgradeOk", { name: ext.name || ext.slug || ext.skill_id }));
+        await loadInstalledExtensions();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRollbackInstalledExtension = async (ext: InstalledExtensionRecord) => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await dispatch(ext.scope === "project" ? projectDir.trim() || null : null, {
+        command: "skill_rollback",
+        params: {
+          req: {
+            skill_id: ext.skill_id,
+            scope: ext.scope || "global",
+            target_agents: ext.target_agents ?? [mountAgent],
+            project_dir_override: ext.scope === "project" ? projectDir.trim() || null : null,
+          },
+        },
+      });
+      if (!res.ok) {
+        setNotice(formatHumanErrorText(res.error, lang));
+      } else {
+        setNotice(t("installedExtRollbackOk", { name: ext.name || ext.slug || ext.skill_id }));
+        await loadInstalledExtensions();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUninstallInstalledExtension = async (ext: InstalledExtensionRecord) => {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const res = await dispatch(ext.scope === "project" ? projectDir.trim() || null : null, {
+        command: "skill_uninstall",
+        params: {
+          extension_id_or_slug: ext.slug || ext.skill_id,
+          target_agents: ext.target_agents ?? [mountAgent],
+          project_dir_override: ext.scope === "project" ? projectDir.trim() || null : null,
+          scope: ext.scope || "global",
+        },
+      });
+      setConfirmUninstallId(null);
+      if (!res.ok) {
+        setNotice(formatHumanErrorText(res.error, lang));
+      } else {
+        setNotice(t("installedExtUninstallOk", { name: ext.name || ext.slug || ext.skill_id }));
+        await loadInstalledExtensions();
       }
     } finally {
       setBusy(false);
@@ -1165,10 +1445,6 @@ export default function TemplatesView({
   };
 
   const handleExportProjectTemplate = async () => {
-    if (isPersonalFadeWorkspace) {
-      setNotice(t("fadeTplPersonalNoPrivateNotice"));
-      return;
-    }
     if (!exportSourceDir.trim()) return;
     setBusy(true);
     setNotice(null);
@@ -1323,15 +1599,65 @@ export default function TemplatesView({
     );
   });
 
-  const agentOptionsList =
-    availableAgents.length > 0
-      ? availableAgents.map((a) => ({ id: a.id, name: a.name }))
-      : [
-          { id: "claude", name: "Claude Code" },
-          { id: "codex", name: "OpenAI Codex" },
-          { id: "gemini", name: "Gemini CLI" },
-          { id: "cursor", name: "Cursor" },
-        ];
+  const agentOptionsList = mergeRegisteredAgents(availableAgents);
+
+  const effectiveTaxonomyCategories: ReadonlyArray<{ id: string; label: string }> =
+    dynamicTaxonomy?.categories && dynamicTaxonomy.categories.length > 0
+      ? dynamicTaxonomy.categories
+          .filter((c) => c.enabled !== false)
+          .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
+          .map((c) => ({ id: c.id, label: lang === "en" ? c.label_en : c.label_zh }))
+      : TEMPLATE_CATEGORY_TAXONOMY.map((g) => ({ id: g.id, label: t(g.labelKey) }));
+
+  const effectiveSkillSubcategories: ReadonlyArray<{ id: string; label: string }> = (() => {
+    if (skillDomainFilter === "all") return [];
+    if (dynamicTaxonomy?.subcategories && dynamicTaxonomy.subcategories.length > 0) {
+      return dynamicTaxonomy.subcategories
+        .filter((s) => s.enabled !== false && s.primary_id === skillDomainFilter)
+        .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
+        .map((s) => ({ id: s.id, label: lang === "en" ? s.label_en : s.label_zh }));
+    }
+    return getPrimaryCategoryGroup(skillDomainFilter).subcategories.map((s) => ({
+      id: s.id,
+      label: t(s.labelKey),
+    }));
+  })();
+
+  const effectiveTaxonomyTags: ReadonlyArray<{ id: string; label: string }> =
+    dynamicTaxonomy?.tags && dynamicTaxonomy.tags.length > 0
+      ? dynamicTaxonomy.tags
+          .filter((tg) => tg.enabled !== false)
+          .map((tg) => ({ id: tg.id, label: tg.label_zh || tg.id }))
+      : [];
+
+  const filteredSkillItems = skillItems.filter((sk) => {
+    if (
+      skillSubCatFilter !== "all" &&
+      (sk.subcategory ?? "").trim().toLowerCase() !== skillSubCatFilter.toLowerCase()
+    ) {
+      return false;
+    }
+    const tagKw = skillTagFilter.trim().toLowerCase();
+    if (tagKw) {
+      const tags = Array.isArray(sk.tags) ? sk.tags : [];
+      const hay = `${tags.join(" ")} ${sk.name} ${sk.description}`.toLowerCase();
+      if (!hay.includes(tagKw)) return false;
+    }
+    if (skillCompatAgentFilter !== "all") {
+      const compat = Array.isArray(sk.compatible_agents) ? sk.compatible_agents : [];
+      if (compat.length > 0 && !compat.includes(skillCompatAgentFilter) && !compat.includes("all")) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  const filteredInstalledExtensions = installedExtensions.filter((ext) => {
+    if (!extensionKind) return false;
+    if (extensionKind === "mcp") return ext.kind.startsWith("mcp");
+    if (extensionKind === "plugin") return ext.kind === "agent_plugin" || ext.kind === "plugin";
+    return ext.kind === "skill_md" || ext.kind === "skill";
+  });
 
   return (
     <div data-testid="templates-view" className="mx-auto max-w-6xl space-y-4">
@@ -2095,10 +2421,11 @@ export default function TemplatesView({
                     onChange={(e) => setDelegateAgentId(e.target.value)}
                     className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"
                   >
-                    <option value="claude-code">Claude Code</option>
-                    <option value="codex">OpenAI Codex</option>
-                    <option value="gemini-cli">Gemini CLI</option>
-                    <option value="cursor">Cursor</option>
+                    {agentOptionsList.map((ag) => (
+                      <option key={ag.id} value={ag.id}>
+                        {ag.name}
+                      </option>
+                    ))}
                   </select>
                 </Field>
               </div>
@@ -2148,19 +2475,17 @@ export default function TemplatesView({
                 <div className="flex flex-wrap items-center gap-2">
                   <select
                     data-testid="oss-domain-filter"
+                    aria-label={t("officialCatDomainAll")}
                     value={ossDomainFilter}
                     onChange={(e) => setOssDomainFilter(e.target.value)}
                     className="rounded-lg border border-ink-200 bg-white px-2 py-1 text-xs"
                   >
                     <option value="all">{t("officialCatDomainAll")}</option>
-                    <option value="ai-agents">{t("officialCatDomainAiAgents")}</option>
-                    <option value="web-content">{t("officialCatDomainWebContent")}</option>
-                    <option value="app-backend">{t("officialCatDomainAppBackend")}</option>
-                    <option value="data-bi">{t("officialCatDomainDataBi")}</option>
-                    <option value="automation-ops">{t("officialCatDomainAutomationOps")}</option>
-                    <option value="collab-office">{t("officialCatDomainCollabOffice")}</option>
-                    <option value="client-apps">{t("officialCatDomainClientApps")}</option>
-                    <option value="hardware-iot">{t("officialCatDomainHardwareIot")}</option>
+                    {effectiveTaxonomyCategories.map((cat) => (
+                      <option key={cat.id} value={cat.id}>
+                        {cat.label}
+                      </option>
+                    ))}
                   </select>
                   <select
                     data-testid="oss-delivery-form-filter"
@@ -2375,25 +2700,57 @@ export default function TemplatesView({
             desc={t("v2SkillCatalogDesc", { total: skillTotal })}
             action={
               <div className="flex flex-wrap items-center gap-2">
+                {extensionKind === "mcp" && (
+                  <Button
+                    size="sm"
+                    data-testid="mcp-custom-add-btn"
+                    onClick={() => {
+                      setCustomMcpTargetAgents([mountAgent]);
+                      setCustomMcpScope(mountScope);
+                      setCustomMcpModalOpen(true);
+                    }}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>{t("mcpCustomAddBtn")}</span>
+                  </Button>
+                )}
                 <select
                   data-testid="skill-domain-filter"
+                  aria-label={t("officialCatDomainAll")}
                   value={skillDomainFilter}
-                  onChange={(e) => setSkillDomainFilter(e.target.value)}
+                  onChange={(e) => {
+                    setSkillDomainFilter(e.target.value);
+                    setSkillSubCatFilter("all");
+                  }}
                   className="rounded-lg border border-ink-200 bg-white px-2 py-1 text-xs"
                 >
                   <option value="all">{t("officialCatDomainAll")}</option>
-                  <option value="ai-agents">{t("officialCatDomainAiAgents")}</option>
-                  <option value="web-content">{t("officialCatDomainWebContent")}</option>
-                  <option value="app-backend">{t("officialCatDomainAppBackend")}</option>
-                  <option value="data-bi">{t("officialCatDomainDataBi")}</option>
-                  <option value="automation-ops">{t("officialCatDomainAutomationOps")}</option>
-                  <option value="collab-office">{t("officialCatDomainCollabOffice")}</option>
-                  <option value="client-apps">{t("officialCatDomainClientApps")}</option>
-                  <option value="hardware-iot">{t("officialCatDomainHardwareIot")}</option>
+                  {effectiveTaxonomyCategories.map((cat) => (
+                    <option key={cat.id} value={cat.id}>
+                      {cat.label}
+                    </option>
+                  ))}
                 </select>
+                {effectiveSkillSubcategories.length > 0 && (
+                  <select
+                    data-testid="ext-subcat-filter"
+                    aria-label={t("extSubCatAll")}
+                    value={skillSubCatFilter}
+                    onChange={(e) => setSkillSubCatFilter(e.target.value)}
+                    className="rounded-lg border border-ink-200 bg-white px-2 py-1 text-xs"
+                  >
+                    <option value="all">{t("extSubCatAll")}</option>
+                    {effectiveSkillSubcategories.map((sub) => (
+                      <option key={sub.id} value={sub.id}>
+                        {sub.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 {extensionKind === "mcp" && (
                   <select
                     data-testid="mcp-transport-filter"
+                    aria-label={t("mcpCustomTransportLabel")}
                     value={transport}
                     onChange={(e) => {
                       setSkillItems([]);
@@ -2407,14 +2764,63 @@ export default function TemplatesView({
                   </select>
                 )}
                 <select
+                  data-testid="ext-compat-agent-filter"
+                  aria-label={t("extAgentFilterAll")}
+                  value={skillCompatAgentFilter}
+                  onChange={(e) => setSkillCompatAgentFilter(e.target.value)}
+                  className="rounded-lg border border-ink-200 bg-white px-2 py-1 text-xs"
+                >
+                  <option value="all">{t("extAgentFilterAll")}</option>
+                  {agentOptionsList.map((ag) => (
+                    <option key={ag.id} value={ag.id}>
+                      {ag.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  data-testid="ext-tag-filter"
+                  list="ext-taxonomy-tags-datalist"
+                  value={skillTagFilter}
+                  onChange={(e) => setSkillTagFilter(e.target.value)}
+                  placeholder={t("extTagFilterPlaceholder")}
+                  className="w-32 rounded-lg border border-ink-200 px-2 py-1 text-xs"
+                />
+                {effectiveTaxonomyTags.length > 0 && (
+                  <datalist id="ext-taxonomy-tags-datalist">
+                    {effectiveTaxonomyTags.map((tg) => (
+                      <option key={tg.id} value={tg.id}>
+                        {tg.label}
+                      </option>
+                    ))}
+                  </datalist>
+                )}
+                <select
+                  data-testid="ext-mount-agent-select"
+                  aria-label={t("v2AgentTargetSelectLabel")}
                   value={mountAgent}
                   onChange={(e) => setMountAgent(e.target.value)}
                   className="rounded-lg border border-ink-200 bg-white px-2 py-1 text-xs"
                 >
-                  <option value="claude-code">Claude Code</option>
-                  <option value="codex">Codex CLI</option>
-                  <option value="gemini-cli">Gemini CLI</option>
-                  <option value="cursor">Cursor</option>
+                  {agentOptionsList.map((ag) => (
+                    <option key={ag.id} value={ag.id}>
+                      {ag.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  data-testid="ext-mount-scope-select"
+                  aria-label={t("extMountScopeLabel")}
+                  value={mountScope}
+                  onChange={(e) =>
+                    setMountScope(e.target.value === "project" ? "project" : "global")
+                  }
+                  className="rounded-lg border border-ink-200 bg-white px-2 py-1 text-xs"
+                >
+                  <option value="global">{t("extMountScopeGlobal")}</option>
+                  <option value="project" disabled={!hasProjectDir}>
+                    {t("extMountScopeProject")}
+                  </option>
                 </select>
                 <input
                   type="text"
@@ -2426,6 +2832,7 @@ export default function TemplatesView({
                 <Button
                   size="sm"
                   variant="secondary"
+                  aria-label={t("v2SearchPlaceholder")}
                   onClick={() => void loadSkills(skillQuery, skillDomainFilter, skillKindFilter)}
                 >
                   <Search className="h-3.5 w-3.5" />
@@ -2433,49 +2840,191 @@ export default function TemplatesView({
               </div>
             }
           />
-          {skillItems.length === 0 ? (
+          {filteredSkillItems.length === 0 ? (
             <div className="px-4 py-8 text-center text-xs text-ink-500">
               {t("officialCatEmptyOfflineHint")}
             </div>
           ) : (
             <div className="grid gap-2.5 px-4 py-4 md:grid-cols-2">
-              {skillItems.map((sk) => (
+              {filteredSkillItems.map((sk) => (
                 <div
                   key={sk.id}
+                  data-testid={`ext-catalog-card-${sk.id}`}
                   className="flex flex-col justify-between rounded-xl border border-ink-200 p-3 text-xs space-y-2"
                 >
                   <div className="space-y-1">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-semibold text-ink-900">{sk.name}</span>
-                      <Badge tone="good">{sk.kind}</Badge>
+                      <div className="flex items-center gap-1">
+                        {sk.version && <Badge tone="neutral">{`v${sk.version}`}</Badge>}
+                        <Badge tone="good">{sk.kind}</Badge>
+                      </div>
                     </div>
                     <div className="text-[11px] text-ink-500">
                       {`${sk.publisher} · ${sk.category_name}`}
                     </div>
                     <p className="line-clamp-2 text-[11px] text-ink-600">{sk.description}</p>
+                    {Array.isArray(sk.tags) && sk.tags.length > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {sk.tags.slice(0, 5).map((tg) => (
+                          <span
+                            key={tg}
+                            className="rounded bg-ink-100 px-1.5 py-0.5 font-mono text-[10px] text-ink-600"
+                          >
+                            {tg}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {Array.isArray(sk.required_env_keys) && sk.required_env_keys.length > 0 && (
+                      <div className="font-mono text-[10px] text-amber-800">
+                        {`ENV: ${sk.required_env_keys.join(", ")}`}
+                      </div>
+                    )}
                   </div>
-                  <div className="flex items-center justify-between gap-2 pt-1">
-                    <span className="truncate font-mono text-[10px] text-ink-400">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-ink-400">
                       {sk.content_sha256
                         ? `${sk.install_cmd} · sha256:${sk.content_sha256.slice(0, 12)}`
                         : sk.install_cmd}
                     </span>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={busy}
-                      onClick={() => void handleVerifyMountSkill(sk.id)}
-                    >
-                      <ShieldCheck className="h-3.5 w-3.5" />
-                      <span>{t("v2VerifyAndMountBtn")}</span>
-                    </Button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {extensionKind === "mcp" && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          data-testid={`ext-config-mount-btn-${sk.id}`}
+                          disabled={busy}
+                          onClick={() => openEnvMountDialog(sk)}
+                        >
+                          <SlidersHorizontal className="h-3.5 w-3.5" />
+                          <span>{t("extConfigAndMountBtn")}</span>
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        data-testid={`ext-mount-btn-${sk.id}`}
+                        disabled={busy}
+                        onClick={() => void handleVerifyMountSkill(sk)}
+                      >
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                        <span>{t("v2VerifyAndMountBtn")}</span>
+                      </Button>
+                    </div>
                   </div>
                 </div>
               ))}
             </div>
           )}
         </Panel>
-          {(extensionKind === "skill" || !isPersonalFadeWorkspace) && (
+
+          {/* Installed Extensions Manager (`installed_extensions_list` / Upgrade / Rollback / Uninstall) */}
+          <Panel data-testid="installed-extensions-panel">
+            <PanelHeader
+              title={t("installedExtTitle")}
+              desc={t("installedExtDesc")}
+              action={
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={busy}
+                  onClick={() => void loadInstalledExtensions()}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>{t("v2RefreshBtn")}</span>
+                </Button>
+              }
+            />
+            <div className="divide-y divide-ink-100">
+              {filteredInstalledExtensions.length === 0 ? (
+                <div className="px-4 py-4 text-xs text-ink-500">{t("installedExtEmpty")}</div>
+              ) : (
+                filteredInstalledExtensions.map((ext) => {
+                  const confirming = confirmUninstallId === ext.skill_id;
+                  return (
+                    <div
+                      key={`${ext.skill_id}-${ext.scope ?? "global"}`}
+                      data-testid={`installed-ext-row-${ext.skill_id}`}
+                      className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-ink-900">
+                            {ext.name || ext.slug || ext.skill_id}
+                          </span>
+                          <Badge tone="neutral">{ext.kind}</Badge>
+                          {ext.version && <Badge tone="accent">{`v${ext.version}`}</Badge>}
+                          <Badge tone="neutral">{ext.scope || "global"}</Badge>
+                          {ext.has_backup && (
+                            <Badge tone="good">{t("installedExtBackupBadge")}</Badge>
+                          )}
+                        </div>
+                        <div className="truncate font-mono text-[10px] text-ink-500">
+                          {`agents=${(ext.target_agents ?? []).join(",") || "-"}${ext.mounted_paths?.[0] ? ` · ${ext.mounted_paths[0]}` : ""}`}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          data-testid={`installed-ext-upgrade-${ext.skill_id}`}
+                          disabled={busy}
+                          onClick={() => void handleUpgradeInstalledExtension(ext)}
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                          <span>{t("installedExtUpgradeBtn")}</span>
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          data-testid={`installed-ext-rollback-${ext.skill_id}`}
+                          disabled={busy}
+                          onClick={() => void handleRollbackInstalledExtension(ext)}
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          <span>{t("installedExtRollbackBtn")}</span>
+                        </Button>
+                        {confirming ? (
+                          <>
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              data-testid={`installed-ext-uninstall-confirm-${ext.skill_id}`}
+                              disabled={busy}
+                              onClick={() => void handleUninstallInstalledExtension(ext)}
+                            >
+                              <span>{t("installedExtUninstallConfirmBtn")}</span>
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => setConfirmUninstallId(null)}
+                            >
+                              <span>{t("cancelBtn")}</span>
+                            </Button>
+                          </>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            data-testid={`installed-ext-uninstall-${ext.skill_id}`}
+                            disabled={busy}
+                            onClick={() => setConfirmUninstallId(ext.skill_id)}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            <span>{t("installedExtUninstallBtn")}</span>
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </Panel>
+
+          {!isPersonalFadeWorkspace && (
             <SkillsView resourceKind={extensionKind} projectDir={projectDir} refreshToken={refreshToken} activeWorkspace={activeWorkspace} />
           )}
         </div>
@@ -2640,7 +3189,10 @@ export default function TemplatesView({
                 </div>
               </div>
             </Panel>
+        </>
+      )}
 
+      {(isChannelCatalog || isProjectCatalog) && (
           <Panel>
             <PanelHeader
               title={t("v2ProjectTplTitle")}
@@ -2700,7 +3252,7 @@ export default function TemplatesView({
               <Button
                 size="sm"
                 data-testid="fade-export-private-tpl-btn"
-                disabled={busy || isPersonalFadeWorkspace}
+                disabled={busy || !exportSourceDir.trim()}
                 onClick={() => void handleExportProjectTemplate()}
               >
                 <Package className="h-3.5 w-3.5" />
@@ -2708,7 +3260,6 @@ export default function TemplatesView({
               </Button>
             </div>
           </Panel>
-        </>
       )}
 
       {isProjectCatalog && (
@@ -3136,6 +3687,254 @@ export default function TemplatesView({
             </div>
           )}
         </Panel>
+      )}
+
+      {/* Env / Headers / Args Config Dialog for Skill / MCP Mount */}
+      {envMountSkill && (
+        <div
+          data-testid="ext-env-mount-modal"
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-ink-950/55 p-4 backdrop-blur-[1px]"
+        >
+          <div className="w-full max-w-lg space-y-3.5 rounded-2xl border border-ink-200 bg-white p-5 text-xs shadow-2xl">
+            <div className="flex items-start justify-between gap-2">
+              <div className="space-y-0.5">
+                <h3 className="text-sm font-bold text-ink-900">{t("extEnvDialogTitle")}</h3>
+                <p className="text-[11px] text-ink-600">
+                  {t("extEnvDialogDesc", { name: envMountSkill.name })}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label={t("close")}
+                onClick={() => setEnvMountSkill(null)}
+                className="rounded-lg p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <Field label={t("extEnvVarsLabel")}>
+                <textarea
+                  rows={4}
+                  data-testid="ext-env-vars-textarea"
+                  value={envVarsDraft}
+                  onChange={(e) => setEnvVarsDraft(e.target.value)}
+                  placeholder="API_KEY=your_token"
+                  className="w-full rounded-lg border border-ink-200 p-2 font-mono text-xs"
+                />
+              </Field>
+              <Field label={t("extHeadersLabel")}>
+                <textarea
+                  rows={2}
+                  data-testid="ext-headers-textarea"
+                  value={headersDraft}
+                  onChange={(e) => setHeadersDraft(e.target.value)}
+                  placeholder="Authorization: Bearer ..."
+                  className="w-full rounded-lg border border-ink-200 p-2 font-mono text-xs"
+                />
+              </Field>
+              <Field label={t("extExtraArgsLabel")}>
+                <input
+                  type="text"
+                  data-testid="ext-extra-args-input"
+                  value={extraArgsDraft}
+                  onChange={(e) => setExtraArgsDraft(e.target.value)}
+                  placeholder="--port 8080"
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <Button size="sm" variant="secondary" onClick={() => setEnvMountSkill(null)}>
+                <span>{t("cancelBtn")}</span>
+              </Button>
+              <Button
+                size="sm"
+                data-testid="ext-env-mount-confirm-btn"
+                disabled={busy}
+                onClick={() => void handleSubmitEnvMount()}
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                <span>{t("extMountConfirmBtn")}</span>
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Custom MCP Server Modal (`custom_mcp_mount`) */}
+      {customMcpModalOpen && (
+        <div
+          data-testid="mcp-custom-modal"
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-ink-950/55 p-4 backdrop-blur-[1px]"
+        >
+          <div className="max-h-[90vh] w-full max-w-xl space-y-3.5 overflow-y-auto rounded-2xl border border-ink-200 bg-white p-5 text-xs shadow-2xl">
+            <div className="flex items-start justify-between gap-2">
+              <div className="space-y-0.5">
+                <h3 className="text-sm font-bold text-ink-900">{t("mcpCustomModalTitle")}</h3>
+                <p className="text-[11px] text-ink-600">{t("mcpCustomModalDesc")}</p>
+              </div>
+              <button
+                type="button"
+                aria-label={t("close")}
+                onClick={() => setCustomMcpModalOpen(false)}
+                className="rounded-lg p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid gap-3 md:grid-cols-2">
+              <Field label={t("mcpCustomNameLabel")}>
+                <input
+                  type="text"
+                  data-testid="mcp-custom-name-input"
+                  value={customMcpName}
+                  onChange={(e) => setCustomMcpName(e.target.value)}
+                  placeholder="My Custom MCP"
+                  className="w-full rounded-lg border border-ink-200 px-2.5 py-1.5 text-xs"
+                />
+              </Field>
+              <Field label={t("mcpCustomSlugLabel")}>
+                <input
+                  type="text"
+                  data-testid="mcp-custom-slug-input"
+                  value={customMcpSlug}
+                  onChange={(e) => setCustomMcpSlug(e.target.value)}
+                  placeholder="my-custom-mcp"
+                  className="w-full rounded-lg border border-ink-200 px-2.5 py-1.5 font-mono text-xs"
+                />
+              </Field>
+              <Field label={t("mcpCustomTransportLabel")}>
+                <select
+                  data-testid="mcp-custom-transport-select"
+                  value={customMcpTransport}
+                  onChange={(e) =>
+                    setCustomMcpTransport(
+                      e.target.value as "mcp_stdio" | "mcp_http" | "mcp_sse"
+                    )
+                  }
+                  className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
+                >
+                  <option value="mcp_stdio">mcp_stdio (Command)</option>
+                  <option value="mcp_http">mcp_http (Streamable HTTP)</option>
+                  <option value="mcp_sse">mcp_sse (SSE Endpoint)</option>
+                </select>
+              </Field>
+              <Field label={t("extMountScopeLabel")}>
+                <select
+                  data-testid="mcp-custom-scope-select"
+                  value={customMcpScope}
+                  onChange={(e) =>
+                    setCustomMcpScope(e.target.value === "project" ? "project" : "global")
+                  }
+                  className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
+                >
+                  <option value="global">{t("extMountScopeGlobal")}</option>
+                  <option value="project" disabled={!hasProjectDir}>
+                    {t("extMountScopeProject")}
+                  </option>
+                </select>
+              </Field>
+              <div className="md:col-span-2">
+                <Field label={t("mcpCustomCmdOrUrlLabel")}>
+                  <input
+                    type="text"
+                    data-testid="mcp-custom-cmd-input"
+                    value={customMcpCmdOrUrl}
+                    onChange={(e) => setCustomMcpCmdOrUrl(e.target.value)}
+                    placeholder={
+                      customMcpTransport === "mcp_stdio"
+                        ? "npx"
+                        : "https://mcp.example.com/mcp"
+                    }
+                    className="w-full rounded-lg border border-ink-200 px-2.5 py-1.5 font-mono text-xs"
+                  />
+                </Field>
+              </div>
+              {customMcpTransport === "mcp_stdio" && (
+                <div className="md:col-span-2">
+                  <Field label={t("mcpCustomArgsLabel")}>
+                    <input
+                      type="text"
+                      data-testid="mcp-custom-args-input"
+                      value={customMcpArgs}
+                      onChange={(e) => setCustomMcpArgs(e.target.value)}
+                      placeholder="-y @modelcontextprotocol/server-filesystem /path"
+                      className="w-full rounded-lg border border-ink-200 px-2.5 py-1.5 font-mono text-xs"
+                    />
+                  </Field>
+                </div>
+              )}
+              <Field label={t("extEnvVarsLabel")}>
+                <textarea
+                  rows={3}
+                  data-testid="mcp-custom-env-textarea"
+                  value={customMcpEnv}
+                  onChange={(e) => setCustomMcpEnv(e.target.value)}
+                  placeholder="API_TOKEN=..."
+                  className="w-full rounded-lg border border-ink-200 p-2 font-mono text-xs"
+                />
+              </Field>
+              <Field label={t("extHeadersLabel")}>
+                <textarea
+                  rows={3}
+                  data-testid="mcp-custom-headers-textarea"
+                  value={customMcpHeaders}
+                  onChange={(e) => setCustomMcpHeaders(e.target.value)}
+                  placeholder="Authorization: Bearer ..."
+                  className="w-full rounded-lg border border-ink-200 p-2 font-mono text-xs"
+                />
+              </Field>
+              <div className="md:col-span-2">
+                <Field label={t("mcpCustomTargetAgentsLabel")}>
+                  <div className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-ink-200 bg-ink-50/50 p-2">
+                    {agentOptionsList.map((ag) => (
+                      <label
+                        key={ag.id}
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-ink-200 bg-white px-2 py-1"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={customMcpTargetAgents.includes(ag.id)}
+                          onChange={() =>
+                            setCustomMcpTargetAgents((prev) =>
+                              prev.includes(ag.id)
+                                ? prev.filter((x) => x !== ag.id)
+                                : [...prev, ag.id]
+                            )
+                          }
+                        />
+                        <span>{ag.name}</span>
+                      </label>
+                    ))}
+                  </div>
+                </Field>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <Button size="sm" variant="secondary" onClick={() => setCustomMcpModalOpen(false)}>
+                <span>{t("cancelBtn")}</span>
+              </Button>
+              <Button
+                size="sm"
+                data-testid="mcp-custom-submit-btn"
+                disabled={busy || !customMcpName.trim() || !customMcpCmdOrUrl.trim()}
+                onClick={() => void handleSubmitCustomMcpMount()}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>{t("mcpCustomSubmitBtn")}</span>
+              </Button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* 1-Click Industry Solution Suite Install Modal */}

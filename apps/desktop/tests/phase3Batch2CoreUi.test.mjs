@@ -154,6 +154,7 @@ test("2D-CORE-02: navigation.ts exposes 7 core + secondary + channel groups and 
     "workflows",
     "tasks",
     "servers",
+    "integrations",
     "settings",
   ]);
   assert.deepEqual(ORG_GLOBAL_VIEW_IDS, ["templates", "org_admin"]);
@@ -163,7 +164,7 @@ test("2D-CORE-02: navigation.ts exposes 7 core + secondary + channel groups and 
   assert.equal(personalGroups[0].id, "core");
   assert.equal(personalGroups[0].items.length, 7);
   assert.equal(personalGroups[1].id, "secondary");
-  assert.equal(personalGroups[1].items.length, 5);
+  assert.equal(personalGroups[1].items.length, 6);
 
   const orgGroups = groupedGlobalViewsForWorkspace(true);
   assert.equal(orgGroups.length, 3);

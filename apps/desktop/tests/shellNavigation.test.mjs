@@ -50,6 +50,7 @@ test("Global and project views follow the canonical order for personal and chann
       "workflows",
       "tasks",
       "servers",
+      "integrations",
       "settings",
       "templates",
       "org_admin",
@@ -69,6 +70,7 @@ test("Global and project views follow the canonical order for personal and chann
       "workflows",
       "tasks",
       "servers",
+      "integrations",
       "settings",
     ]
   );

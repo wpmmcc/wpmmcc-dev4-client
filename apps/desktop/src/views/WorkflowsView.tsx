@@ -5,17 +5,21 @@ import {
   CheckCircle2,
   Cpu,
   KeyRound,
+  Layers,
   Play,
   Plus,
   RefreshCw,
   Rocket,
   Save,
+  Search,
   ShieldCheck,
   Square,
   Trash2,
   Workflow,
   X,
 } from "lucide-react";
+import type { WorkflowTemplateItem } from "../bindings";
+import { TEMPLATE_CATEGORY_TAXONOMY } from "../utils/templateTaxonomy";
 import ConfirmL3Modal from "../components/ConfirmL3Modal";
 import WorkflowCanvas, {
   WORKFLOW_NODE_PALETTE_GROUPS,
@@ -302,6 +306,19 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
   const [byoApiKey, setByoApiKey] = useState("");
   const [byoBusy, setByoBusy] = useState(false);
   const [byoModalError, setByoModalError] = useState<string | null>(null);
+  const [byoTestById, setByoTestById] = useState<
+    Record<string, { ok: boolean; detail: string; ms: number }>
+  >({});
+  const [byoTestingId, setByoTestingId] = useState<string | null>(null);
+  const [byoConfirmDeleteId, setByoConfirmDeleteId] = useState<string | null>(null);
+
+  const [templatesModalOpen, setTemplatesModalOpen] = useState(false);
+  const [wfTemplates, setWfTemplates] = useState<WorkflowTemplateItem[]>([]);
+  const [wfTemplatesLoading, setWfTemplatesLoading] = useState(false);
+  const [wfTemplatesQuery, setWfTemplatesQuery] = useState("");
+  const [wfTemplatesCat, setWfTemplatesCat] = useState("all");
+  const [instantiatingTemplateId, setInstantiatingTemplateId] = useState<string | null>(null);
+  const [wfTemplatesError, setWfTemplatesError] = useState<string | null>(null);
 
   const [runnerModalOpen, setRunnerModalOpen] = useState(false);
   const [runnerHostId, setRunnerHostId] = useState("local");
@@ -1017,6 +1034,133 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
     }
   }, [activeWorkspace.workspace_id, byoApiKey, byoBaseUrl, byoEditId, byoModel, byoName, byoProviderKind, t]);
 
+  const handleTestByoConfig = useCallback(
+    async (cfg: ByoModelProviderConfigDto) => {
+      setByoTestingId(cfg.config_id);
+      setByoModalError(null);
+      try {
+        const res = await dispatchWorkflowCmd("byo_model_config_test", {
+          workspace_id: activeWorkspace.workspace_id,
+          config_id: cfg.config_id,
+        });
+        if (res.ok && res.data && typeof res.data === "object") {
+          const d = res.data as { ok?: boolean; latency_ms?: number; detail?: string; message?: string };
+          const ok = d.ok !== false;
+          const ms = Number(d.latency_ms ?? 0);
+          const detail = d.detail || d.message || (ok ? "OK" : "FAIL");
+          setByoTestById((prev) => ({ ...prev, [cfg.config_id]: { ok, detail, ms } }));
+          if (ok) {
+            setNotice(t("byoModelTestOkMsg", { name: cfg.name, ms }));
+          } else {
+            setByoModalError(t("byoModelTestFailMsg", { name: cfg.name, detail }));
+          }
+        } else {
+          const detail = formatHumanErrorText(res.error, lang);
+          setByoTestById((prev) => ({ ...prev, [cfg.config_id]: { ok: false, detail, ms: 0 } }));
+          setByoModalError(t("byoModelTestFailMsg", { name: cfg.name, detail }));
+        }
+      } finally {
+        setByoTestingId(null);
+      }
+    },
+    [activeWorkspace.workspace_id, lang, t]
+  );
+
+  const handleDeleteByoConfig = useCallback(
+    async (cfg: ByoModelProviderConfigDto) => {
+      setByoBusy(true);
+      setByoModalError(null);
+      try {
+        const res = await dispatchWorkflowCmd("byo_model_config_delete", {
+          workspace_id: activeWorkspace.workspace_id,
+          config_id: cfg.config_id,
+        });
+        setByoConfirmDeleteId(null);
+        if (!res.ok) {
+          setByoModalError(formatHumanErrorText(res.error, lang));
+          return;
+        }
+        setByoConfigs((prev) => prev.filter((c) => c.config_id !== cfg.config_id));
+        if (byoEditId === cfg.config_id) {
+          setByoEditId(null);
+          setByoName("");
+          setByoBaseUrl("");
+          setByoModel("");
+          setByoApiKey("");
+        }
+        setNotice(t("byoModelDeleteOkMsg", { name: cfg.name }));
+      } finally {
+        setByoBusy(false);
+      }
+    },
+    [activeWorkspace.workspace_id, byoEditId, lang, t]
+  );
+
+  const loadWorkflowTemplates = useCallback(
+    async (queryStr = wfTemplatesQuery, primaryCat = wfTemplatesCat) => {
+      setWfTemplatesLoading(true);
+      setWfTemplatesError(null);
+      try {
+        const res = await dispatchWorkflowCmd("workflow_templates_list", {
+          query: queryStr.trim() || null,
+          primary_category: primaryCat === "all" ? null : primaryCat,
+        });
+        if (!res.ok) {
+          setWfTemplatesError(formatHumanErrorText(res.error, lang));
+          setWfTemplates([]);
+          return;
+        }
+        const items =
+          res.data && typeof res.data === "object" && Array.isArray((res.data as { items?: unknown[] }).items)
+            ? ((res.data as { items: WorkflowTemplateItem[] }).items)
+            : [];
+        setWfTemplates(items);
+      } finally {
+        setWfTemplatesLoading(false);
+      }
+    },
+    [lang, wfTemplatesCat, wfTemplatesQuery]
+  );
+
+  const handleInstantiateWorkflowTemplate = useCallback(
+    async (tpl: WorkflowTemplateItem) => {
+      setInstantiatingTemplateId(tpl.template_id);
+      setWfTemplatesError(null);
+      setErrorMsg(null);
+      setNotice(null);
+      try {
+        const res = await dispatchWorkflowCmd("workflow_template_instantiate", {
+          workspace_id: activeWorkspace.workspace_id,
+          template_id: tpl.template_id,
+          project_dir: null,
+        });
+        if (!res.ok) {
+          setWfTemplatesError(formatHumanErrorText(res.error, lang));
+          return;
+        }
+        const created = unwrapWorkflowDefinition(res.data);
+        if (created) {
+          savedComparableRef.current[created.workflow_id] = serializeWorkflowComparable(created);
+          setWorkflows((prev) => [
+            created,
+            ...prev.filter((w) => w.workflow_id !== created.workflow_id),
+          ]);
+          setDraft(created);
+          setSelectedNodeId(created.nodes[0]?.node_id ?? null);
+          setSelectedEdgeId(null);
+          setNotice(t("wfTemplatesInstantiatedOk", { name: created.name || tpl.name }));
+        } else {
+          setNotice(t("wfTemplatesInstantiatedOk", { name: tpl.name }));
+          await loadWorkspaceResources();
+        }
+        setTemplatesModalOpen(false);
+      } finally {
+        setInstantiatingTemplateId(null);
+      }
+    },
+    [activeWorkspace.workspace_id, lang, loadWorkspaceResources, t]
+  );
+
   const executeDeployRunner = useCallback(async () => {
     setRunnerBusy(true);
     setRunnerModalError(null);
@@ -1105,6 +1249,18 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
           desc={t("wfSubtitle")}
           action={
             <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                data-testid="wf-templates-open-btn"
+                onClick={() => {
+                  setTemplatesModalOpen(true);
+                  void loadWorkflowTemplates(wfTemplatesQuery, wfTemplatesCat);
+                }}
+              >
+                <Layers className="h-3.5 w-3.5" />
+                <span>{t("wfTemplatesOpenBtn")}</span>
+              </Button>
               <Button
                 size="sm"
                 variant="secondary"
@@ -2255,32 +2411,91 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
               {byoConfigs.length === 0 ? (
                 <EmptyHint>{t("wfByoEmptyHint")}</EmptyHint>
               ) : (
-                byoConfigs.map((cfg) => (
-                  <button
-                    key={cfg.config_id}
-                    type="button"
-                    data-testid={`wf-byo-item-${cfg.config_id}`}
-                    onClick={() => {
-                      setByoEditId(cfg.config_id);
-                      setByoName(cfg.name);
-                      setByoProviderKind(cfg.provider_kind === "anthropic" ? "anthropic" : "openai");
-                      setByoBaseUrl(cfg.base_url);
-                      setByoModel(cfg.model);
-                      setByoApiKey("");
-                    }}
-                    className="flex w-full items-center justify-between rounded-xl border border-ink-200 bg-ink-50/60 px-3 py-2 text-left text-xs hover:border-accent"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-semibold text-ink-900">{cfg.name}</div>
-                      <div className="truncate font-mono text-[11px] text-ink-500">
-                        {cfg.provider_kind} · {cfg.model} · {cfg.base_url}
+                byoConfigs.map((cfg) => {
+                  const testRes = byoTestById[cfg.config_id];
+                  const isTesting = byoTestingId === cfg.config_id;
+                  const confirmingDel = byoConfirmDeleteId === cfg.config_id;
+                  return (
+                    <div
+                      key={cfg.config_id}
+                      data-testid={`wf-byo-item-${cfg.config_id}`}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-ink-200 bg-ink-50/60 px-3 py-2 text-xs hover:border-accent"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setByoEditId(cfg.config_id);
+                          setByoName(cfg.name);
+                          setByoProviderKind(
+                            cfg.provider_kind === "anthropic" ? "anthropic" : "openai"
+                          );
+                          setByoBaseUrl(cfg.base_url);
+                          setByoModel(cfg.model);
+                          setByoApiKey("");
+                        }}
+                        className="min-w-0 flex-1 text-left"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-ink-900">{cfg.name}</span>
+                          {cfg.api_key_configured && (
+                            <Badge tone="good">{t("wfByoApiKeyConfiguredBadge")}</Badge>
+                          )}
+                          {testRes && (
+                            <Badge tone={testRes.ok ? "good" : "warn"}>
+                              {testRes.ok ? `OK (${testRes.ms}ms)` : "FAIL"}
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="truncate font-mono text-[11px] text-ink-500">
+                          {cfg.provider_kind} · {cfg.model} · {cfg.base_url}
+                        </div>
+                      </button>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          data-testid={`wf-byo-test-btn-${cfg.config_id}`}
+                          disabled={byoBusy || isTesting}
+                          onClick={() => void handleTestByoConfig(cfg)}
+                        >
+                          <Activity className={`h-3 w-3 ${isTesting ? "animate-pulse" : ""}`} />
+                          <span>{isTesting ? t("byoModelTestingBtn") : t("byoModelTestBtn")}</span>
+                        </Button>
+                        {confirmingDel ? (
+                          <>
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              data-testid={`wf-byo-delete-confirm-btn-${cfg.config_id}`}
+                              disabled={byoBusy}
+                              onClick={() => void handleDeleteByoConfig(cfg)}
+                            >
+                              <span>{t("byoModelDeleteConfirmBtn")}</span>
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => setByoConfirmDeleteId(null)}
+                            >
+                              <span>{t("cancelBtn")}</span>
+                            </Button>
+                          </>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            data-testid={`wf-byo-delete-btn-${cfg.config_id}`}
+                            disabled={byoBusy}
+                            onClick={() => setByoConfirmDeleteId(cfg.config_id)}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            <span>{t("byoModelDeleteBtn")}</span>
+                          </Button>
+                        )}
                       </div>
                     </div>
-                    {cfg.api_key_configured && (
-                      <Badge tone="good">{t("wfByoApiKeyConfiguredBadge")}</Badge>
-                    )}
-                  </button>
-                ))
+                  );
+                })
               )}
             </div>
 
@@ -2358,6 +2573,146 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
                 <Save className="h-3.5 w-3.5" />
                 <span>{t("wfByoSaveBtn")}</span>
               </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Official Workflow Templates Library Modal */}
+      {templatesModalOpen && (
+        <div
+          data-testid="wf-templates-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
+            <div className="flex items-start justify-between gap-3 border-b border-ink-100 px-5 py-4">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2">
+                  <Layers className="h-4 w-4 text-accent" />
+                  <h3 className="text-sm font-bold text-ink-900">
+                    {t("wfTemplatesModalTitle")}
+                  </h3>
+                </div>
+                <p className="text-xs text-ink-500">{t("wfTemplatesModalDesc")}</p>
+              </div>
+              <button
+                type="button"
+                aria-label={t("close")}
+                onClick={() => setTemplatesModalOpen(false)}
+                className="rounded-lg p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 border-b border-ink-100 bg-ink-50/50 px-5 py-3 text-xs">
+              <div className="relative min-w-[200px] flex-1">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-ink-400" />
+                <input
+                  type="text"
+                  data-testid="wf-templates-search-input"
+                  value={wfTemplatesQuery}
+                  onChange={(e) => setWfTemplatesQuery(e.target.value)}
+                  placeholder={t("wfTemplatesSearchPlaceholder")}
+                  className="w-full rounded-lg border border-ink-200 bg-white py-1.5 pl-8 pr-3 text-xs"
+                />
+              </div>
+              <select
+                data-testid="wf-templates-category-select"
+                aria-label={t("wfTemplatesAllCats")}
+                value={wfTemplatesCat}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setWfTemplatesCat(next);
+                  void loadWorkflowTemplates(wfTemplatesQuery, next);
+                }}
+                className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
+              >
+                <option value="all">{t("wfTemplatesAllCats")}</option>
+                {TEMPLATE_CATEGORY_TAXONOMY.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {t(g.labelKey)}
+                  </option>
+                ))}
+              </select>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={wfTemplatesLoading}
+                onClick={() => void loadWorkflowTemplates(wfTemplatesQuery, wfTemplatesCat)}
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${wfTemplatesLoading ? "animate-spin" : ""}`} />
+                <span>{t("v2RefreshBtn")}</span>
+              </Button>
+            </div>
+
+            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-5 text-xs">
+              {wfTemplatesError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800"
+                >
+                  {wfTemplatesError}
+                </div>
+              )}
+              {wfTemplates.length === 0 ? (
+                <EmptyHint>{t("wfTemplatesEmpty")}</EmptyHint>
+              ) : (
+                <div className="grid gap-3 md:grid-cols-2">
+                  {wfTemplates.map((tpl) => {
+                    const isBusy = instantiatingTemplateId === tpl.template_id;
+                    return (
+                      <div
+                        key={tpl.template_id}
+                        data-testid={`wf-template-card-${tpl.template_id}`}
+                        className="flex flex-col justify-between gap-2.5 rounded-xl border border-ink-200 bg-white p-3.5"
+                      >
+                        <div className="space-y-1.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <span className="font-semibold text-ink-900">{tpl.name}</span>
+                            <div className="flex shrink-0 items-center gap-1">
+                              <Badge tone="accent">{tpl.primary_category}</Badge>
+                              {tpl.version && <Badge tone="neutral">{`v${tpl.version}`}</Badge>}
+                            </div>
+                          </div>
+                          {tpl.description && (
+                            <p className="line-clamp-2 text-[11px] text-ink-600">
+                              {tpl.description}
+                            </p>
+                          )}
+                          {Array.isArray(tpl.tags) && tpl.tags.length > 0 && (
+                            <div className="flex flex-wrap gap-1">
+                              {tpl.tags.slice(0, 5).map((tag) => (
+                                <span
+                                  key={tag}
+                                  className="rounded bg-ink-100 px-1.5 py-0.5 font-mono text-[10px] text-ink-600"
+                                >
+                                  {tag}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        <Button
+                          size="sm"
+                          data-testid={`wf-template-use-btn-${tpl.template_id}`}
+                          disabled={isBusy}
+                          onClick={() => void handleInstantiateWorkflowTemplate(tpl)}
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          <span>
+                            {isBusy
+                              ? t("wfTemplatesInstantiatingBtn")
+                              : t("wfTemplatesInstantiateBtn")}
+                          </span>
+                        </Button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
         </div>

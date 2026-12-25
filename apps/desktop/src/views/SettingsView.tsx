@@ -360,6 +360,7 @@ export default function SettingsView({
   const [backups, setBackups] = useState<BackupRecordDto[]>([]);
 
   // Cloudflare Tunnel state
+  const [cfAccountId, setCfAccountId] = useState("");
   const [cfZone, setCfZone] = useState("dev-tunnel.example.com");
   const [cfTunnelName, setCfTunnelName] = useState("wpmmcc-edge");
   const [cfToken, setCfToken] = useState("");
@@ -370,10 +371,21 @@ export default function SettingsView({
   const [routes, setRoutes] = useState<TunnelRouteDto[]>([]);
 
   // Git Hosting Auth state
+  const [savedGitPlatforms, setSavedGitPlatforms] = useState<
+    Array<{ platform: string; base_url: string; username: string; token_configured?: boolean }>
+  >([]);
   const [gitPlatform, setGitPlatform] = useState("github");
   const [gitBaseUrl, setGitBaseUrl] = useState("https://api.github.com");
   const [gitUsername, setGitUsername] = useState("");
   const [gitToken, setGitToken] = useState("");
+  const gitPlatformRef = useRef(gitPlatform);
+  gitPlatformRef.current = gitPlatform;
+
+  // Per-BackupPlan test connection results
+  const [planTestById, setPlanTestById] = useState<
+    Record<string, { ok: boolean; detail: string; ms: number }>
+  >({});
+  const [testingPlanId, setTestingPlanId] = useState<string | null>(null);
 
   // Phase 2A: Deploy Failure Auto-Handoff & Personal Vault state
   const [autoHandoffDeployFailure, setAutoHandoffDeployFailure] = useState(false);
@@ -567,8 +579,13 @@ export default function SettingsView({
       const d = iRes.data as {
         oss?: { provider: string; endpoint: string; bucket: string; access_key_id: string };
         r2?: { account_id: string; endpoint: string; bucket: string; access_key_id: string };
-        cf_tunnel?: { zone_domain: string; tunnel_name: string };
-        git_platforms?: Array<{ platform: string; base_url: string; username: string }>;
+        cf_tunnel?: { account_id?: string; zone_domain: string; tunnel_name: string };
+        git_platforms?: Array<{
+          platform: string;
+          base_url: string;
+          username: string;
+          token_configured?: boolean;
+        }>;
         auto_handoff_deploy_failure?: boolean;
         default_handoff_agent_id?: string | null;
       };
@@ -585,13 +602,17 @@ export default function SettingsView({
         setR2Ak(d.r2.access_key_id || "");
       }
       if (d.cf_tunnel) {
+        if (typeof d.cf_tunnel.account_id === "string") setCfAccountId(d.cf_tunnel.account_id);
         if (d.cf_tunnel.zone_domain) setCfZone(d.cf_tunnel.zone_domain);
         if (d.cf_tunnel.tunnel_name) setCfTunnelName(d.cf_tunnel.tunnel_name);
       }
-      if (d.git_platforms && d.git_platforms.length > 0) {
-        const gh = d.git_platforms.find((g) => g.platform === gitPlatform) ?? d.git_platforms[0];
-        if (gh.base_url) setGitBaseUrl(gh.base_url);
-        if (gh.username) setGitUsername(gh.username);
+      if (d.git_platforms) {
+        setSavedGitPlatforms(d.git_platforms);
+        const exact = d.git_platforms.find((g) => g.platform === gitPlatformRef.current);
+        if (exact) {
+          if (exact.base_url) setGitBaseUrl(exact.base_url);
+          setGitUsername(exact.username || "");
+        }
       }
       setAutoHandoffDeployFailure(Boolean(d.auto_handoff_deploy_failure));
       if (typeof d.default_handoff_agent_id === "string" && d.default_handoff_agent_id.trim()) {
@@ -697,7 +718,7 @@ export default function SettingsView({
       }
     }
     setRemoteHosts(hosts);
-  }, [gitPlatform, externalWorkspace]);
+  }, [externalWorkspace]);
 
   useEffect(() => {
     void loadIntegrations();
@@ -917,6 +938,7 @@ export default function SettingsView({
         params: {
           input: {
             cf_tunnel_enabled: true,
+            cf_tunnel_account_id: cfAccountId.trim(),
             cf_tunnel_zone_domain: cfZone,
             cf_tunnel_name: cfTunnelName,
             cf_tunnel_token: cfToken || null,
@@ -1021,6 +1043,48 @@ export default function SettingsView({
       }
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleTestBackupPlan = async (planId: string) => {
+    setTestingPlanId(planId);
+    setNotice(null);
+    try {
+      const res = await dispatch(null, {
+        command: "backup_plan_test",
+        params: { plan_id: planId },
+      });
+      if (res.ok && res.data && typeof res.data === "object") {
+        const d = res.data as {
+          ok?: boolean;
+          latency_ms?: number;
+          detail?: string;
+          message?: string;
+        };
+        const ok = d.ok !== false;
+        const ms = Number(d.latency_ms ?? 0);
+        const detail = d.detail || d.message || (ok ? "OK" : "FAIL");
+        setPlanTestById((prev) => ({ ...prev, [planId]: { ok, detail, ms } }));
+        setNotice(
+          ok ? t("backupPlanTestOkMsg", { ms, detail }) : t("backupPlanTestFailMsg", { detail })
+        );
+      } else {
+        const detail = res.error?.message ?? t("v2OpFailed");
+        setPlanTestById((prev) => ({ ...prev, [planId]: { ok: false, detail, ms: 0 } }));
+        setNotice(t("backupPlanTestFailMsg", { detail }));
+      }
+    } finally {
+      setTestingPlanId(null);
+    }
+  };
+
+  const openIntegrationsCenter = (subTab: "storage" | "tunnels" | "git") => {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("wpmmcc:navigate-global", {
+          detail: { view: "integrations", subTab },
+        })
+      );
     }
   };
 
@@ -1996,6 +2060,19 @@ export default function SettingsView({
       {/* Tier 2 Sub: Vault, Encrypted Backup Plans, OSS/R2, & Updater (NO repeated Simulation Mode!) */}
       {showBackupContent && (
         <>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-2.5 text-xs text-indigo-950">
+            <span>{t("settingsOpenIntegrationsBannerDesc")}</span>
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="settings-open-integrations-btn"
+              onClick={() => openIntegrationsCenter("storage")}
+            >
+              <Cloud className="h-3.5 w-3.5" />
+              <span>{t("settingsOpenIntegrationsHubBtn")}</span>
+            </Button>
+          </div>
+
           {renderVaultPanel()}
 
           <WorkspaceSafetyTab
@@ -2258,23 +2335,59 @@ export default function SettingsView({
                       <div className="font-mono text-[11px] text-ink-500">
                         {`${p.scope} · ${p.endpoint} / ${p.bucket_or_root || "-"} · retention=${p.retention_count}${p.schedule_cron ? ` · cron=${p.schedule_cron}` : ""}`}
                       </div>
+                      {planTestById[p.plan_id] && (
+                        <div
+                          data-testid={`backup-plan-test-result-${p.plan_id}`}
+                          className={`text-[11px] ${
+                            planTestById[p.plan_id].ok ? "text-emerald-700" : "text-rose-700"
+                          }`}
+                        >
+                          {`${planTestById[p.plan_id].ok ? "OK" : "FAIL"} (${planTestById[p.plan_id].ms} ms) — ${planTestById[p.plan_id].detail}`}
+                        </div>
+                      )}
                     </div>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      data-testid={`backup-plan-run-${p.plan_id}`}
-                      disabled={busy}
-                      onClick={() => void handleRunBackupPlan(p)}
-                    >
-                      <Play className="h-3.5 w-3.5" />
-                      <span>{t("backupPlanRunBtn")}</span>
-                    </Button>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        data-testid={`backup-plan-test-${p.plan_id}`}
+                        disabled={busy || testingPlanId === p.plan_id}
+                        onClick={() => void handleTestBackupPlan(p.plan_id)}
+                      >
+                        <Activity
+                          className={`h-3.5 w-3.5 ${testingPlanId === p.plan_id ? "animate-pulse" : ""}`}
+                        />
+                        <span>
+                          {testingPlanId === p.plan_id
+                            ? t("backupPlanTestingBtn")
+                            : t("backupPlanTestBtn")}
+                        </span>
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        data-testid={`backup-plan-run-${p.plan_id}`}
+                        disabled={busy}
+                        onClick={() => void handleRunBackupPlan(p)}
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                        <span>{t("backupPlanRunBtn")}</span>
+                      </Button>
+                    </div>
                   </div>
                 ))
               )}
             </div>
           </Panel>
 
+          <details
+            data-testid="settings-legacy-oss-details"
+            className="rounded-xl border border-ink-200 bg-ink-50/60 px-3 py-2 text-xs text-ink-700"
+          >
+            <summary className="cursor-pointer font-semibold select-none">
+              {t("settingsLegacyCollapsedTitle")} — {t("v2OssR2PanelTitle")}
+            </summary>
+            <div className="mt-3">
           <Panel>
             <PanelHeader
               title={t("v2OssR2PanelTitle")}
@@ -2380,6 +2493,8 @@ export default function SettingsView({
               </div>
             </div>
           </Panel>
+            </div>
+          </details>
 
           <Panel>
             <PanelHeader
@@ -2493,6 +2608,19 @@ export default function SettingsView({
       {/* Tier 3 Sub: Tunnel & Loopback Caddy (NO repeated Simulation Mode!) */}
       {showTunnelContent && (
         <>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-2.5 text-xs text-indigo-950">
+            <span>{t("settingsOpenIntegrationsBannerDesc")}</span>
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="settings-open-integrations-btn"
+              onClick={() => openIntegrationsCenter("tunnels")}
+            >
+              <Globe className="h-3.5 w-3.5" />
+              <span>{t("settingsOpenIntegrationsHubBtn")}</span>
+            </Button>
+          </div>
+
           <Panel data-testid="settings-tunnel-2d-panel">
             <PanelHeader
               title={t("tunnelTitle")}
@@ -2635,18 +2763,49 @@ export default function SettingsView({
             </div>
           </Panel>
 
+          <details
+            data-testid="settings-legacy-cf-details"
+            open
+            className="rounded-xl border border-ink-200 bg-ink-50/60 px-3 py-2 text-xs text-ink-700"
+          >
+            <summary className="cursor-pointer font-semibold select-none">
+              {t("v2TunnelPanelTitle")} ({t("settingsLegacyCollapsedTitle")})
+            </summary>
+            <div className="mt-3">
           <Panel>
             <PanelHeader
               title={t("v2TunnelPanelTitle")}
               desc={t("v2TunnelPanelDesc")}
               action={
-                <Button size="sm" disabled={busy} onClick={() => void handleSaveTunnelAndBind()}>
-                  <Globe className="h-3.5 w-3.5" />
-                  <span>{t("v2BindTunnelDomainBtn")}</span>
-                </Button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="settings-cf-verify-btn"
+                    disabled={busy}
+                    onClick={() => void handleVerifyIntegrations("cf_tunnel")}
+                  >
+                    <Activity className="h-3.5 w-3.5" />
+                    <span>{t("settingsCfVerifyBtn")}</span>
+                  </Button>
+                  <Button size="sm" disabled={busy} onClick={() => void handleSaveTunnelAndBind()}>
+                    <Globe className="h-3.5 w-3.5" />
+                    <span>{t("v2BindTunnelDomainBtn")}</span>
+                  </Button>
+                </div>
               }
             />
             <div className="grid gap-3 px-4 py-4 md:grid-cols-3">
+              <Field label={t("settingsCfAccountIdLabel")}>
+                <input
+                  type="text"
+                  data-testid="settings-cf-account-id-input"
+                  value={cfAccountId}
+                  onChange={(e) => setCfAccountId(e.target.value)}
+                  placeholder="0123456789abcdef0123456789abcdef"
+                  className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
+                />
+              </Field>
               <Field label={t("v2TunnelZoneLabel")}>
                 <input
                   type="text"
@@ -2736,21 +2895,48 @@ export default function SettingsView({
               ))}
             </div>
           </Panel>
+            </div>
+          </details>
         </>
       )}
 
       {/* Tier 3 Sub: Git Hosting Auth & Self-Hosted Org Gitea (NO repeated Simulation Mode!) */}
       {showGitContent && (
         <>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-2.5 text-xs text-indigo-950">
+            <span>{t("settingsOpenIntegrationsBannerDesc")}</span>
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="settings-open-integrations-btn"
+              onClick={() => openIntegrationsCenter("git")}
+            >
+              <GitBranch className="h-3.5 w-3.5" />
+              <span>{t("settingsOpenIntegrationsHubBtn")}</span>
+            </Button>
+          </div>
+
           <Panel>
             <PanelHeader
               title={t("gitPersonalBindTitle")}
               desc={t("v2GitAuthPanelDesc")}
               action={
-                <Button size="sm" disabled={busy} onClick={() => void handleSaveGitAuth()}>
-                  <Save className="h-3.5 w-3.5" />
-                  <span>{t("v2SaveConfigBtn")}</span>
-                </Button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    data-testid="settings-git-verify-btn"
+                    disabled={busy}
+                    onClick={() => void handleVerifyIntegrations("git")}
+                  >
+                    <Activity className="h-3.5 w-3.5" />
+                    <span>{t("gitTestConnBtn")}</span>
+                  </Button>
+                  <Button size="sm" disabled={busy} onClick={() => void handleSaveGitAuth()}>
+                    <Save className="h-3.5 w-3.5" />
+                    <span>{t("v2SaveConfigBtn")}</span>
+                  </Button>
+                </div>
               }
             />
             <div className="grid gap-3 px-4 py-4 md:grid-cols-2">
@@ -2761,8 +2947,15 @@ export default function SettingsView({
                   onChange={(e) => {
                     const next = e.target.value;
                     setGitPlatform(next);
-                    if (GIT_DEFAULT_BASE_URLS[next]) {
-                      setGitBaseUrl(GIT_DEFAULT_BASE_URLS[next]);
+                    const saved = savedGitPlatforms.find((g) => g.platform === next);
+                    if (saved) {
+                      setGitBaseUrl(saved.base_url || GIT_DEFAULT_BASE_URLS[next] || "");
+                      setGitUsername(saved.username || "");
+                    } else {
+                      if (GIT_DEFAULT_BASE_URLS[next]) {
+                        setGitBaseUrl(GIT_DEFAULT_BASE_URLS[next]);
+                      }
+                      setGitUsername("");
                     }
                   }}
                   className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-xs"

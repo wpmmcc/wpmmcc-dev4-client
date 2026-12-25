@@ -434,6 +434,7 @@ pub struct OwnerHandle {
     task: Option<JoinHandle<()>>,
     sweep_task: Option<JoinHandle<()>>,
     policy_task: Option<JoinHandle<()>>,
+    backup_cron_task: Option<JoinHandle<()>>,
     watchers: Arc<Mutex<HashMap<PathBuf, ProjectWatcher>>>,
 }
 
@@ -449,6 +450,9 @@ impl OwnerHandle {
     /// Gracefully stop HTTP listener, watchers, lease sweeper, managed services, preview proxies, `daemon.json`, and `owner.lock`.
     pub async fn shutdown(&mut self) {
         if let Some(task) = self.policy_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.backup_cron_task.take() {
             task.abort();
         }
         if let Ok(mut map) = self.watchers.lock() {
@@ -481,6 +485,9 @@ impl OwnerHandle {
         if let Some(task) = self.policy_task.take() {
             task.abort();
         }
+        if let Some(task) = self.backup_cron_task.take() {
+            task.abort();
+        }
         if let Some(sweep) = self.sweep_task.take() {
             sweep.abort();
         }
@@ -501,6 +508,9 @@ impl OwnerHandle {
 impl Drop for OwnerHandle {
     fn drop(&mut self) {
         if let Some(task) = self.policy_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.backup_cron_task.take() {
             task.abort();
         }
         if let Ok(mut map) = self.watchers.lock() {
@@ -616,6 +626,29 @@ impl OwnerServer {
                 }
             }))
         };
+        let backup_cron_task = if safe_mode || bus.has_storage_init_error() {
+            None
+        } else {
+            let backup_bus = bus.clone();
+            let mut stop = shutdown_tx.subscribe();
+            Some(tokio::spawn(async move {
+                let first_tick = tokio::time::Instant::now() + Duration::from_secs(60);
+                let mut ticker = tokio::time::interval_at(first_tick, Duration::from_secs(60));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        changed = stop.changed() => {
+                            if changed.is_err() || *stop.borrow() {
+                                break;
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            let _ = backup_bus.run_due_scheduled_backups(Utc::now()).await;
+                        }
+                    }
+                }
+            }))
+        };
         let mut sweep_shutdown_rx = shutdown_tx.subscribe();
         let sweep_bus = bus.clone();
         let sweep_task = tokio::spawn(async move {
@@ -672,6 +705,7 @@ impl OwnerServer {
             task: Some(task),
             sweep_task: Some(sweep_task),
             policy_task,
+            backup_cron_task,
             watchers,
         })
     }
