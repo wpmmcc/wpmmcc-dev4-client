@@ -3562,6 +3562,76 @@ fn encode_url_path_segment(raw: &str) -> String {
     out
 }
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod win32_stdio_guard {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    use std::sync::{Mutex, MutexGuard};
+
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    static STDIO_SPAWN_MUTEX: Mutex<()> = Mutex::new(());
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetHandleInformation(h_object: RawHandle, lpdw_flags: *mut u32) -> i32;
+        fn SetHandleInformation(h_object: RawHandle, dw_mask: u32, dw_flags: u32) -> i32;
+    }
+
+    pub(super) struct NonInheritableStdHandlesGuard {
+        restores: Vec<RawHandle>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl NonInheritableStdHandlesGuard {
+        /// Temporarily clears `HANDLE_FLAG_INHERIT` on the current process's stdin/stdout/stderr
+        /// handles while `Command::spawn()` invokes `CreateProcessW(..., bInheritHandles = TRUE, ...)`,
+        /// preventing the detached `__owner` daemon from inheriting parent capture pipes.
+        pub(super) fn acquire() -> Self {
+            let lock = STDIO_SPAWN_MUTEX
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let candidates = [
+                std::io::stdin().as_raw_handle(),
+                std::io::stdout().as_raw_handle(),
+                std::io::stderr().as_raw_handle(),
+            ];
+            let mut restores = Vec::with_capacity(3);
+            for raw in candidates {
+                if raw.is_null() || raw.addr() == usize::MAX || restores.contains(&raw) {
+                    continue;
+                }
+                let mut flags: u32 = 0;
+                // SAFETY: `raw` is a non-null, non-INVALID_HANDLE_VALUE standard handle queried
+                // under `STDIO_SPAWN_MUTEX`; Win32 handle info calls return 0 harmlessly on
+                // pseudohandles or non-kernel handles.
+                let ok = unsafe { GetHandleInformation(raw, &mut flags) };
+                if ok != 0 && (flags & HANDLE_FLAG_INHERIT) != 0 {
+                    let set_ok = unsafe { SetHandleInformation(raw, HANDLE_FLAG_INHERIT, 0) };
+                    if set_ok != 0 {
+                        restores.push(raw);
+                    }
+                }
+            }
+            Self {
+                restores,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for NonInheritableStdHandlesGuard {
+        fn drop(&mut self) {
+            for &raw in &self.restores {
+                // SAFETY: Restores `HANDLE_FLAG_INHERIT` on handles stripped in `acquire()`
+                // before `_lock` drops.
+                unsafe {
+                    let _ = SetHandleInformation(raw, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+                }
+            }
+        }
+    }
+}
+
 fn spawn_detached_owner(
     profile: &ProfileConfig,
     cli_bin: &Path,
@@ -3606,7 +3676,12 @@ fn spawn_detached_owner(
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
     }
 
-    let mut child = cmd.spawn().map_err(|e| {
+    let mut child = {
+        #[cfg(windows)]
+        let _stdio_guard = win32_stdio_guard::NonInheritableStdHandlesGuard::acquire();
+        cmd.spawn()
+    }
+    .map_err(|e| {
         owner_unavailable(&format!(
             "无法启动 runtime owner `{}`: {e}",
             cli_bin.display()
@@ -5129,5 +5204,12 @@ compose_file = "docker-compose.yml"
             .expect("owner wait_for_shutdown must complete after authorized GUI shutdown")
             .unwrap();
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_non_inheritable_std_handles_guard_acquires_and_restores_cleanly() {
+        let guard = win32_stdio_guard::NonInheritableStdHandlesGuard::acquire();
+        drop(guard);
     }
 }

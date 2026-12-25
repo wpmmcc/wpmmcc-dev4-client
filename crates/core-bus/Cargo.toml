@@ -7,8 +7,8 @@ authors.workspace = true
 license.workspace = true
 description = "Unified CommandBus, L0-L3 security middleware, profile isolation, and Phase 1 engine orchestration"
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "deny"
 
 [features]
 default = []
