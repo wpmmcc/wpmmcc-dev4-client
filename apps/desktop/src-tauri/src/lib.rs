@@ -5832,12 +5832,35 @@ mod tests {
             req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
         }
         req.push_str("\r\n");
-        stream.write_all(req.as_bytes()).await.unwrap();
-        if !body_bytes.is_empty() {
-            stream.write_all(body_bytes).await.unwrap();
+        let mut payload = req.into_bytes();
+        payload.extend_from_slice(body_bytes);
+        if let Err(err) = stream.write_all(&payload).await
+            && !matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            )
+        {
+            panic!("raw_http_request write failed: {err}");
         }
         let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).await.unwrap();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stream.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                // RFC 9112 §9.6: early HTTP rejections (e.g., 401 before draining a POST body)
+                // cause BSD/macOS sockets to send a trailing TCP RST after the response bytes.
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) && !buf.is_empty() =>
+                {
+                    break;
+                }
+                Err(err) => panic!("raw_http_request read failed: {err}"),
+            }
+        }
         let text = String::from_utf8_lossy(&buf).into_owned();
         let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
         let status = head
