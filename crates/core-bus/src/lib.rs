@@ -12036,8 +12036,19 @@ impl CommandBus {
                             (Some(url), Some(tok)) => {
                                 let endpoint =
                                     format!("{}/v1/channel/templates", url.trim_end_matches('/'));
-                                let client = reqwest::Client::builder()
-                                    .timeout(Duration::from_secs(5))
+                                let lower_ep = endpoint.to_ascii_lowercase();
+                                let is_loopback = lower_ep.starts_with("http://127.0.0.1")
+                                    || lower_ep.starts_with("https://127.0.0.1")
+                                    || lower_ep.starts_with("http://localhost")
+                                    || lower_ep.starts_with("https://localhost")
+                                    || lower_ep.starts_with("http://[::1]")
+                                    || lower_ep.starts_with("https://[::1]");
+                                let mut client_builder =
+                                    reqwest::Client::builder().timeout(Duration::from_secs(25));
+                                if is_loopback {
+                                    client_builder = client_builder.no_proxy();
+                                }
+                                let client = client_builder
                                     .build()
                                     .unwrap_or_else(|_| reqwest::Client::new());
                                 match client
@@ -14061,7 +14072,7 @@ impl CommandBus {
             query_params.push(("cursor", c.to_string()));
         }
 
-        let client = build_http_client(15)?;
+        let client = build_http_client(30)?;
         let mut req = client.get(&url);
         if !query_params.is_empty() {
             req = req.query(&query_params);

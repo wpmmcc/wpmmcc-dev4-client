@@ -1420,8 +1420,18 @@ impl CommandBus {
         let base = crate::validate_cloud_api_url(&raw_base, allow_custom)?;
         let cache_dir = self.industry_solutions_cache_dir()?;
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
+        let lower_base = base.to_ascii_lowercase();
+        let is_loopback = lower_base.starts_with("http://127.0.0.1")
+            || lower_base.starts_with("https://127.0.0.1")
+            || lower_base.starts_with("http://localhost")
+            || lower_base.starts_with("https://localhost")
+            || lower_base.starts_with("http://[::1]")
+            || lower_base.starts_with("https://[::1]");
+        let mut client_builder = reqwest::Client::builder().timeout(Duration::from_secs(60));
+        if is_loopback {
+            client_builder = client_builder.no_proxy();
+        }
+        let client = client_builder
             .build()
             .map_err(|e| io_err(format!("构建 HTTP 客户端失败: {e}")))?;
 

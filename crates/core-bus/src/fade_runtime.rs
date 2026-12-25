@@ -6019,8 +6019,19 @@ impl CommandBus {
                     ) {
                         (Some(url), Some(tok)) => {
                             let req_url = format!("{}/v1/channel/templates", url.trim_end_matches('/'));
-                            match reqwest::Client::builder()
-                                .timeout(Duration::from_secs(8))
+                            let lower_req = req_url.to_ascii_lowercase();
+                            let is_loopback = lower_req.starts_with("http://127.0.0.1")
+                                || lower_req.starts_with("https://127.0.0.1")
+                                || lower_req.starts_with("http://localhost")
+                                || lower_req.starts_with("https://localhost")
+                                || lower_req.starts_with("http://[::1]")
+                                || lower_req.starts_with("https://[::1]");
+                            let mut client_builder =
+                                reqwest::Client::builder().timeout(Duration::from_secs(25));
+                            if is_loopback {
+                                client_builder = client_builder.no_proxy();
+                            }
+                            match client_builder
                                 .build()
                                 .unwrap_or_else(|_| reqwest::Client::new())
                                 .get(&req_url)
@@ -6239,7 +6250,7 @@ impl CommandBus {
                     .get(&ws.workspace_id)
                     .cloned()
                     .ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "未登录频道会话", ""))?;
-                let client = Self::build_org_http_client(&url, 15)?;
+                let client = Self::build_org_http_client(&url, 30)?;
 
                 match action.trim() {
                     "create" | "update_version" => {
@@ -7143,7 +7154,7 @@ impl CommandBus {
 
     async fn probe_org_server_info(&self, org_server_url: &str) -> Result<Value, CommandError> {
         let base = Self::normalize_org_server_url(org_server_url)?;
-        let client = Self::build_org_http_client(&base, 6)?;
+        let client = Self::build_org_http_client(&base, 25)?;
         let resp = client
             .get(format!("{base}/v1/channel/info"))
             .send()
@@ -7244,7 +7255,7 @@ impl CommandBus {
         request_offline_lease: Option<bool>,
     ) -> Result<Value, CommandError> {
         let base = Self::normalize_org_server_url(org_server_url)?;
-        let client = Self::build_org_http_client(&base, 6)?;
+        let client = Self::build_org_http_client(&base, 25)?;
 
         let login_resp = client
             .post(format!("{base}/v1/channel/auth/login"))
@@ -8624,7 +8635,7 @@ impl CommandBus {
             .ok_or_else(|| fade_err(ErrorCode::AuthScopeViolation, "未登录频道会话", ""))?;
 
         // Fetch template metadata to check approval & defaults
-        let client = Self::build_org_http_client(&org_url, 15)?;
+        let client = Self::build_org_http_client(&org_url, 30)?;
         let mut tpl_name = req.template_id.trim().to_string();
         let mut tpl_ver = "1.0.0".to_string();
         let mut tpl_kind = "app_template".to_string();

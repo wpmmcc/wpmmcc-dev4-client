@@ -260,7 +260,7 @@ mod r15_lifecycle {
 
     fn build_upstream_http_client() -> Result<reqwest::Client, CommandError> {
         reqwest::Client::builder()
-            .timeout(Duration::from_secs(12))
+            .timeout(Duration::from_secs(30))
             .no_proxy()
             .user_agent("wpmmcc-dev/2.0")
             .build()

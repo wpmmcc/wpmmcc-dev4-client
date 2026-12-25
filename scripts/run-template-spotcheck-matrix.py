@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import gzip
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -34,6 +35,7 @@ import secrets
 import shutil
 import signal
 import socket
+import socketserver
 import ssl
 import subprocess
 import sys
@@ -186,6 +188,19 @@ def _is_ip_literal(host: str) -> bool:
         return False
 
 
+class _FastLoopbackHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer without socket.getfqdn() reverse-DNS stalls (e.g. macos-x64)."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
+
+
 class TlsLoopbackProxy:
     """Stdlib local TLS-terminating HTTP loopback proxy with 3x retry & zero raw logging."""
 
@@ -225,19 +240,19 @@ class TlsLoopbackProxy:
         self.timeout = timeout
         self.ssl_ctx: ssl.SSLContext | None = None
         if self.scheme == "https":
+            # Load system default public CAs first so public domains (e.g. *.trycloudflare.com)
+            # verify cleanly even when a lab CA PEM is also provided.
+            ctx = ssl.create_default_context()
             if ca_pem:
-                ctx = ssl.create_default_context(cadata=ca_pem)
-                # Pin verification to the supplied lab CA; tolerate IP certs lacking SAN.
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_REQUIRED
-            else:
-                ctx = ssl.create_default_context()
-                if _is_ip_literal(self.host):
+                ctx.load_verify_locations(cadata=ca_pem)
+                if _is_ip_literal(self.host) or not self.host.endswith(".trycloudflare.com"):
                     ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_REQUIRED
+            elif _is_ip_literal(self.host):
+                ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_REQUIRED
             self.ssl_ctx = ctx
 
-        self._server: ThreadingHTTPServer | None = None
+        self._server: _FastLoopbackHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.local_port: int = 0
         self.local_url: str = ""
@@ -305,9 +320,11 @@ class TlsLoopbackProxy:
 
                 out_headers: dict[str, str] = {"Host": up_netloc}
                 for k, v in self.headers.items():
-                    if k.lower() in proxy._HOP_BY_HOP:
+                    kl = k.lower()
+                    if kl in proxy._HOP_BY_HOP or kl == "accept-encoding":
                         continue
                     out_headers[k] = v
+                out_headers["Accept-Encoding"] = "gzip"
                 out_headers.setdefault("Connection", "close")
                 if req_body is not None:
                     out_headers["Content-Length"] = str(len(req_body))
@@ -371,13 +388,28 @@ class TlsLoopbackProxy:
                             "error": f"Upstream {proxy.alias} transport error after 3 attempts: {type(last_exc).__name__}",
                         }
                     ).encode("utf-8")
-                    self.send_response(502, "Bad Gateway")
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(err_payload)))
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    self.wfile.write(err_payload)
+                    try:
+                        self.send_response(502, "Bad Gateway")
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_payload)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.write(err_payload)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        pass
                     return
+
+                # Transparently decompress gzip upstream responses (e.g. 526 KB vs 4.27 MB catalog snapshot).
+                was_gzipped = False
+                for hk, hv in resp_headers:
+                    if hk.lower() == "content-encoding" and "gzip" in hv.lower():
+                        was_gzipped = True
+                        break
+                if was_gzipped and resp_body:
+                    try:
+                        resp_body = gzip.decompress(resp_body)
+                    except OSError:
+                        was_gzipped = False
 
                 # Rewrite absolute upstream origin / presigned S3 download_url references
                 # back through our verified TLS loopback proxy while pinning exact upstream Host.
@@ -407,23 +439,28 @@ class TlsLoopbackProxy:
                             proxy.local_url.encode("utf-8"),
                         )
 
-                self.send_response(resp_status, resp_reason)
-                for hk, hv in resp_headers:
-                    hkl = hk.lower()
-                    if hkl in proxy._HOP_BY_HOP:
-                        continue
-                    if hkl == "location":
-                        rewritten_loc = proxy._register_presigned_url(hv)
-                        if rewritten_loc is not None:
-                            hv = rewritten_loc
-                        elif hv.startswith(proxy.remote_origin):
-                            hv = proxy.local_url + hv[len(proxy.remote_origin) :]
-                    self.send_header(hk, hv)
-                self.send_header("Content-Length", str(len(resp_body)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                if self.command != "HEAD" and resp_body:
-                    self.wfile.write(resp_body)
+                try:
+                    self.send_response(resp_status, resp_reason)
+                    for hk, hv in resp_headers:
+                        hkl = hk.lower()
+                        if hkl in proxy._HOP_BY_HOP:
+                            continue
+                        if was_gzipped and hkl == "content-encoding":
+                            continue
+                        if hkl == "location":
+                            rewritten_loc = proxy._register_presigned_url(hv)
+                            if rewritten_loc is not None:
+                                hv = rewritten_loc
+                            elif hv.startswith(proxy.remote_origin):
+                                hv = proxy.local_url + hv[len(proxy.remote_origin) :]
+                        self.send_header(hk, hv)
+                    self.send_header("Content-Length", str(len(resp_body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    if self.command != "HEAD" and resp_body:
+                        self.wfile.write(resp_body)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
 
             def do_GET(self) -> None:
                 self._forward()
@@ -446,8 +483,7 @@ class TlsLoopbackProxy:
             def do_OPTIONS(self) -> None:
                 self._forward()
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
-        self._server.daemon_threads = True
+        self._server = _FastLoopbackHTTPServer(("127.0.0.1", 0), ProxyHandler)
         self.local_port = self._server.server_address[1]
         self.local_url = f"http://127.0.0.1:{self.local_port}"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
@@ -513,8 +549,7 @@ class LocalMockConnectorServer:
                 self.end_headers()
                 self.wfile.write(body)
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), MockHandler)
-        self._server.daemon_threads = True
+        self._server = _FastLoopbackHTTPServer(("127.0.0.1", 0), MockHandler)
         port = self._server.server_address[1]
         self.base_url = f"http://127.0.0.1:{port}"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)

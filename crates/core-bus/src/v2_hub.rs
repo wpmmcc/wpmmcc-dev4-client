@@ -2384,7 +2384,7 @@ impl CommandBus {
         api_base_url: Option<&str>,
         force: bool,
     ) -> Result<CachedOfficialCatalog, CommandError> {
-        self.sync_official_curated_catalog_with_timeout(api_base_url, force, Duration::from_secs(20))
+        self.sync_official_curated_catalog_with_timeout(api_base_url, force, Duration::from_secs(60))
             .await
     }
 
@@ -2409,9 +2409,19 @@ impl CommandBus {
             std::env::var("WPMMCC_REGISTRY_SYNC_ALLOW_CUSTOM").ok().as_deref() == Some("1");
         let base = crate::validate_cloud_api_url(&raw_base, allow_custom)?;
         let snapshot_url = format!("{}/v1/meta/catalog/snapshot", base.trim_end_matches('/'));
+        let lower_snap = snapshot_url.to_ascii_lowercase();
+        let is_loopback = lower_snap.starts_with("http://127.0.0.1")
+            || lower_snap.starts_with("https://127.0.0.1")
+            || lower_snap.starts_with("http://localhost")
+            || lower_snap.starts_with("https://localhost")
+            || lower_snap.starts_with("http://[::1]")
+            || lower_snap.starts_with("https://[::1]");
 
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
+        let mut client_builder = reqwest::Client::builder().timeout(timeout);
+        if is_loopback {
+            client_builder = client_builder.no_proxy();
+        }
+        let client = client_builder
             .build()
             .map_err(|e| io_err(format!("构建 HTTP 客户端失败: {e}")))?;
         let resp = client
