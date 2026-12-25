@@ -26,13 +26,10 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - run: pnpm build
-      - name: Install Linux desktop headers
+      - name: Install Linux lightweight build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev librsvg2-dev patchelf pkg-config libdbus-1-dev zstd xvfb xauth
-          sudo apt-get install -y --no-install-recommends libayatana-appindicator3-dev || \
-            sudo apt-get install -y --no-install-recommends libappindicator3-dev
+          sudo apt-get install -y --no-install-recommends pkg-config libdbus-1-dev zstd
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -54,7 +51,7 @@ jobs:
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
           - label: macos-arm64
-            os: macos-15
+            os: macos-14
             target: aarch64-apple-darwin
           - label: macos-x64
             os: macos-15-intel

@@ -1372,6 +1372,7 @@ fn build_windows_service_launcher_with_env(
 }
 
 #[cfg(any(windows, test))]
+#[allow(dead_code)]
 fn build_windows_service_launcher(
     logs_dir: &Path,
     service_id: &str,

@@ -154,6 +154,7 @@ fn attach_panel_auth(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_panel_request_inner(
     kind: PanelKind,
     client: &Client,

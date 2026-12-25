@@ -1,7 +1,9 @@
 //! Phase 3 App (`flutter`, `gradle-android`) and Hardware (`platformio`, `arduino-cli`)
 //! environment providers, plus zero-C cross-platform serial port enumeration and bounded monitor.
 
-use std::fs::{self, File};
+#[cfg(any(unix, test))]
+use std::fs;
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;

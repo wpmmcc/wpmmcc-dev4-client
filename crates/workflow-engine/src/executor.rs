@@ -418,8 +418,7 @@ pub async fn execute_workflow_with_resume(
                 }
             };
 
-            let should_backoff_sleep;
-            match attempt_outcome {
+            let should_backoff_sleep = match attempt_outcome {
                 AttemptOutcome::Cancelled => {
                     last_err = Some(WorkflowEngineError::Cancelled(format!(
                         "node '{}' cancelled during execution",
@@ -456,7 +455,7 @@ pub async fn execute_workflow_with_resume(
                     if !retryable || attempt >= max_attempts {
                         break;
                     }
-                    should_backoff_sleep = true;
+                    true
                 }
                 AttemptOutcome::Completed(Err(_)) => {
                     if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
@@ -476,9 +475,9 @@ pub async fn execute_workflow_with_resume(
                     if attempt >= max_attempts {
                         break;
                     }
-                    should_backoff_sleep = true;
+                    true
                 }
-            }
+            };
 
             if should_backoff_sleep {
                 let backoff = Duration::from_millis(100 * u64::from(attempt));

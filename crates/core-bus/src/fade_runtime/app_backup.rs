@@ -544,6 +544,7 @@ fn extract_backup(archive: PathBuf, staging: PathBuf) -> Result<ExtractedBackup,
         if relative != "manifest.json" && !matches!(top, "config" | "volumes") {
             return Err(corrupt_backup("备份包含未声明的顶层成员"));
         }
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let is_wp_content = relative.starts_with("config/wp-content/");
         let destination = staging.join(&relative);
         let mut parent = staging.clone();

@@ -1500,6 +1500,7 @@ const MAX_DERIVE_ARCHIVE_FILES: usize = 50_000;
 struct ValidatedDeriveArchiveEntry {
     rel_path: PathBuf,
     bytes: Vec<u8>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     mode: u32,
 }
 
