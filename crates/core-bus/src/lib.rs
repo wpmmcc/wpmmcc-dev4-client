@@ -13991,6 +13991,11 @@ impl CommandBus {
         {
             return m.api_base_url.trim().trim_end_matches('/').to_string();
         }
+        if let Ok(env_url) = std::env::var("WPMMCC_OFFICIAL_CLOUD_API_URL")
+            && !env_url.trim().is_empty()
+        {
+            return env_url.trim().trim_end_matches('/').to_string();
+        }
         OFFICIAL_CLOUD_API_BASE_URL.to_string()
     }
 

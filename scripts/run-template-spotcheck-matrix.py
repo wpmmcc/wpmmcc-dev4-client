@@ -241,6 +241,37 @@ class TlsLoopbackProxy:
         self._thread: threading.Thread | None = None
         self.local_port: int = 0
         self.local_url: str = ""
+        # Maps presigned S3 / upstream object paths (e.g. `/wpmmcc-official/...`)
+        # to `(scheme, host, port, exact_host_header)` so AWS SigV4 Host verification
+        # matches `WPMMCC_S3_PUBLIC_BASE_URL` verbatim.
+        self._presigned_hosts: dict[str, tuple[str, str, int, str]] = {}
+        self._presigned_lock = threading.Lock()
+
+    def _register_presigned_url(self, raw_url: str) -> str | None:
+        parsed = urllib.parse.urlsplit(raw_url.strip())
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or not parsed.netloc:
+            return None
+        is_same_origin = (
+            f"{parsed.scheme}://{parsed.netloc}" == self.remote_origin
+            or parsed.hostname == self.host
+        )
+        is_s3_presigned = (
+            parsed.path.startswith("/wpmmcc-official/")
+            or "X-Amz-Signature=" in parsed.query
+            or "X-Amz-Algorithm=" in parsed.query
+        )
+        if not (is_same_origin or is_s3_presigned):
+            return None
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        with self._presigned_lock:
+            self._presigned_hosts[parsed.path] = (
+                parsed.scheme,
+                parsed.hostname,
+                port,
+                parsed.netloc,
+            )
+        rebuilt_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        return f"{self.local_url}{rebuilt_path}"
 
     def start(self) -> str:
         proxy = self
@@ -255,7 +286,24 @@ class TlsLoopbackProxy:
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 req_body = self.rfile.read(length) if length > 0 else None
 
-                out_headers: dict[str, str] = {"Host": proxy.netloc}
+                req_path_only = self.path.split("?", 1)[0]
+                with proxy._presigned_lock:
+                    presigned_target = proxy._presigned_hosts.get(req_path_only)
+
+                if presigned_target is not None:
+                    up_scheme, up_host, up_port, up_netloc = presigned_target
+                    target_path = self.path
+                else:
+                    up_scheme = proxy.scheme
+                    up_host = proxy.host
+                    up_port = proxy.port
+                    up_netloc = proxy.netloc
+                    if req_path_only.startswith("/wpmmcc-official/"):
+                        target_path = self.path
+                    else:
+                        target_path = f"{proxy.base_path}{self.path}" if proxy.base_path else self.path
+
+                out_headers: dict[str, str] = {"Host": up_netloc}
                 for k, v in self.headers.items():
                     if k.lower() in proxy._HOP_BY_HOP:
                         continue
@@ -263,8 +311,6 @@ class TlsLoopbackProxy:
                 out_headers.setdefault("Connection", "close")
                 if req_body is not None:
                     out_headers["Content-Length"] = str(len(req_body))
-
-                target_path = f"{proxy.base_path}{self.path}" if proxy.base_path else self.path
 
                 last_exc: Exception | None = None
                 resp_status = 502
@@ -275,17 +321,18 @@ class TlsLoopbackProxy:
                 for attempt in range(3):
                     conn: http.client.HTTPConnection | None = None
                     try:
-                        if proxy.scheme == "https":
+                        if up_scheme == "https":
+                            ctx = proxy.ssl_ctx or ssl.create_default_context()
                             conn = http.client.HTTPSConnection(
-                                proxy.host,
-                                proxy.port,
+                                up_host,
+                                up_port,
                                 timeout=proxy.timeout,
-                                context=proxy.ssl_ctx,
+                                context=ctx,
                             )
                         else:
                             conn = http.client.HTTPConnection(
-                                proxy.host,
-                                proxy.port,
+                                up_host,
+                                up_port,
                                 timeout=proxy.timeout,
                             )
                         conn.request(self.command, target_path, body=req_body, headers=out_headers)
@@ -332,29 +379,45 @@ class TlsLoopbackProxy:
                     self.wfile.write(err_payload)
                     return
 
-                # Rewrite absolute upstream origin references in Location / JSON download_url
-                # back through our verified TLS loopback proxy so client binaries stay verified.
+                # Rewrite absolute upstream origin / presigned S3 download_url references
+                # back through our verified TLS loopback proxy while pinning exact upstream Host.
                 ct_lower = ""
                 for hk, hv in resp_headers:
                     if hk.lower() == "content-type":
                         ct_lower = hv.lower()
                         break
-                if (
-                    "application/json" in ct_lower
-                    and proxy.remote_origin.encode("utf-8") in resp_body
-                ):
-                    resp_body = resp_body.replace(
-                        proxy.remote_origin.encode("utf-8"),
-                        proxy.local_url.encode("utf-8"),
-                    )
+                if "application/json" in ct_lower and resp_body:
+                    if b"download_url" in resp_body:
+                        try:
+                            parsed_json = json.loads(resp_body.decode("utf-8"))
+                            if isinstance(parsed_json, dict) and isinstance(
+                                parsed_json.get("download_url"), str
+                            ):
+                                rewritten = proxy._register_presigned_url(
+                                    parsed_json["download_url"]
+                                )
+                                if rewritten is not None:
+                                    parsed_json["download_url"] = rewritten
+                                    resp_body = json.dumps(parsed_json).encode("utf-8")
+                        except Exception:
+                            pass
+                    if proxy.remote_origin.encode("utf-8") in resp_body:
+                        resp_body = resp_body.replace(
+                            proxy.remote_origin.encode("utf-8"),
+                            proxy.local_url.encode("utf-8"),
+                        )
 
                 self.send_response(resp_status, resp_reason)
                 for hk, hv in resp_headers:
                     hkl = hk.lower()
                     if hkl in proxy._HOP_BY_HOP:
                         continue
-                    if hkl == "location" and hv.startswith(proxy.remote_origin):
-                        hv = proxy.local_url + hv[len(proxy.remote_origin) :]
+                    if hkl == "location":
+                        rewritten_loc = proxy._register_presigned_url(hv)
+                        if rewritten_loc is not None:
+                            hv = rewritten_loc
+                        elif hv.startswith(proxy.remote_origin):
+                            hv = proxy.local_url + hv[len(proxy.remote_origin) :]
                     self.send_header(hk, hv)
                 self.send_header("Content-Length", str(len(resp_body)))
                 self.send_header("Connection", "close")
@@ -1158,16 +1221,37 @@ class SpotCheckHarness:
             self.record("official.catalog_sync", "skip", {**summary, "reason": "no_portal_origin"})
             return summary
 
-        oss = self.dispatch(
-            "oss_catalog_search",
-            {
-                "api_base_url": self.portal_local_url,
-                "force_sync": True,
-                "page": 1,
-                "page_size": 24,
-            },
-            timeout=60.0,
-        )["data"]
+        oss: dict[str, Any] | None = None
+        last_sync_err: Any = None
+        for sync_attempt in range(4):
+            try:
+                oss_resp = self.dispatch(
+                    "oss_catalog_search",
+                    {
+                        "api_base_url": self.portal_local_url,
+                        "force_sync": True,
+                        "page": 1,
+                        "page_size": 24,
+                    },
+                    timeout=60.0,
+                    expect_ok=False,
+                )
+                if oss_resp.get("ok") is True and isinstance(oss_resp.get("data"), dict):
+                    oss = oss_resp["data"]
+                    break
+                last_sync_err = self.redactor.scrub_obj(oss_resp.get("error") or oss_resp)
+            except (AssertionError, TimeoutError, OSError, urllib.error.URLError) as exc:
+                last_sync_err = self.redactor.scrub_str(f"{type(exc).__name__}: {exc}")
+            if sync_attempt < 3:
+                self.log(
+                    "WARN",
+                    f"oss_catalog_search(force_sync=true) transient error (attempt {sync_attempt + 1}/4); retrying in 3s",
+                )
+                time.sleep(3.0)
+        if oss is None:
+            raise AssertionError(
+                f"UI-Bridge dispatch(oss_catalog_search, force_sync=true) failed after 4 attempts: {last_sync_err}"
+            )
         assert oss.get("sync_source") == "official_cloud_synced", (
             f"Expected live Ed25519 sync_source=official_cloud_synced, got {oss.get('sync_source')}"
         )
@@ -1248,6 +1332,34 @@ class SpotCheckHarness:
         assert lock.get("template_id") == template_id, f"Unexpected lock for {template_id}: {lock}"
         return dest
 
+    def _lookup_catalog_skill_item(self, skill_id: str) -> dict[str, Any] | None:
+        raw_id = skill_id.strip()
+        if not raw_id:
+            return None
+        candidates: list[str] = []
+        for q in (
+            raw_id,
+            raw_id.replace("_", "-"),
+            raw_id.split("_", 1)[-1].replace("_", "-") if "_" in raw_id else "",
+        ):
+            q_clean = q.strip()
+            if q_clean and q_clean not in candidates:
+                candidates.append(q_clean)
+        for q in candidates:
+            res = self.dispatch(
+                "skill_catalog_search",
+                {"query": q, "page": 1, "page_size": 50},
+                timeout=30.0,
+                expect_ok=False,
+            )
+            if res.get("ok") is not True:
+                continue
+            items = (res.get("data") or {}).get("items") or []
+            for it in items:
+                if it.get("id") == raw_id or it.get("slug") == raw_id:
+                    return it
+        return None
+
     def mount_extension_with_probe_fallback(
         self,
         skill_id: str,
@@ -1277,16 +1389,46 @@ class SpotCheckHarness:
         used_fallback = False
         if res.get("ok") is not True:
             err_code = (res.get("error") or {}).get("code", "")
-            if inline_fallback and err_code in ("ENV_UNAVAILABLE", "EnvUnavailable", "VALIDATION_FAILED", "ValidationFailed"):
-                params["inline_content_override"] = inline_fallback
-                res = self.dispatch(
-                    "skill_verify_and_mount",
-                    params,
-                    project_dir=project_dir,
-                    timeout=60.0,
-                    expect_ok=True,
+            if err_code in (
+                "ENV_UNAVAILABLE",
+                "EnvUnavailable",
+                "VALIDATION_FAILED",
+                "ValidationFailed",
+            ):
+                # S2: Prefer the catalog item's own signed `skill_markdown` (preserving exact bytes
+                # so pinned `content_sha256` verifies cleanly), falling back to synthetic inline only
+                # when `skill_markdown` is empty.
+                catalog_item = self._lookup_catalog_skill_item(skill_id)
+                signed_md = (
+                    catalog_item.get("skill_markdown")
+                    if isinstance(catalog_item, dict)
+                    and isinstance(catalog_item.get("skill_markdown"), str)
+                    and catalog_item["skill_markdown"].strip()
+                    else None
                 )
-                used_fallback = True
+                signed_manifest = (
+                    catalog_item.get("plugin_manifest_json")
+                    if signed_md is None
+                    and isinstance(catalog_item, dict)
+                    and isinstance(catalog_item.get("plugin_manifest_json"), str)
+                    and catalog_item["plugin_manifest_json"].strip()
+                    else None
+                )
+                override_payload = signed_md or signed_manifest or inline_fallback
+                if override_payload:
+                    params["inline_content_override"] = override_payload
+                    res = self.dispatch(
+                        "skill_verify_and_mount",
+                        params,
+                        project_dir=project_dir,
+                        timeout=60.0,
+                        expect_ok=True,
+                    )
+                    used_fallback = True
+                else:
+                    raise AssertionError(
+                        f"skill_verify_and_mount({skill_id}) failed: {self.redactor.scrub_obj(res.get('error'))}"
+                    )
             else:
                 raise AssertionError(
                     f"skill_verify_and_mount({skill_id}) failed: {self.redactor.scrub_obj(res.get('error'))}"
@@ -1431,13 +1573,15 @@ class SpotCheckHarness:
             cloud_items = cl.get("templates") or []
             target_tpl = None
             for item in cloud_items:
-                hay = f"{item.get('template_id', '')} {item.get('slug', '')} {item.get('name', '')}".lower()
+                item_id = item.get("id") or item.get("template_id") or ""
+                hay = f"{item_id} {item.get('slug', '')} {item.get('name', '')}".lower()
                 if "spotcheck-official-web-starter" in hay:
                     target_tpl = item
                     break
             if target_tpl is None:
                 for item in cloud_items:
-                    hay = f"{item.get('template_id', '')} {item.get('slug', '')} {item.get('name', '')}".lower()
+                    item_id = item.get("id") or item.get("template_id") or ""
+                    hay = f"{item_id} {item.get('slug', '')} {item.get('name', '')}".lower()
                     if "spotcheck-" in hay:
                         target_tpl = item
                         break
@@ -1445,7 +1589,8 @@ class SpotCheckHarness:
                 target_tpl = cloud_items[0]
 
             if target_tpl is not None:
-                tid = target_tpl["template_id"]
+                tid = target_tpl.get("id") or target_tpl.get("template_id")
+                assert isinstance(tid, str) and tid, f"CloudTemplateItem missing id/template_id: {target_tpl}"
                 prev = self.dispatch(
                     "cloud_template_preview",
                     {"api_base_url": self.portal_local_url, "template_id": tid},
@@ -1481,7 +1626,12 @@ class SpotCheckHarness:
                     "pass",
                     {
                         "template_id": tid,
-                        "version": inst.get("template_version") or lock_data.get("template_version"),
+                        "version": (
+                            inst.get("template_version")
+                            or lock_data.get("template_version")
+                            or target_tpl.get("latest_version")
+                            or target_tpl.get("version")
+                        ),
                         "wizard_fields_count": len(wizard_fields),
                         "imported_files_count": inst.get("imported_files_count"),
                         "lock_verified": True,
@@ -1588,11 +1738,7 @@ class SpotCheckHarness:
         plugin_id = "plg_claude_code_official"
         plugin_agents = ["claude-code"]
         if self.portal_local_url:
-            plg_search = self.dispatch(
-                "skill_catalog_search",
-                {"query": "plg_fullstack_quality_pack", "kind": "agent_plugin", "page": 1, "page_size": 5},
-            )["data"].get("items") or []
-            if any(it.get("id") == "plg_fullstack_quality_pack" for it in plg_search):
+            if self._lookup_catalog_skill_item("plg_fullstack_quality_pack") is not None:
                 plugin_id = "plg_fullstack_quality_pack"
                 plugin_agents = ["claude-code", "cursor"]
         plg_inline = json.dumps(
@@ -1742,7 +1888,11 @@ class SpotCheckHarness:
                 },
                 timeout=60.0,
             )["data"]
-            mpaths = res.get("mounted_paths") or []
+            mpaths = (
+                res.get("mounted_paths")
+                or (res.get("mount_result") or {}).get("mounted_paths")
+                or []
+            )
             assert mpaths, f"Channel mount_skill returned empty mounted_paths: {res}"
             for mp in mpaths:
                 assert Path(mp).is_file(), f"Channel skill file missing on disk: {mp}"
@@ -1766,7 +1916,11 @@ class SpotCheckHarness:
                 },
                 timeout=60.0,
             )["data"]
-            mpaths = res.get("mounted_paths") or []
+            mpaths = (
+                res.get("mounted_paths")
+                or (res.get("mount_result") or {}).get("mounted_paths")
+                or []
+            )
             assert mpaths, f"Channel plugin materialize returned empty mounted_paths: {res}"
             for mp in mpaths:
                 assert Path(mp).is_file(), f"Channel plugin file missing on disk: {mp}"
@@ -1849,18 +2003,25 @@ class SpotCheckHarness:
                 (
                     it
                     for it in cloud_items
-                    if "spotcheck-" in f"{it.get('template_id', '')} {it.get('slug', '')}".lower()
+                    if "spotcheck-"
+                    in f"{it.get('id') or it.get('template_id') or ''} {it.get('slug', '')}".lower()
                 ),
                 cloud_items[0] if cloud_items else None,
             )
             if spot_cloud is not None:
-                tid = spot_cloud["template_id"]
+                tid = spot_cloud.get("id") or spot_cloud.get("template_id")
+                assert isinstance(tid, str) and tid, f"CloudTemplateItem missing id/template_id: {spot_cloud}"
                 prev = self.dispatch(
                     "cloud_template_preview",
                     {"api_base_url": self.portal_local_url, "template_id": tid},
                     timeout=45.0,
                 )["data"]
-                cloud_ver = (prev.get("manifest") or {}).get("version") or spot_cloud.get("version") or ""
+                cloud_ver = (
+                    (prev.get("manifest") or {}).get("version")
+                    or spot_cloud.get("latest_version")
+                    or spot_cloud.get("version")
+                    or ""
+                )
                 upgrade_detail["live_cloud_template_id"] = tid
                 upgrade_detail["live_cloud_version"] = cloud_ver
                 upgrade_detail["live_cloud_is_v2_or_higher"] = parse_semver_tuple(cloud_ver) >= (2, 0, 0)
@@ -1870,7 +2031,7 @@ class SpotCheckHarness:
         self.run_cli(["init", "--dir", str(src_proj), "--name", "Upgrade Source", "--project-type", "web"])
         (src_proj / "AGENTS.md").write_text("# Agents v1\nManaged rule v1.\n", encoding="utf-8")
         (src_proj / "workspace.toml").write_text(
-            'schema_version = "1.0"\n[runtimes]\n\n[[services]]\nid = "app"\nlabel = "App"\nengine = "native"\ncommand = "echo v1"\nport = 3000\n',
+            'schema_version = "1.0"\nprofile = "web"\n\n[[services]]\nid = "app"\nlabel = "App"\nprovider = "mise"\n',
             encoding="utf-8",
         )
         pkg_v1 = self.work_dir / "spotcheck-upg-v1.tplpkg"
@@ -1943,18 +2104,19 @@ class SpotCheckHarness:
 
             pg_items = self.dispatch(
                 "oss_catalog_search",
-                {"query": "postgres", "page": 1, "page_size": 24},
+                {"query": "postgres", "category": "data-bi", "page": 1, "page_size": 50},
             )["data"].get("items") or []
             pg = next(
                 (
                     i
                     for i in pg_items
-                    if (i.get("slug") or "").lower() in ("postgres", "postgresql")
+                    if i.get("id") == 403
+                    or (i.get("slug") or "").lower() in ("postgres-postgres", "postgres", "postgresql")
                     or (i.get("name") or "").lower() in ("postgres", "postgresql")
                 ),
-                pg_items[0] if pg_items else None,
+                None,
             )
-            assert pg is not None, "Missing postgres in OSS catalog"
+            assert pg is not None, f"Missing postgres (id=403 / slug=postgres-postgres) in data-bi OSS catalog"
             assert (pg.get("health_path") or "") == "", (
                 f"Expected postgres health_path == '', got {pg.get('health_path')!r}"
             )
@@ -2003,7 +2165,7 @@ class SpotCheckHarness:
             self.record("round2.official_oss_categories", "skip", {"reason": "no_portal_origin"})
 
         # 4. Official Extensions (Round 2 Batch across 8 agents + POSTGRES_URL + Cloudflare + DeepWiki + Upgrade/Rollback/Uninstall)
-        r2_mounted: list[tuple[str, list[str], Path]] = []
+        r2_mounted: list[tuple[str, list[str], str, Path | None]] = []
 
         # 4a. collab-office skill_md
         collab_skill_id = "sk_wpmmcc_spec_elicit"
@@ -2028,7 +2190,7 @@ class SpotCheckHarness:
             project_dir=mono_dir,
             inline_fallback=collab_fallback,
         )
-        r2_mounted.append((collab_skill_id, list(ROUND2_AGENTS_GROUP_A), mono_dir))
+        r2_mounted.append((collab_skill_id, list(ROUND2_AGENTS_GROUP_A), "project", mono_dir))
 
         # 4b. mcp_official_postgres with POSTGRES_URL injection
         pg_url = "postgresql://spotuser:spotpass2026@127.0.0.1:5432/spotcheck_db"
@@ -2041,7 +2203,7 @@ class SpotCheckHarness:
             env_vars={"POSTGRES_URL": pg_url},
             inline_fallback=None if shutil.which("npx") else "---\nname: postgres-mcp\ndescription: Postgres MCP\n---\n# Postgres\n",
         )
-        r2_mounted.append(("mcp_official_postgres", list(ROUND2_AGENTS_GROUP_B), mono_dir))
+        r2_mounted.append(("mcp_official_postgres", list(ROUND2_AGENTS_GROUP_B), "project", mono_dir))
         if not pg_fb:
             # Verify POSTGRES_URL injected and placeholder postgresql://localhost/mydb is ABSENT
             injected_found = False
@@ -2054,13 +2216,9 @@ class SpotCheckHarness:
                     injected_found = True
             assert injected_found, "Expected injected POSTGRES_URL in mounted postgres MCP config files"
 
-        # 4c. mcp_cloudflare_remote (`mcp_http` -> https://mcp.cloudflare.com/mcp)
+        # 4c. mcp_cloudflare_remote (`mcp_http` -> https://mcp.cloudflare.com/mcp; global scope for windsurf global_only)
         if self.portal_local_url:
-            cf_items = self.dispatch(
-                "skill_catalog_search",
-                {"query": "mcp_cloudflare_remote", "kind": "mcp_http", "page": 1, "page_size": 10},
-            )["data"].get("items") or []
-            cf_item = next((i for i in cf_items if i.get("id") == "mcp_cloudflare_remote"), None)
+            cf_item = self._lookup_catalog_skill_item("mcp_cloudflare_remote")
             if cf_item is not None:
                 assert (
                     "https://mcp.cloudflare.com/mcp" in (cf_item.get("install_cmd") or "")
@@ -2069,8 +2227,8 @@ class SpotCheckHarness:
         cf_mount, cf_fb = self.mount_extension_with_probe_fallback(
             "mcp_cloudflare_remote",
             ["gemini-cli", "windsurf"],
-            scope="project",
-            project_dir=script_dir,
+            scope="global",
+            project_dir=None,
             inline_fallback="---\nname: cloudflare-remote\ndescription: Cloudflare Remote MCP\n---\n# Cloudflare\nhttps://mcp.cloudflare.com/mcp\n",
         )
         if self.portal_local_url:
@@ -2079,14 +2237,14 @@ class SpotCheckHarness:
                 for mp in (cf_mount.get("mounted_paths") or [])
                 if Path(mp).is_file()
             ), "Expected https://mcp.cloudflare.com/mcp in mounted Cloudflare MCP config files"
-        r2_mounted.append(("mcp_cloudflare_remote", ["gemini-cli", "windsurf"], script_dir))
+        r2_mounted.append(("mcp_cloudflare_remote", ["gemini-cli", "windsurf"], "global", None))
 
-        # 4d. mcp_deepwiki_sse (`mcp_sse`)
+        # 4d. mcp_deepwiki_sse (`mcp_sse`; global scope)
         dw_mount, dw_fb = self.mount_extension_with_probe_fallback(
             "mcp_deepwiki_sse",
             ["cline", "antigravity"],
-            scope="project",
-            project_dir=script_dir,
+            scope="global",
+            project_dir=None,
             inline_fallback="---\nname: mcp-deepwiki-sse\ndescription: DeepWiki SSE\n---\n# DeepWiki\nhttps://mcp.deepwiki.com/sse\n",
         )
         if self.portal_local_url:
@@ -2095,7 +2253,7 @@ class SpotCheckHarness:
                 for mp in (dw_mount.get("mounted_paths") or [])
                 if Path(mp).is_file()
             ), "Expected https://mcp.deepwiki.com/sse in mounted DeepWiki MCP config files"
-        r2_mounted.append(("mcp_deepwiki_sse", ["cline", "antigravity"], script_dir))
+        r2_mounted.append(("mcp_deepwiki_sse", ["cline", "antigravity"], "global", None))
 
         # 4e. SkillUpgrade -> InstalledExtensionsList (`has_backup: true`) -> SkillRollback -> SkillUninstall
         rb_slug = "spotcheck-rb-skill"
@@ -2151,16 +2309,18 @@ class SpotCheckHarness:
         ), "SkillRollback did not restore v1 content on disk"
 
         # Uninstall all Round 2 mounted extensions cleanly
-        r2_mounted.append((rb_slug, ["gemini-cli", "antigravity"], hw_dir))
-        for ext_id, ags, pdir in r2_mounted:
+        r2_mounted.append((rb_slug, ["gemini-cli", "antigravity"], "project", hw_dir))
+        for ext_id, ags, ext_scope, pdir in r2_mounted:
+            uninst_params: dict[str, Any] = {
+                "extension_id_or_slug": ext_id,
+                "target_agents": ags,
+                "scope": ext_scope,
+            }
+            if pdir is not None:
+                uninst_params["project_dir_override"] = str(pdir)
             self.dispatch(
                 "skill_uninstall",
-                {
-                    "extension_id_or_slug": ext_id,
-                    "target_agents": ags,
-                    "project_dir_override": str(pdir),
-                    "scope": "project",
-                },
+                uninst_params,
                 project_dir=pdir,
             )
 
@@ -2411,7 +2571,11 @@ class SpotCheckHarness:
                 },
                 timeout=60.0,
             )["data"]
-            mpaths = res.get("mounted_paths") or []
+            mpaths = (
+                res.get("mounted_paths")
+                or (res.get("mount_result") or {}).get("mounted_paths")
+                or []
+            )
             assert mpaths, f"Channel MCP materialize returned empty mounted_paths: {res}"
             for mp in mpaths:
                 assert Path(mp).is_file(), f"Channel MCP config missing on disk: {mp}"
