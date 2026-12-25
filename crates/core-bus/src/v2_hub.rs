@@ -655,6 +655,16 @@ fn extra_tool_search_dirs() -> Vec<PathBuf> {
             dirs.push(home.join(rel));
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+        if let Some(home) = dirs::home_dir() {
+            dirs.push(home.join("AppData").join("Roaming").join("npm"));
+        }
+        dirs.push(PathBuf::from(r"C:\Program Files\nodejs"));
+    }
     dirs.push(PathBuf::from("/usr/local/cargo/bin"));
     dirs.push(PathBuf::from("/usr/local/bin"));
     dirs.push(PathBuf::from("/usr/bin"));
@@ -671,11 +681,17 @@ fn probe_single_cli_tool(
     search_dirs: &[PathBuf],
 ) -> AgentCliToolStatus {
     let mut found_path: Option<PathBuf> = None;
-    for d in search_dirs {
-        let candidate = d.join(binary);
-        if candidate.is_file() {
-            found_path = Some(candidate);
-            break;
+    #[cfg(target_os = "windows")]
+    let candidates = wpmmcc_agent_adapters::windows_executable_candidates(binary);
+    #[cfg(not(target_os = "windows"))]
+    let candidates = vec![binary.to_string()];
+    'outer: for d in search_dirs {
+        for cand_name in &candidates {
+            let candidate = d.join(cand_name);
+            if candidate.is_file() {
+                found_path = Some(candidate);
+                break 'outer;
+            }
         }
     }
     if let Some(bin_path) = found_path {

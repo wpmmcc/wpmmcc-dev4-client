@@ -2517,16 +2517,78 @@ fn guided_json_snippet(mcp_bin_path: &Path) -> String {
     .unwrap_or_default()
 }
 
+/// Expand a bare CLI binary name into Windows executable candidates (`.exe`, `.cmd`, `.bat`, `.com`)
+/// while preserving names that already carry an explicit Windows executable extension.
+pub fn windows_executable_candidates(bin: &str) -> Vec<String> {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".exe")
+        || lower.ends_with(".cmd")
+        || lower.ends_with(".bat")
+        || lower.ends_with(".com")
+    {
+        return vec![trimmed.to_string()];
+    }
+    let mut out = vec![
+        format!("{trimmed}.exe"),
+        format!("{trimmed}.cmd"),
+        format!("{trimmed}.bat"),
+        format!("{trimmed}.com"),
+    ];
+    if let Some(pathext) = std::env::var_os("PATHEXT") {
+        for raw_ext in pathext.to_string_lossy().split(';') {
+            let ext = raw_ext.trim();
+            if ext.starts_with('.') && ext.len() > 1 {
+                let cand = format!("{trimmed}{}", ext.to_ascii_lowercase());
+                if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&cand)) {
+                    out.push(cand);
+                }
+            }
+        }
+    }
+    out.push(trimmed.to_string());
+    out
+}
+
+fn find_cli_in_dir(dir: &Path, bin: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        for cand in windows_executable_candidates(bin) {
+            let p = dir.join(cand);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let p = dir.join(bin);
+        if p.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = fs::metadata(&p)
+                    && (meta.permissions().mode() & 0o111) == 0
+                {
+                    return None;
+                }
+            }
+            return Some(p);
+        }
+        None
+    }
+}
+
 fn binary_in_path(bin: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
     for dir in std::env::split_paths(&path_var) {
-        #[cfg(target_os = "windows")]
-        let p = dir.join(format!("{bin}.exe"));
-        #[cfg(not(target_os = "windows"))]
-        let p = dir.join(bin);
-        if p.is_file() {
+        if find_cli_in_dir(&dir, bin).is_some() {
             return true;
         }
     }
@@ -2545,6 +2607,23 @@ pub fn resolve_cli_binary_path(bin: &str, home_dir: &Path) -> Option<PathBuf> {
             dirs.push(candidate);
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let npm_dir = PathBuf::from(appdata).join("npm");
+            if !dirs.contains(&npm_dir) {
+                dirs.push(npm_dir);
+            }
+        }
+        for win_cand in [
+            home_dir.join("AppData").join("Roaming").join("npm"),
+            PathBuf::from(r"C:\Program Files\nodejs"),
+        ] {
+            if !dirs.contains(&win_cand) {
+                dirs.push(win_cand);
+            }
+        }
+    }
     for sys in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
         let p = PathBuf::from(sys);
         if !dirs.contains(&p) {
@@ -2552,21 +2631,8 @@ pub fn resolve_cli_binary_path(bin: &str, home_dir: &Path) -> Option<PathBuf> {
         }
     }
     for dir in dirs {
-        #[cfg(target_os = "windows")]
-        let p = dir.join(format!("{bin}.exe"));
-        #[cfg(not(target_os = "windows"))]
-        let p = dir.join(bin);
-        if p.is_file() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = fs::metadata(&p)
-                    && (meta.permissions().mode() & 0o111) == 0
-                {
-                    continue;
-                }
-            }
-            return Some(p);
+        if let Some(found) = find_cli_in_dir(&dir, bin) {
+            return Some(found);
         }
     }
     None
@@ -6758,5 +6824,21 @@ args = ["keep"]
         assert!(cfg_after_remove["mcpServers"].get("bundle-mcp").is_none());
 
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn windows_executable_candidates_covers_cmd_bat_exe_and_explicit_extensions() {
+        let npx_cands = windows_executable_candidates("npx");
+        assert!(npx_cands.len() >= 5);
+        assert_eq!(
+            &npx_cands[..4],
+            &["npx.exe", "npx.cmd", "npx.bat", "npx.com"]
+        );
+        assert_eq!(npx_cands.last().map(String::as_str), Some("npx"));
+
+        assert_eq!(windows_executable_candidates("npx.cmd"), vec!["npx.cmd"]);
+        assert_eq!(windows_executable_candidates("node.EXE"), vec!["node.EXE"]);
+        assert_eq!(windows_executable_candidates("run.bat"), vec!["run.bat"]);
+        assert!(windows_executable_candidates("   ").is_empty());
     }
 }
