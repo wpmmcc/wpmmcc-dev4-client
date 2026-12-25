@@ -259,6 +259,7 @@ pub struct SkillCatalogItem {
     #[serde(default)]
     pub skill_markdown: String,
     #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
+    #[specta(type = Vec<String>)]
     pub compatible_agents: Vec<String>,
     #[serde(default)]
     pub content_sha256: String,
@@ -267,14 +268,17 @@ pub struct SkillCatalogItem {
     #[serde(default)]
     pub can_publish: bool,
     #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
+    #[specta(type = Vec<String>)]
     pub tags: Vec<String>,
     #[serde(default)]
     pub license: String,
     #[serde(default)]
     pub version: String,
     #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
+    #[specta(type = Vec<String>)]
     pub required_env_keys: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
+    #[specta(type = Vec<String>)]
     pub default_args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_manifest_json: Option<String>,
@@ -949,6 +953,7 @@ pub struct McpPlatformCatalogItem {
     /// `"oauth2_pkce"` | `"bearer_token"` | `"api_key"` | `"app_credentials"`
     pub auth_kind: String,
     #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
+    #[specta(type = Vec<String>)]
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub category: String,
@@ -957,10 +962,12 @@ pub struct McpPlatformCatalogItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_token_url: Option<String>,
     #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
+    #[specta(type = Vec<String>)]
     pub oauth_scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_client_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
+    #[specta(type = Vec<String>)]
     pub container_env_keys: Vec<String>,
     #[serde(default)]
     pub status: String,
@@ -1894,6 +1901,7 @@ pub struct TaxonomyTagSpec {
     pub id: String,
     pub label_zh: String,
     #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
+    #[specta(type = Vec<String>)]
     pub synonyms: Vec<String>,
     #[serde(default = "default_true_bool")]
     pub enabled: bool,
@@ -1922,6 +1930,7 @@ pub struct WorkflowTemplateItem {
     #[serde(default)]
     pub description: String,
     #[serde(default, deserialize_with = "deserialize_string_or_vec_string")]
+    #[specta(type = Vec<String>)]
     pub tags: Vec<String>,
     #[serde(default)]
     pub version: String,
