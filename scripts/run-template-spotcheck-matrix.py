@@ -1315,15 +1315,16 @@ class SpotCheckHarness:
         workflows_total = len(wf.get("items") or [])
 
         if require_thresholds:
-            assert oss_total >= 2400, f"Expected oss_total >= 2400, got {oss_total}"
+            assert oss_total >= 2900, f"Expected oss_total >= 2900, got {oss_total}"
             assert skill_total >= 1350, f"Expected skill_total >= 1350, got {skill_total}"
             assert connectors_total >= 59, f"Expected connectors_total >= 59, got {connectors_total}"
             assert solutions_total >= 18, f"Expected solutions_total >= 18, got {solutions_total}"
             assert workflows_total >= 8, f"Expected workflows_total >= 8, got {workflows_total}"
 
-        # Stage 7: Verify read-only Official feedback/vote summary RPC against live cloud-api
+        # Stage 7: Verify live Official feedback/vote summary + clean self-reverting vote cycle (helpful -> inaccurate -> none)
         first_oss_id = str((oss.get("items") or [{}])[0].get("id") or "")
         feedback_summary_ok = False
+        feedback_vote_cycle_ok = False
         if first_oss_id:
             fb_res = self.dispatch(
                 "template_feedback_summary",
@@ -1336,6 +1337,40 @@ class SpotCheckHarness:
             )
             assert fb_res.get("ok") and isinstance((fb_res.get("data") or {}).get("items"), dict), fb_res
             feedback_summary_ok = True
+            v_help = self.dispatch(
+                "template_vote_submit",
+                {
+                    "scope": "official",
+                    "template_kind": "oss",
+                    "template_id": first_oss_id,
+                    "vote": "helpful",
+                    "api_base_url": self.portal_local_url,
+                },
+            )
+            assert v_help.get("ok") and (v_help.get("data") or {}).get("summary", {}).get("viewer_vote") == "helpful", v_help
+            v_inacc = self.dispatch(
+                "template_vote_submit",
+                {
+                    "scope": "official",
+                    "template_kind": "oss",
+                    "template_id": first_oss_id,
+                    "vote": "inaccurate",
+                    "api_base_url": self.portal_local_url,
+                },
+            )
+            assert v_inacc.get("ok") and (v_inacc.get("data") or {}).get("summary", {}).get("viewer_vote") == "inaccurate", v_inacc
+            v_none = self.dispatch(
+                "template_vote_submit",
+                {
+                    "scope": "official",
+                    "template_kind": "oss",
+                    "template_id": first_oss_id,
+                    "vote": "none",
+                    "api_base_url": self.portal_local_url,
+                },
+            )
+            assert v_none.get("ok") and (v_none.get("data") or {}).get("summary", {}).get("viewer_vote") is None, v_none
+            feedback_vote_cycle_ok = True
 
         # Detect any newly simulated-published Official templates with `spotcheck-` prefix.
         sc_oss = self.dispatch("oss_catalog_search", {"query": "spotcheck-", "page": 1, "page_size": 50})["data"]
@@ -1355,6 +1390,7 @@ class SpotCheckHarness:
             "solutions_total": solutions_total,
             "workflows_total": workflows_total,
             "feedback_summary_ok": feedback_summary_ok,
+            "feedback_vote_cycle_ok": feedback_vote_cycle_ok,
             "spotcheck_oss_found": sc_oss_ids,
             "spotcheck_skills_found": sc_sk_ids,
         }
