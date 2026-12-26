@@ -618,6 +618,148 @@ const VERIFIED_OSS_STANDALONE_RECIPES: &[(&[&str], VerifiedOssComposeSpec)] = &[
             env: &[],
         },
     ),
+    (
+        &["node-red", "node_red", "nodered/node-red", "node-red/node-red"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/nodered/node-red:4.0.5",
+            container_port: 1880,
+            health_path: "/",
+            data_mount_path: Some("/data"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["chroma", "chromadb", "chroma-core/chroma"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/chromadb/chroma:0.5.20",
+            container_port: 8000,
+            health_path: "/api/v1/heartbeat",
+            data_mount_path: Some("/chroma/chroma"),
+            command: &[],
+            env: &[("ANONYMIZED_TELEMETRY", "FALSE")],
+        },
+    ),
+    (
+        &["surrealdb", "surrealdb/surrealdb"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/surrealdb/surrealdb:v2.1.2",
+            container_port: 8000,
+            health_path: "/health",
+            data_mount_path: None,
+            command: &["start", "--bind", "0.0.0.0:8000", "memory"],
+            env: &[],
+        },
+    ),
+    (
+        &["typesense", "typesense/typesense"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/typesense/typesense:27.1",
+            container_port: 8108,
+            health_path: "/health",
+            data_mount_path: Some("/data"),
+            command: &[
+                "--data-dir",
+                "/data",
+                "--api-key=wpmmcc_local_dev_key",
+                "--enable-cors",
+            ],
+            env: &[],
+        },
+    ),
+    (
+        &["weaviate", "weaviate/weaviate"],
+        VerifiedOssComposeSpec {
+            image: "cr.weaviate.io/semitechnologies/weaviate:1.27.5",
+            container_port: 8080,
+            health_path: "/v1/.well-known/ready",
+            data_mount_path: Some("/var/lib/weaviate"),
+            command: &[],
+            env: &[
+                ("AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED", "true"),
+                ("PERSISTENCE_DATA_PATH", "/var/lib/weaviate"),
+                ("DEFAULT_VECTORIZER_MODULE", "none"),
+                ("CLUSTER_HOSTNAME", "node1"),
+            ],
+        },
+    ),
+    (
+        &["ntfy", "binwiederhier/ntfy"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/binwiederhier/ntfy:v2.11.0",
+            container_port: 8080,
+            health_path: "/v1/health",
+            data_mount_path: None,
+            command: &["serve", "--listen-http", ":8080"],
+            env: &[],
+        },
+    ),
+    (
+        &["syncthing", "syncthing/syncthing"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/syncthing/syncthing:1.28.0",
+            container_port: 8384,
+            health_path: "/rest/noauth/health",
+            data_mount_path: Some("/var/syncthing"),
+            command: &[],
+            env: &[("STGUIADDRESS", "0.0.0.0:8384")],
+        },
+    ),
+    (
+        &["navidrome", "navidrome/navidrome", "deluan/navidrome"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/deluan/navidrome:0.53.3",
+            container_port: 4533,
+            health_path: "/ping",
+            data_mount_path: Some("/data"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["silverbullet", "silverbulletmd/silverbullet"],
+        VerifiedOssComposeSpec {
+            image: "ghcr.io/silverbulletmd/silverbullet:0.10.1",
+            container_port: 3000,
+            health_path: "/",
+            data_mount_path: Some("/space"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["questdb", "questdb/questdb"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/questdb/questdb:8.1.4",
+            container_port: 9000,
+            health_path: "/",
+            data_mount_path: Some("/var/lib/questdb"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["jaeger", "jaegertracing/jaeger"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/jaegertracing/all-in-one:1.63.0",
+            container_port: 16686,
+            health_path: "/",
+            data_mount_path: None,
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["victoriametrics", "victoriametrics/victoriametrics"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/victoriametrics/victoria-metrics:v1.106.1",
+            container_port: 8428,
+            health_path: "/health",
+            data_mount_path: Some("/victoria-metrics-data"),
+            command: &[],
+            env: &[],
+        },
+    ),
 ];
 
 fn extract_owner_repo_from_url(url: &str) -> Option<String> {
@@ -1417,9 +1559,11 @@ mod tests {
     #[test]
     fn all_verified_oss_standalone_recipes_are_pinned_and_pass_security_validators() {
         assert!(
-            VERIFIED_OSS_STANDALONE_RECIPES.len() >= 20,
-            "expected >= 20 verified H08-compliant HTTP standalone OSS recipes"
+            VERIFIED_OSS_STANDALONE_RECIPES.len() >= 32,
+            "expected >= 32 verified H08-compliant HTTP standalone OSS recipes (got {})",
+            VERIFIED_OSS_STANDALONE_RECIPES.len()
         );
+        let mut seen_aliases = BTreeSet::new();
         for (aliases, spec) in VERIFIED_OSS_STANDALONE_RECIPES {
             assert!(!aliases.is_empty(), "recipe aliases must not be empty");
             assert!(
@@ -1471,11 +1615,27 @@ mod tests {
             let extracted = wpmmcc_env_providers::extract_compose_images_from_yaml(&yaml_literal);
             assert_eq!(extracted, vec![spec.image.to_string()]);
 
-            // Round-trip lookup via first alias
-            assert_eq!(
-                verified_oss_standalone_compose_recipe(aliases[0], ""),
-                Some(*spec)
-            );
+            // Ensure alias uniqueness and round-trip lookup by both short slug and GitHub owner/repo URL
+            for &alias in *aliases {
+                assert!(
+                    seen_aliases.insert(alias),
+                    "duplicate verified OSS recipe alias `{alias}`"
+                );
+                if alias.contains('/') {
+                    let gh_url = format!("https://github.com/{alias}");
+                    assert_eq!(
+                        verified_oss_standalone_compose_recipe("", &gh_url),
+                        Some(*spec),
+                        "URL lookup failed for {gh_url}"
+                    );
+                } else {
+                    assert_eq!(
+                        verified_oss_standalone_compose_recipe(alias, ""),
+                        Some(*spec),
+                        "slug lookup failed for {alias}"
+                    );
+                }
+            }
         }
 
         // Verify MinIO has required server command & Wiki.js has SQLite env vars
@@ -1577,6 +1737,58 @@ mod tests {
                 status: "active".into(),
                 ..Default::default()
             },
+            wpmmcc_protocol::OssCatalogItem {
+                id: 107,
+                slug: "node-red".into(),
+                cat: "hardware-iot".into(),
+                name: "Node-RED".into(),
+                url: "https://github.com/node-red/node-red".into(),
+                recommended_preset: "node-ts".into(),
+                default_port: 1880,
+                delivery_form: "deployable_service".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+            wpmmcc_protocol::OssCatalogItem {
+                id: 108,
+                slug: "surrealdb".into(),
+                cat: "data-bi".into(),
+                name: "SurrealDB".into(),
+                url: "https://github.com/surrealdb/surrealdb".into(),
+                recommended_preset: "rust-go".into(),
+                default_port: 8000,
+                delivery_form: "deployable_service".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+            wpmmcc_protocol::OssCatalogItem {
+                id: 109,
+                slug: "ntfy".into(),
+                cat: "automation-ops".into(),
+                name: "ntfy".into(),
+                url: "https://github.com/binwiederhier/ntfy".into(),
+                recommended_preset: "rust-go".into(),
+                default_port: 8080,
+                delivery_form: "deployable_service".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+            wpmmcc_protocol::OssCatalogItem {
+                id: 110,
+                slug: "chroma".into(),
+                cat: "ai-agents".into(),
+                name: "Chroma".into(),
+                url: "https://github.com/chroma-core/chroma".into(),
+                recommended_preset: "python-ai".into(),
+                default_port: 8000,
+                delivery_form: "deployable_service".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
         ];
 
         let seed = [42u8; 32];
@@ -1646,7 +1858,7 @@ mod tests {
                 validate_compose_recipe_security(compose_yaml).unwrap();
                 assert!(!compose_yaml.contains("app_data:"));
             }
-            _ => panic!("expected DeclarativeCompose for it-tools"),
+            _ => panic!("expected DeclarativeCompose for gotenberg"),
         }
 
         let meili = bus.resolve_template_compose_recipe("oss_tpl_meilisearch-104").unwrap();
@@ -1682,6 +1894,82 @@ mod tests {
                 web: "wordpress",
             }
         ));
+
+        // Stage 6 newly added H08-compliant recipes (`node-red`, `surrealdb`, `ntfy`, `chroma`)
+        let nodered = bus.resolve_template_compose_recipe("oss_tpl_node-red-107").unwrap();
+        assert_eq!(nodered.image, "docker.io/nodered/node-red:4.0.5");
+        assert_eq!(nodered.container_port, 1880);
+        match nodered.kind {
+            ResolvedTemplateRecipeKind::DeclarativeCompose {
+                ref compose_yaml,
+                ref health_path,
+                has_data_volume,
+                ..
+            } => {
+                assert!(has_data_volume);
+                assert_eq!(health_path, "/");
+                assert!(compose_yaml.contains("app_data:/data"));
+                validate_compose_recipe_security(compose_yaml).unwrap();
+            }
+            _ => panic!("expected DeclarativeCompose for node-red"),
+        }
+
+        let surreal = bus.resolve_template_compose_recipe("oss_tpl_surrealdb-108").unwrap();
+        assert_eq!(surreal.image, "docker.io/surrealdb/surrealdb:v2.1.2");
+        assert_eq!(surreal.container_port, 8000);
+        match surreal.kind {
+            ResolvedTemplateRecipeKind::DeclarativeCompose {
+                ref compose_yaml,
+                ref health_path,
+                has_data_volume,
+                ..
+            } => {
+                assert!(!has_data_volume);
+                assert_eq!(health_path, "/health");
+                assert!(compose_yaml.contains("\"0.0.0.0:8000\""));
+                assert!(compose_yaml.contains("\"memory\""));
+                validate_compose_recipe_security(compose_yaml).unwrap();
+            }
+            _ => panic!("expected DeclarativeCompose for surrealdb"),
+        }
+
+        let ntfy = bus.resolve_template_compose_recipe("oss_tpl_ntfy-109").unwrap();
+        assert_eq!(ntfy.image, "docker.io/binwiederhier/ntfy:v2.11.0");
+        assert_eq!(ntfy.container_port, 8080);
+        match ntfy.kind {
+            ResolvedTemplateRecipeKind::DeclarativeCompose {
+                ref compose_yaml,
+                ref health_path,
+                has_data_volume,
+                ..
+            } => {
+                assert!(!has_data_volume);
+                assert_eq!(health_path, "/v1/health");
+                assert!(compose_yaml.contains("\"serve\""));
+                assert!(compose_yaml.contains("\":8080\""));
+                validate_compose_recipe_security(compose_yaml).unwrap();
+            }
+            _ => panic!("expected DeclarativeCompose for ntfy"),
+        }
+
+        let chroma = bus.resolve_template_compose_recipe("oss_tpl_chroma-110").unwrap();
+        assert_eq!(chroma.image, "docker.io/chromadb/chroma:0.5.20");
+        assert_eq!(chroma.container_port, 8000);
+        match chroma.kind {
+            ResolvedTemplateRecipeKind::DeclarativeCompose {
+                ref compose_yaml,
+                ref health_path,
+                has_data_volume,
+                ..
+            } => {
+                assert!(has_data_volume);
+                assert_eq!(health_path, "/api/v1/heartbeat");
+                assert!(compose_yaml.contains("ANONYMIZED_TELEMETRY: \"FALSE\""));
+                assert!(compose_yaml.contains("app_data:/chroma/chroma"));
+                validate_compose_recipe_security(compose_yaml).unwrap();
+            }
+            _ => panic!("expected DeclarativeCompose for chroma"),
+        }
 
         drop(bus);
         let _ = fs::remove_dir_all(tmp);
