@@ -21,7 +21,11 @@ import ServersView from "../../src/views/ServersView";
 import RemoteDeployPanel from "../../src/components/RemoteDeployPanel";
 import WorkflowsView from "../../src/views/WorkflowsView";
 import TemplatesView from "../../src/views/TemplatesView";
-import FadeAppsCenterView from "../../src/views/FadeAppsCenterView";
+import TemplateDetailDrawer from "../../src/components/TemplateDetailDrawer";
+import FadeAppsCenterView, {
+  hasVerifiedContainerImage,
+  resolveDefaultConnectorTransport,
+} from "../../src/views/FadeAppsCenterView";
 import { createDefaultPersonalWorkspace } from "../../src/controllers/fadeWorkspaceController";
 import * as bridge from "../../src/services/bridge";
 
@@ -559,5 +563,155 @@ describe("Wave 2: SettingsView, ServersView, RemoteDeployPanel, WorkflowsView, T
         "oauth_cb_code_999"
       );
     });
+  });
+
+  it("unverified connector defaults transport to official_remote_http with guidance and blocks unverified container submit", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(bridge, "dispatch").mockResolvedValue({
+      ok: true,
+      data: {
+        workspace_id: "personal",
+        remote_targets_available: true,
+        remote_targets: [],
+        applications: [],
+        releases: [],
+        deployments: [],
+        backups: [],
+        retained_app_data: [],
+      },
+    } as never);
+
+    const wecomUnverified = {
+      platform_id: "wecom",
+      region: "cn",
+      display_name: "WeCom",
+      transport_priority: "self_hosted_container",
+      remote_mcp_url: null,
+      oauth_pkce_supported: false,
+      container_image: "ghcr.io/wpmmcc/mcp-wecom:1.0.0",
+      container_image_verified: false,
+      auth_kind: "app_credentials",
+      capabilities: ["send_message"],
+      category: "collab-im",
+    };
+    const missingImgPlatform = {
+      platform_id: "custom-erp",
+      region: "global",
+      display_name: "Custom ERP",
+      transport_priority: "self_hosted_container",
+      remote_mcp_url: null,
+      oauth_pkce_supported: false,
+      container_image: null,
+      auth_kind: "api_key",
+      capabilities: ["orders"],
+      category: "crm-commerce",
+    };
+
+    expect(hasVerifiedContainerImage(wecomUnverified)).toBe(false);
+    expect(resolveDefaultConnectorTransport(wecomUnverified)).toBe("official_remote_http");
+    expect(hasVerifiedContainerImage(missingImgPlatform)).toBe(false);
+    expect(resolveDefaultConnectorTransport(missingImgPlatform)).toBe("official_remote_http");
+
+    const { container } = render(
+      wrap(
+        <FadeAppsCenterView
+          activeWorkspace={createDefaultPersonalWorkspace()}
+          refreshToken={0}
+          connectorsOnly={true}
+          onProjectsChanged={vi.fn()}
+          onOpenProjectDir={vi.fn()}
+          initialMcpPlatforms={[wecomUnverified, missingImgPlatform]}
+        />,
+        "en"
+      )
+    );
+
+    await user.click(screen.getByTestId("dc-platform-connect-wecom"));
+    const transportSelect = screen.getByTestId("dc-connect-transport-select") as HTMLSelectElement;
+    expect(transportSelect.value).toBe("official_remote_http");
+    expect(screen.getByTestId("dc-connect-custom-endpoint-guidance")).toBeTruthy();
+
+    // Switching manually to self_hosted_container must show warning, keep placeholder image cleared, and disable submit
+    await user.selectOptions(transportSelect, "self_hosted_container");
+    expect(screen.getByTestId("dc-connect-unverified-image-warning")).toBeTruthy();
+    const imgInput = screen.getByTestId("dc-connect-image-input") as HTMLInputElement;
+    expect(imgInput.value).toBe("");
+    const submitBtn = screen.getByTestId("dc-connect-submit-btn") as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+
+    // Typing an unverified ghcr.io/wpmmcc/mcp-* image still keeps submit blocked
+    await user.type(imgInput, "ghcr.io/wpmmcc/mcp-wecom:1.0.0");
+    expect(submitBtn.disabled).toBe(true);
+
+    // Entering a verified custom OCI image unlocks submit
+    await user.clear(imgInput);
+    await user.type(imgInput, "ghcr.io/my-org/wecom-mcp:2.1.0");
+    expect(submitBtn.disabled).toBe(false);
+    expect(CJK_RE.test(container.textContent || "")).toBe(false);
+  });
+
+  it("TemplateDetailDrawer provides one-click copy for cli_desktop_tool and wires dev_framework_starter CTA to onImportOssDevProject", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const { rerender } = render(
+      wrap(
+        <TemplateDetailDrawer
+          open={true}
+          onClose={vi.fn()}
+          payload={{
+            kind: "oss",
+            data: {
+              id: 101,
+              name: "Ollama CLI",
+              url: "https://github.com/ollama/ollama",
+              delivery_form: "cli_desktop_tool",
+              install_hint: "brew install ollama",
+            },
+          }}
+        />,
+        "zh"
+      )
+    );
+
+    expect(screen.getByTestId("drawer-oss-install-hint-code").textContent).toContain(
+      "brew install ollama"
+    );
+    const copyBtn = screen.getByTestId("drawer-oss-copy-install-cmd-btn");
+    expect(copyBtn.textContent).toContain(MESSAGES.zh.drawerOssCopyInstallCmdBtn);
+    await user.click(copyBtn);
+    expect(writeText).toHaveBeenCalledWith("brew install ollama");
+    await waitFor(() => {
+      expect(copyBtn.textContent).toContain(MESSAGES.zh.drawerOssCopiedInstallCmdBtn);
+    });
+
+    const onImport = vi.fn();
+    rerender(
+      wrap(
+        <TemplateDetailDrawer
+          open={true}
+          onClose={vi.fn()}
+          onImportOssDevProject={onImport}
+          payload={{
+            kind: "oss",
+            data: {
+              id: 202,
+              name: "Next.js SaaS Starter",
+              url: "https://github.com/nextjs/saas-starter",
+              delivery_form: "dev_framework_starter",
+            },
+          }}
+        />,
+        "en"
+      )
+    );
+
+    const importBtn = screen.getByTestId("drawer-oss-import-dev-btn");
+    await user.click(importBtn);
+    expect(onImport).toHaveBeenCalledWith("https://github.com/nextjs/saas-starter");
   });
 });

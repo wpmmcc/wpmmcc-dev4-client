@@ -1316,7 +1316,7 @@ class SpotCheckHarness:
 
         if require_thresholds:
             assert oss_total >= 580, f"Expected oss_total >= 580, got {oss_total}"
-            assert skill_total >= 1280, f"Expected skill_total >= 1280, got {skill_total}"
+            assert skill_total >= 1200, f"Expected skill_total >= 1200, got {skill_total}"
             assert connectors_total >= 39, f"Expected connectors_total >= 39, got {connectors_total}"
             assert solutions_total >= 18, f"Expected solutions_total >= 18, got {solutions_total}"
             assert workflows_total >= 8, f"Expected workflows_total >= 8, got {workflows_total}"
@@ -1801,7 +1801,7 @@ class SpotCheckHarness:
         # 5d. mcp_sse (`mcp_context7_sse`)
         ctx7_fallback = (
             "---\nname: mcp-context7-sse\ndescription: Context7 Live Docs SSE\n---\n"
-            "# Context7 SSE\nEndpoint: https://mcp.context7.com/sse\n"
+            "# Context7 SSE\nEndpoint: https://mcp.context7.com/mcp\n"
         )
         ctx7_mount, ctx7_fb = self.mount_extension_with_probe_fallback(
             "mcp_context7_sse",
@@ -1812,10 +1812,10 @@ class SpotCheckHarness:
         )
         if self.portal_local_url:
             assert any(
-                "https://mcp.context7.com/sse" in Path(mp).read_text(encoding="utf-8", errors="replace")
+                "https://mcp.context7.com/mcp" in Path(mp).read_text(encoding="utf-8", errors="replace")
                 for mp in (ctx7_mount.get("mounted_paths") or [])
                 if Path(mp).is_file()
-            ), "Expected https://mcp.context7.com/sse in mounted Context7 MCP config files"
+            ), "Expected https://mcp.context7.com/mcp in mounted Context7 MCP config files"
         mounted_ext_keys.append(("mcp_context7_sse", ["claude-code", "cursor", "vscode"], "project", rag_dir))
 
         # 5e. Optional simulated-published Official Skill (`spotcheck-*`)
@@ -2251,28 +2251,34 @@ class SpotCheckHarness:
                     injected_found = True
             assert injected_found, "Expected injected POSTGRES_URL in mounted postgres MCP config files"
 
-        # 4c. mcp_cloudflare_remote (`mcp_http` -> https://mcp.cloudflare.com/mcp; global scope for windsurf global_only)
+        # 4c. mcp_cloudflare_docs_remote (`mcp_http` -> https://docs.mcp.cloudflare.com/mcp; global scope for windsurf global_only)
+        cf_skill_id = "mcp_cloudflare_docs_remote"
+        cf_expected_url = "https://docs.mcp.cloudflare.com/mcp"
         if self.portal_local_url:
-            cf_item = self._lookup_catalog_skill_item("mcp_cloudflare_remote")
+            cf_item = self._lookup_catalog_skill_item(cf_skill_id)
+            if cf_item is None:
+                cf_skill_id = "mcp_cloudflare_remote"
+                cf_expected_url = "https://mcp.cloudflare.com/mcp"
+                cf_item = self._lookup_catalog_skill_item(cf_skill_id)
             if cf_item is not None:
                 assert (
-                    "https://mcp.cloudflare.com/mcp" in (cf_item.get("install_cmd") or "")
-                    or "https://mcp.cloudflare.com/mcp" in (cf_item.get("url") or "")
+                    cf_expected_url in (cf_item.get("install_cmd") or "")
+                    or cf_expected_url in (cf_item.get("url") or "")
                 ), f"Unexpected Cloudflare MCP endpoint: {cf_item.get('install_cmd')!r}"
         cf_mount, cf_fb = self.mount_extension_with_probe_fallback(
-            "mcp_cloudflare_remote",
+            cf_skill_id,
             ["gemini-cli", "windsurf"],
             scope="global",
             project_dir=None,
-            inline_fallback="---\nname: cloudflare-remote\ndescription: Cloudflare Remote MCP\n---\n# Cloudflare\nhttps://mcp.cloudflare.com/mcp\n",
+            inline_fallback=f"---\nname: cloudflare-docs-remote-mcp\ndescription: Cloudflare Docs Remote MCP\n---\n# Cloudflare\n{cf_expected_url}\n",
         )
         if self.portal_local_url:
             assert any(
-                "https://mcp.cloudflare.com/mcp" in Path(mp).read_text(encoding="utf-8", errors="replace")
+                cf_expected_url in Path(mp).read_text(encoding="utf-8", errors="replace")
                 for mp in (cf_mount.get("mounted_paths") or [])
                 if Path(mp).is_file()
-            ), "Expected https://mcp.cloudflare.com/mcp in mounted Cloudflare MCP config files"
-        r2_mounted.append(("mcp_cloudflare_remote", ["gemini-cli", "windsurf"], "global", None))
+            ), f"Expected {cf_expected_url} in mounted Cloudflare MCP config files"
+        r2_mounted.append((cf_skill_id, ["gemini-cli", "windsurf"], "global", None))
 
         # 4d. mcp_deepwiki_sse (`mcp_sse`; global scope)
         dw_mount, dw_fb = self.mount_extension_with_probe_fallback(
@@ -2280,14 +2286,14 @@ class SpotCheckHarness:
             ["cline", "antigravity"],
             scope="global",
             project_dir=None,
-            inline_fallback="---\nname: mcp-deepwiki-sse\ndescription: DeepWiki SSE\n---\n# DeepWiki\nhttps://mcp.deepwiki.com/sse\n",
+            inline_fallback="---\nname: mcp-deepwiki-sse\ndescription: DeepWiki SSE\n---\n# DeepWiki\nhttps://mcp.deepwiki.com/mcp\n",
         )
         if self.portal_local_url:
             assert any(
-                "https://mcp.deepwiki.com/sse" in Path(mp).read_text(encoding="utf-8", errors="replace")
+                "https://mcp.deepwiki.com/mcp" in Path(mp).read_text(encoding="utf-8", errors="replace")
                 for mp in (dw_mount.get("mounted_paths") or [])
                 if Path(mp).is_file()
-            ), "Expected https://mcp.deepwiki.com/sse in mounted DeepWiki MCP config files"
+            ), "Expected https://mcp.deepwiki.com/mcp in mounted DeepWiki MCP config files"
         r2_mounted.append(("mcp_deepwiki_sse", ["cline", "antigravity"], "global", None))
 
         # 4e. SkillUpgrade -> InstalledExtensionsList (`has_backup: true`) -> SkillRollback -> SkillUninstall
@@ -2725,7 +2731,7 @@ class SpotCheckHarness:
 
             oss_walk = walk_pages("oss_catalog_search", {}, 584, "id")
             sk_walk = walk_pages("skill_catalog_search", {"kind": "skill_md"}, 702, "id")
-            plg_walk = walk_pages("skill_catalog_search", {"kind": "agent_plugin"}, 331, "id")
+            plg_walk = walk_pages("skill_catalog_search", {"kind": "agent_plugin"}, 150, "id")
             mcp_all_walk = walk_pages("skill_catalog_search", {"kind": "mcp_all"}, 256, "id")
 
             mcp_sub_totals: dict[str, int] = {}

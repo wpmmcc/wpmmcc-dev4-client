@@ -636,6 +636,14 @@ fn compose_project_name_for_cid(cid: &str) -> String {
     format!("wpmmcc-{sanitized}")
 }
 
+fn resolve_managed_container_image(compose_yaml: Option<&str>, preset_base_image: &str) -> String {
+    compose_yaml
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|y| extract_compose_images_from_yaml(y).into_iter().next())
+        .unwrap_or_else(|| preset_base_image.to_string())
+}
+
 fn extra_tool_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(path_os) = std::env::var_os("PATH") {
@@ -1844,7 +1852,7 @@ impl CommandBus {
             },
             server_name,
             base_preset: preset.preset_id.clone(),
-            image: preset.base_image.clone(),
+            image: resolve_managed_container_image(compose_trimmed, &preset.base_image),
             binding_kind: if binding_kind.trim() == "git_repo" {
                 "git_repo".to_string()
             } else {
@@ -3783,6 +3791,9 @@ impl CommandBus {
                 let mut compose_content = String::new();
                 let mut df_content = None;
                 let mut requires_agent = false;
+                let mut verified_spec: Option<
+                    crate::fade_runtime::compose_app::VerifiedOssComposeSpec,
+                > = None;
 
                 if p.exists() && p.is_dir() {
                     for cname in ["docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"] {
@@ -3831,30 +3842,68 @@ impl CommandBus {
                     if let Some(hit) = snap.oss_items.iter().find(|it| {
                         it.url.eq_ignore_ascii_case(target)
                             || it.name.eq_ignore_ascii_case(target)
+                            || (!it.slug.trim().is_empty() && it.slug.eq_ignore_ascii_case(target))
                     }) {
-                        probe_tier = match hit.tier.as_str() {
-                            "L1" => "L1_compose",
-                            "L2" => "L2_readme_docker",
-                            "L3" => "L3_dockerfile",
-                            _ => "L4_zero_config_synthesis",
-                        }
-                        .to_string();
                         if !hit.recommended_preset.trim().is_empty() {
                             preset = hit.recommended_preset.clone();
                         }
-                        if hit.default_port > 0 {
-                            port = hit.default_port;
-                        } else if hit.delivery_form == "cli_desktop_tool" {
-                            port = 0;
+                        verified_spec =
+                            crate::fade_runtime::compose_app::verified_oss_standalone_compose_recipe(
+                                &hit.slug, &hit.url,
+                            )
+                            .or_else(|| {
+                                crate::fade_runtime::compose_app::verified_oss_standalone_compose_recipe(
+                                    &hit.name, target,
+                                )
+                            });
+                        if let Some(spec) = verified_spec {
+                            probe_tier = "L1_compose".to_string();
+                            port = spec.container_port;
+                            requires_agent = false;
+                            compose_content = spec.render_compose_yaml("18080");
+                        } else {
+                            probe_tier = match hit.tier.as_str() {
+                                "L1" => "L1_compose",
+                                "L2" => "L2_readme_docker",
+                                "L3" => "L3_dockerfile",
+                                _ => "L4_zero_config_synthesis",
+                            }
+                            .to_string();
+                            if probe_tier == "L4_zero_config_synthesis" {
+                                requires_agent = true;
+                            }
+                            if hit.default_port > 0 {
+                                port = hit.default_port;
+                            } else if hit.delivery_form == "cli_desktop_tool" {
+                                port = 0;
+                            }
                         }
                     } else {
-                        // Arbitrary Git URL heuristic + optional Agent assist recommendation for L4
-                        let tl = target.to_lowercase();
-                        if tl.contains("python") || tl.contains("agent") || tl.contains("llm") {
-                            preset = "python-ai".to_string();
-                            port = 8000;
+                        let repo_name_tail = target
+                            .trim_end_matches('/')
+                            .trim_end_matches(".git")
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(target);
+                        verified_spec =
+                            crate::fade_runtime::compose_app::verified_oss_standalone_compose_recipe(
+                                repo_name_tail,
+                                target,
+                            );
+                        if let Some(spec) = verified_spec {
+                            probe_tier = "L1_compose".to_string();
+                            port = spec.container_port;
+                            requires_agent = false;
+                            compose_content = spec.render_compose_yaml("18080");
+                        } else {
+                            // Arbitrary Git URL heuristic + optional Agent assist recommendation for L4
+                            let tl = target.to_lowercase();
+                            if tl.contains("python") || tl.contains("agent") || tl.contains("llm") {
+                                preset = "python-ai".to_string();
+                                port = 8000;
+                            }
+                            requires_agent = true;
                         }
-                        requires_agent = true;
                     }
                 }
 
@@ -3870,7 +3919,12 @@ impl CommandBus {
                     .rev()
                     .collect::<Vec<_>>()
                     .join("/");
-                let summary_note = if requires_agent {
+                let summary_note = if let Some(spec) = verified_spec {
+                    format!(
+                        "已匹配通过安全校验的独立 OCI 镜像 `{}`（容器端口 {}，HTTP 健康路径 `{}`），可直接一键拉起真实服务容器。",
+                        spec.image, spec.container_port, spec.health_path
+                    )
+                } else if requires_agent {
                     "已合成零配置容器蓝图；若上游仓库需自定义环境变量或构建步骤，可一键分配给探测到的 Agent 协助完成安装。".to_string()
                 } else {
                     format!("已完成 {probe_tier} 级自动探测并通过容器安全预检，可直接选择现有容器或自动创建容器安装。")
@@ -3904,13 +3958,19 @@ impl CommandBus {
                 if git_url.trim().is_empty() {
                     return Err(bad_req("开源项目 Git 地址不能为空"));
                 }
-                if let Ok((snap, _)) =
-                    Box::pin(self.resolve_official_catalog_for_read(None, false)).await
-                    && let Some(hit) = snap.oss_items.iter().find(|it| {
-                        it.url.eq_ignore_ascii_case(git_url.trim())
-                            || (!repo_name.trim().is_empty()
-                                && it.name.eq_ignore_ascii_case(repo_name.trim()))
-                    })
+                let catalog_hit = Box::pin(self.resolve_official_catalog_for_read(None, false))
+                    .await
+                    .ok()
+                    .and_then(|(snap, _)| {
+                        snap.oss_items.into_iter().find(|it| {
+                            it.url.eq_ignore_ascii_case(git_url.trim())
+                                || (!repo_name.trim().is_empty()
+                                    && (it.name.eq_ignore_ascii_case(repo_name.trim())
+                                        || (!it.slug.trim().is_empty()
+                                            && it.slug.eq_ignore_ascii_case(repo_name.trim()))))
+                        })
+                    });
+                if let Some(ref hit) = catalog_hit
                     && hit.delivery_form == "cli_desktop_tool"
                 {
                     return Err(bad_req(format!(
@@ -3934,8 +3994,76 @@ impl CommandBus {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
+                let need_agent = force_agent_assist.unwrap_or(false);
+                let mut deployed_verified: Option<(
+                    crate::fade_runtime::compose_app::VerifiedOssComposeSpec,
+                    u16,
+                )> = None;
 
                 if active_cid.is_none() && *auto_create_container {
+                    let verified_spec = if !need_agent {
+                        catalog_hit
+                            .as_ref()
+                            .and_then(|hit| {
+                                crate::fade_runtime::compose_app::verified_oss_standalone_compose_recipe(
+                                    &hit.slug, &hit.url,
+                                )
+                                .or_else(|| {
+                                    crate::fade_runtime::compose_app::verified_oss_standalone_compose_recipe(
+                                        &hit.name, &hit.url,
+                                    )
+                                })
+                            })
+                            .or_else(|| {
+                                crate::fade_runtime::compose_app::verified_oss_standalone_compose_recipe(
+                                    &effective_name,
+                                    git_url.trim(),
+                                )
+                            })
+                    } else {
+                        None
+                    };
+
+                    let (req_host_port, req_container_port, req_compose_yaml) =
+                        if let Some(spec) = verified_spec {
+                            let used_ports: BTreeSet<u16> =
+                                read_json_vec::<ManagedContainerRecord>(&containers_file)
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|c| c.host_port)
+                                    .collect();
+                            let mut chosen_port = 0u16;
+                            for _ in 0..16 {
+                                if let Ok(listener) = StdTcpListener::bind(("127.0.0.1", 0))
+                                    && let Ok(addr) = listener.local_addr()
+                                {
+                                    let p = addr.port();
+                                    drop(listener);
+                                    if p > 0 && !used_ports.contains(&p) {
+                                        chosen_port = p;
+                                        break;
+                                    }
+                                }
+                            }
+                            if chosen_port == 0 {
+                                return Err(CommandError {
+                                    code: ErrorCode::ResourceBusy,
+                                    message: "无法为独立开源服务容器分配可用本机回环端口".into(),
+                                    hint: "请检查本机端口占用后重试。".into(),
+                                    retryable: true,
+                                });
+                            }
+                            let yaml = spec.render_compose_yaml(&chosen_port.to_string());
+                            deployed_verified = Some((spec, chosen_port));
+                            (
+                                Some(chosen_port),
+                                Some(spec.container_port),
+                                Some(yaml),
+                            )
+                        } else {
+                            (None, None, None)
+                        };
+
                     let create_req = CommandRequest::ContainerCreate {
                         name: format!("oss-{}", effective_name.replace('/', "-")),
                         target_kind: target_kind
@@ -3950,9 +4078,9 @@ impl CommandBus {
                         project_id: None,
                         project_dir: None,
                         env_stage: None,
-                        host_port: None,
-                        container_port: None,
-                        compose_yaml: None,
+                        host_port: req_host_port,
+                        container_port: req_container_port,
+                        compose_yaml: req_compose_yaml,
                     };
                     let created_val =
                         match Box::pin(self.handle_v2_hub_command(caller, project_dir, &create_req))
@@ -4015,7 +4143,6 @@ impl CommandBus {
                     return Err(bad_req("请选择一个现有容器，或开启自动创建容器 (auto_create_container=true)"));
                 }
 
-                let need_agent = force_agent_assist.unwrap_or(false);
                 let mut created_task: Option<TemplateInstallTask> = None;
                 if need_agent {
                     let agent = fallback_agent_id
@@ -4040,6 +4167,22 @@ impl CommandBus {
                         Box::pin(self.handle_v2_hub_command(caller, project_dir, &task_req))
                             .await?;
                     created_task = serde_json::from_value(t_val["task"].clone()).ok();
+                }
+
+                if let Some((spec, chosen_port)) = deployed_verified {
+                    return Ok(json!({
+                        "installed": true,
+                        "repo_name": effective_name,
+                        "git_url": git_url.trim(),
+                        "container_id": active_cid,
+                        "deployed_image": spec.image,
+                        "host_port": chosen_port,
+                        "health_path": spec.health_path,
+                        "access_url": format!("http://127.0.0.1:{chosen_port}"),
+                        "application_id": null,
+                        "deployment_id": null,
+                        "delegated_task": created_task,
+                    }));
                 }
 
                 // A repository binding or delegated task has no engine installation receipt.
@@ -8619,6 +8762,94 @@ exit 1
         let th_data = tool_hit.data.unwrap();
         assert_eq!(th_data["total"], 1);
         assert_eq!(th_data["items"][0]["slug"], "legacy-sse");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn oss_repo_probe_detects_verified_standalone_recipe_and_resolves_compose_image() {
+        let tmp = std::env::temp_dir().join(format!("wpmmcc-oss-probe-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let prof = ProfileConfig::resolve_with_home(&tmp, Some("ossprobe"));
+        let bus = CommandBus::new_test_unlocked(prof);
+
+        // 1. Verified standalone OSS URL (`uptime-kuma`) resolves directly to L1_compose without Agent assist
+        let probe_kuma = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::OssRepoProbe {
+                    git_url_or_path: "https://github.com/louislam/uptime-kuma".into(),
+                },
+            )
+            .await;
+        assert!(probe_kuma.ok, "{:?}", probe_kuma.error);
+        let kuma = probe_kuma.data.unwrap();
+        assert_eq!(kuma["probe_tier"], "L1_compose");
+        assert_eq!(kuma["requires_agent_assist"], false);
+        assert_eq!(kuma["detected_port"], 3001);
+        assert_eq!(kuma["passed_security_preflight"], true);
+        let kuma_note = kuma["summary_note"].as_str().unwrap_or("");
+        assert!(
+            kuma_note.contains("docker.io/louislam/uptime-kuma:1.23.16"),
+            "summary_note must mention verified OCI image: {kuma_note}"
+        );
+
+        // 2. Verified standalone OSS URL (`minio`) detects port 9000 and /minio/health/live
+        let probe_minio = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::OssRepoProbe {
+                    git_url_or_path: "https://github.com/minio/minio".into(),
+                },
+            )
+            .await;
+        assert!(probe_minio.ok, "{:?}", probe_minio.error);
+        let minio = probe_minio.data.unwrap();
+        assert_eq!(minio["probe_tier"], "L1_compose");
+        assert_eq!(minio["requires_agent_assist"], false);
+        assert_eq!(minio["detected_port"], 9000);
+        let minio_note = minio["summary_note"].as_str().unwrap_or("");
+        assert!(minio_note.contains("/minio/health/live"), "note={minio_note}");
+
+        // 3. Arbitrary unverified repo URL falls back cleanly to L4 with Agent assist
+        let probe_unknown = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::OssRepoProbe {
+                    git_url_or_path: "https://github.com/example-org/custom-monorepo".into(),
+                },
+            )
+            .await;
+        assert!(probe_unknown.ok, "{:?}", probe_unknown.error);
+        let unk = probe_unknown.data.unwrap();
+        assert_eq!(unk["probe_tier"], "L4_zero_config_synthesis");
+        assert_eq!(unk["requires_agent_assist"], true);
+
+        // 4. ManagedContainerRecord.image uses extracted primary Compose image when compose_yaml is provided
+        let spec = crate::fade_runtime::compose_app::verified_oss_standalone_compose_recipe(
+            "uptime-kuma",
+            "https://github.com/louislam/uptime-kuma",
+        )
+        .unwrap();
+        let yaml = spec.render_compose_yaml("18501");
+        assert_eq!(
+            resolve_managed_container_image(Some(&yaml), "node:20-alpine"),
+            "docker.io/louislam/uptime-kuma:1.23.16"
+        );
+        assert_eq!(
+            resolve_managed_container_image(None, "node:20-alpine"),
+            "node:20-alpine"
+        );
+
+        let proj_name = compose_project_name_for_cid("ctr_AbC123_XYZ");
+        assert!(
+            proj_name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

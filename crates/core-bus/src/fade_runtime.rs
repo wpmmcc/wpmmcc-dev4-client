@@ -48,7 +48,7 @@ fn app_proc_map() -> &'static Mutex<BTreeMap<String, Child>> {
 mod revocation;
 mod ownership;
 mod policy_sync;
-mod compose_app;
+pub(crate) mod compose_app;
 mod app_backup;
 mod remote_app;
 mod direct_move;

@@ -24,7 +24,8 @@ use wpmmcc_protocol::{
     AgentExtendedConfig, CommandError, CustomMcpMountReq, ErrorCode, FadeAction,
     FadeWorkspaceType, InstalledExtensionRecord as ProtocolInstalledExtensionRecord,
     InstalledExtensionsListResp, OfficialSkillCatalogDto, OfficialSkillItemDto, PluginBundleSpec,
-    PluginSkillEntry, SkillCatalogItem, SkillGateVerdict, SkillRollbackReq,
+    PluginMcpEntry, PluginSkillEntry, PluginSlashCommandEntry, SkillCatalogItem, SkillGateVerdict,
+    SkillRollbackReq,
 };
 
 use crate::{CallerContext, CommandBus};
@@ -275,12 +276,18 @@ mod r15_lifecycle {
             || trimmed.starts_with("<body")
     }
 
-    fn candidate_raw_urls(url: &str, slug: &str, kind: &str) -> Vec<String> {
+    pub(super) fn candidate_raw_urls(url: &str, slug: &str, kind: &str) -> Vec<String> {
         let trimmed = url.trim().trim_end_matches('/');
         let mut candidates = Vec::new();
         if trimmed.starts_with("https://raw.githubusercontent.com/") {
             if trimmed.ends_with(".md") || trimmed.ends_with(".json") {
                 candidates.push(trimmed.to_string());
+            } else if kind == "agent_plugin" {
+                candidates.push(format!("{trimmed}/.claude-plugin/plugin.json"));
+                candidates.push(format!("{trimmed}/plugin.json"));
+                candidates.push(format!("{trimmed}/gemini-extension.json"));
+                candidates.push(format!("{trimmed}/SKILL.md"));
+                candidates.push(format!("{trimmed}/README.md"));
             } else {
                 candidates.push(format!("{trimmed}/SKILL.md"));
                 candidates.push(format!("{trimmed}/README.md"));
@@ -292,7 +299,7 @@ mod r15_lifecycle {
             let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
             if segs.len() >= 4 && (segs[2] == "tree" || segs[2] == "blob") {
                 let owner = segs[0];
-                let repo = segs[1];
+                let repo = segs[1].strip_suffix(".git").unwrap_or(segs[1]);
                 let branch = segs[3];
                 let subpath = segs[4..].join("/");
                 if segs[2] == "blob" {
@@ -308,6 +315,9 @@ mod r15_lifecycle {
                             "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/plugin.json"
                         ));
                         candidates.push(format!(
+                            "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/gemini-extension.json"
+                        ));
+                        candidates.push(format!(
                             "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/README.md"
                         ));
                     } else {
@@ -321,6 +331,22 @@ mod r15_lifecycle {
                             "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/README.md"
                         ));
                     }
+                } else if kind == "agent_plugin" {
+                    candidates.push(format!(
+                        "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{subpath}/.claude-plugin/plugin.json"
+                    ));
+                    candidates.push(format!(
+                        "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{subpath}/plugin.json"
+                    ));
+                    candidates.push(format!(
+                        "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{subpath}/gemini-extension.json"
+                    ));
+                    candidates.push(format!(
+                        "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{subpath}/SKILL.md"
+                    ));
+                    candidates.push(format!(
+                        "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{subpath}/README.md"
+                    ));
                 } else {
                     candidates.push(format!(
                         "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{subpath}/SKILL.md"
@@ -333,27 +359,32 @@ mod r15_lifecycle {
             }
             if segs.len() >= 2 {
                 let owner = segs[0];
-                let repo = segs[1];
-                if kind == "agent_plugin" {
-                    candidates.push(format!(
-                        "https://raw.githubusercontent.com/{owner}/{repo}/main/.claude-plugin/plugin.json"
-                    ));
-                    candidates.push(format!(
-                        "https://raw.githubusercontent.com/{owner}/{repo}/main/plugin.json"
-                    ));
-                    candidates.push(format!(
-                        "https://raw.githubusercontent.com/{owner}/{repo}/main/README.md"
-                    ));
-                } else {
-                    candidates.push(format!(
-                        "https://raw.githubusercontent.com/{owner}/{repo}/main/skills/{slug}/SKILL.md"
-                    ));
-                    candidates.push(format!(
-                        "https://raw.githubusercontent.com/{owner}/{repo}/main/SKILL.md"
-                    ));
-                    candidates.push(format!(
-                        "https://raw.githubusercontent.com/{owner}/{repo}/main/README.md"
-                    ));
+                let repo = segs[1].strip_suffix(".git").unwrap_or(segs[1]);
+                for branch in ["main", "master"] {
+                    if kind == "agent_plugin" {
+                        candidates.push(format!(
+                            "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/.claude-plugin/plugin.json"
+                        ));
+                        candidates.push(format!(
+                            "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/plugin.json"
+                        ));
+                        candidates.push(format!(
+                            "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/gemini-extension.json"
+                        ));
+                        candidates.push(format!(
+                            "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/README.md"
+                        ));
+                    } else {
+                        candidates.push(format!(
+                            "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/skills/{slug}/SKILL.md"
+                        ));
+                        candidates.push(format!(
+                            "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/SKILL.md"
+                        ));
+                        candidates.push(format!(
+                            "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/README.md"
+                        ));
+                    }
                 }
                 return candidates;
             }
@@ -507,6 +538,97 @@ mod r15_lifecycle {
         Ok(())
     }
 
+    fn is_valid_env_var_name(key: &str) -> bool {
+        let mut chars = key.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        (first.is_ascii_alphabetic() || first == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+
+    fn docker_run_args_already_forward_env(cmd_args: &[String], key: &str) -> bool {
+        let mut idx = 1;
+        while idx < cmd_args.len() {
+            let arg = cmd_args[idx].as_str();
+            if arg == "--" {
+                break;
+            }
+            if arg == "-e" || arg == "--env" {
+                if let Some(next) = cmd_args.get(idx + 1) {
+                    let name = next.split('=').next().unwrap_or("");
+                    if name == key {
+                        return true;
+                    }
+                }
+                idx += 2;
+                continue;
+            }
+            if let Some(rest) = arg.strip_prefix("--env=") {
+                let name = rest.split('=').next().unwrap_or("");
+                if name == key {
+                    return true;
+                }
+            } else if let Some(rest) = arg.strip_prefix("-e=") {
+                let name = rest.split('=').next().unwrap_or("");
+                if name == key {
+                    return true;
+                }
+            } else if arg.starts_with("-e") && arg.len() > 2 {
+                let rest = &arg[2..];
+                let name = rest.split('=').next().unwrap_or("");
+                if name == key {
+                    return true;
+                }
+            }
+            idx += 1;
+        }
+        false
+    }
+
+    pub(super) fn inject_docker_run_env_flags_if_needed(
+        cmd_bin: &str,
+        cmd_args: &mut Vec<String>,
+        env_vars: &BTreeMap<String, String>,
+    ) -> Result<(), CommandError> {
+        let bin_name = cmd_bin
+            .trim()
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(
+            bin_name.as_str(),
+            "docker" | "docker.exe" | "podman" | "podman.exe"
+        ) {
+            return Ok(());
+        }
+        if cmd_args.first().map(String::as_str) != Some("run") {
+            return Ok(());
+        }
+        let mut flags_to_insert: Vec<String> = Vec::new();
+        for (key, val) in env_vars {
+            if val.trim().is_empty() {
+                continue;
+            }
+            if !is_valid_env_var_name(key) {
+                return Err(ext_err(
+                    ErrorCode::GuardrailSecretDetected,
+                    format!("Docker MCP 环境变量名 `{key}` 包含非法字符，已拦截挂载"),
+                    "环境变量名必须符合 ^[A-Za-z_][A-Za-z0-9_]*$ 规范。",
+                ));
+            }
+            if !docker_run_args_already_forward_env(cmd_args, key) {
+                flags_to_insert.push("-e".to_string());
+                flags_to_insert.push(key.clone());
+            }
+        }
+        if !flags_to_insert.is_empty() {
+            cmd_args.splice(1..1, flags_to_insert);
+        }
+        Ok(())
+    }
+
     fn workspace_partition_file_path(bus: &CommandBus, workspace_id: &str) -> PathBuf {
         let safe: String = workspace_id
             .chars()
@@ -637,17 +759,18 @@ mod r15_lifecycle {
         if let Some(raw_override) = inline_content_override
             && !raw_override.trim().is_empty()
         {
-            if !pinned_sha.is_empty()
-                && !sha256_hex(raw_override.as_bytes()).eq_ignore_ascii_case(pinned_sha)
-            {
-                return Err(ext_err(
-                    ErrorCode::GuardrailSecretDetected,
-                    format!(
-                        "扩展 `{}` 内联内容 SHA-256 校验不匹配（期望 {pinned_sha}），已拦截挂载",
-                        item.id
-                    ),
-                    "请刷新官方签名目录快照后重试。",
-                ));
+            if !pinned_sha.is_empty() {
+                let actual_sha = sha256_hex(raw_override.as_bytes());
+                if !actual_sha.eq_ignore_ascii_case(pinned_sha) {
+                    return Err(ext_err(
+                        ErrorCode::GuardrailSecretDetected,
+                        format!(
+                            "扩展 `{}` 内联内容 SHA-256 校验不匹配（期望 {pinned_sha}，实际 {actual_sha}），已拦截挂载",
+                            item.id
+                        ),
+                        "请刷新官方签名目录快照后重试。",
+                    ));
+                }
             }
             return Ok((raw_override.to_string(), "inline_verified_override".to_string()));
         }
@@ -703,8 +826,7 @@ mod r15_lifecycle {
                 let manifest_opt = item
                     .plugin_manifest_json
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                    .filter(|s| !s.trim().is_empty());
                 if let Some(manifest_json) = manifest_opt {
                     let payload = if !item.skill_markdown.trim().is_empty() {
                         item.skill_markdown.as_str()
@@ -713,14 +835,16 @@ mod r15_lifecycle {
                     };
                     if !pinned_sha.is_empty() {
                         let m_sha = sha256_hex(manifest_json.as_bytes());
+                        let m_trim_sha = sha256_hex(manifest_json.trim().as_bytes());
                         let p_sha = sha256_hex(payload.as_bytes());
                         if !m_sha.eq_ignore_ascii_case(pinned_sha)
+                            && !m_trim_sha.eq_ignore_ascii_case(pinned_sha)
                             && !p_sha.eq_ignore_ascii_case(pinned_sha)
                         {
                             return Err(ext_err(
                                 ErrorCode::GuardrailSecretDetected,
                                 format!(
-                                    "插件 `{}` 签名快照内容 SHA-256 不匹配（期望 {pinned_sha}），已拦截挂载",
+                                    "插件 `{}` 签名快照内容 SHA-256 不匹配（期望 {pinned_sha}，实际 {m_sha}），已拦截挂载",
                                     item.id
                                 ),
                                 "请重新同步官方目录快照。",
@@ -763,17 +887,18 @@ mod r15_lifecycle {
                 for url in &candidates {
                     match fetch_upstream_text(url).await {
                         Ok(body) => {
-                            if !pinned_sha.is_empty()
-                                && !sha256_hex(body.as_bytes()).eq_ignore_ascii_case(pinned_sha)
-                            {
-                                return Err(ext_err(
-                                    ErrorCode::GuardrailSecretDetected,
-                                    format!(
-                                        "上游插件 `{}` 内容 SHA-256 校验失败（期望 {pinned_sha}），已 Fail-Closed 拦截",
-                                        item.id
-                                    ),
-                                    "检测到上游内容与官方钉扎哈希不一致。",
-                                ));
+                            if !pinned_sha.is_empty() {
+                                let actual_sha = sha256_hex(body.as_bytes());
+                                if !actual_sha.eq_ignore_ascii_case(pinned_sha) {
+                                    return Err(ext_err(
+                                        ErrorCode::GuardrailSecretDetected,
+                                        format!(
+                                            "上游插件 `{}` ({url}) 内容 SHA-256 校验失败（期望 {pinned_sha}，实际 {actual_sha}），已 Fail-Closed 拦截",
+                                            item.id
+                                        ),
+                                        "检测到上游内容与官方钉扎哈希不一致。",
+                                    ));
+                                }
                             }
                             return Ok((body, format!("upstream_https:{url}")));
                         }
@@ -823,17 +948,18 @@ mod r15_lifecycle {
                 for url in &candidates {
                     match fetch_upstream_text(url).await {
                         Ok(body) => {
-                            if !pinned_sha.is_empty()
-                                && !sha256_hex(body.as_bytes()).eq_ignore_ascii_case(pinned_sha)
-                            {
-                                return Err(ext_err(
-                                    ErrorCode::GuardrailSecretDetected,
-                                    format!(
-                                        "上游扩展 `{}` 内容 SHA-256 校验失败（期望 {pinned_sha}），已 Fail-Closed 拦截",
-                                        item.id
-                                    ),
-                                    "检测到上游内容与官方钉扎哈希不一致。",
-                                ));
+                            if !pinned_sha.is_empty() {
+                                let actual_sha = sha256_hex(body.as_bytes());
+                                if !actual_sha.eq_ignore_ascii_case(pinned_sha) {
+                                    return Err(ext_err(
+                                        ErrorCode::GuardrailSecretDetected,
+                                        format!(
+                                            "上游扩展 `{}` ({url}) 内容 SHA-256 校验失败（期望 {pinned_sha}，实际 {actual_sha}），已 Fail-Closed 拦截",
+                                            item.id
+                                        ),
+                                        "检测到上游内容与官方钉扎哈希不一致。",
+                                    ));
+                                }
                             }
                             return Ok((body, format!("upstream_https:{url}")));
                         }
@@ -853,7 +979,400 @@ mod r15_lifecycle {
         }
     }
 
-    fn build_plugin_bundle_for_item(
+    fn parse_string_kv_map(val: Option<&Value>) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        if let Some(obj) = val.and_then(Value::as_object) {
+            for (k, v) in obj {
+                let key = k.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                let s = match v {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(b) => Some(b.to_string()),
+                    _ => None,
+                };
+                if let Some(val_str) = s {
+                    out.insert(key.to_string(), val_str);
+                }
+            }
+        }
+        out
+    }
+
+    fn parse_manifest_mcp_server_entry(srv_val: &Value) -> Option<PluginMcpEntry> {
+        let obj = srv_val.as_object()?;
+        let mut command: Option<String> = None;
+        let mut args: Vec<String> = Vec::new();
+        if let Some(cmd_val) = obj.get("command") {
+            match cmd_val {
+                Value::String(s) if !s.trim().is_empty() => {
+                    command = Some(s.trim().to_string());
+                }
+                Value::Array(arr) => {
+                    let mut iter = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(first) = iter.next() {
+                        command = Some(first.to_string());
+                        args.extend(iter.map(str::to_string));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(arg_arr) = obj.get("args").and_then(Value::as_array) {
+            for a in arg_arr {
+                match a {
+                    Value::String(s) => args.push(s.clone()),
+                    Value::Number(n) => args.push(n.to_string()),
+                    Value::Bool(b) => args.push(b.to_string()),
+                    _ => {}
+                }
+            }
+        }
+
+        let http_url = obj
+            .get("httpUrl")
+            .or_else(|| obj.get("http_url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let sse_url = obj
+            .get("sseUrl")
+            .or_else(|| obj.get("sse_url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let generic_url = obj
+            .get("url")
+            .or_else(|| obj.get("serverUrl"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let url = generic_url
+            .clone()
+            .or_else(|| http_url.clone())
+            .or_else(|| sse_url.clone());
+
+        if command.is_none() && url.is_none() {
+            return None;
+        }
+
+        let raw_transport = obj
+            .get("type")
+            .or_else(|| obj.get("transport"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .map(str::to_ascii_lowercase);
+        let transport = match raw_transport.as_deref() {
+            Some("sse" | "mcp_sse") => "sse".to_string(),
+            Some(
+                "http" | "mcp_http" | "streamable_http" | "streamable-http" | "streamablehttp"
+                | "remote",
+            ) => "http".to_string(),
+            Some("stdio" | "mcp_stdio" | "local") => "stdio".to_string(),
+            _ if command.is_some() => "stdio".to_string(),
+            _ if sse_url.is_some() => "sse".to_string(),
+            _ if http_url.is_some() => "http".to_string(),
+            _ if url.as_deref().is_some_and(|u| {
+                let low = u.to_ascii_lowercase();
+                low.ends_with("/sse") || low.contains("/sse?")
+            }) =>
+            {
+                "sse".to_string()
+            }
+            _ if url.is_some() => "http".to_string(),
+            _ => "stdio".to_string(),
+        };
+
+        let env = parse_string_kv_map(obj.get("env").or_else(|| obj.get("environment")));
+        let headers = parse_string_kv_map(
+            obj.get("headers")
+                .or_else(|| obj.get("http_headers"))
+                .or_else(|| obj.get("httpHeaders")),
+        );
+
+        let spec = McpExtensionSpec {
+            transport,
+            command,
+            args,
+            url,
+            env,
+            headers,
+        };
+        Some(PluginMcpEntry {
+            transport: spec.transport,
+            command: spec.command,
+            args: spec.args,
+            url: spec.url,
+            env: spec.env,
+            headers: spec.headers,
+        })
+    }
+
+    fn parse_mcp_servers_map(map: &serde_json::Map<String, Value>) -> BTreeMap<String, PluginMcpEntry> {
+        let mut mcp_servers = BTreeMap::new();
+        if let Some(servers_obj) = map
+            .get("mcpServers")
+            .or_else(|| map.get("mcp_servers"))
+            .and_then(Value::as_object)
+        {
+            for (srv_name, srv_val) in servers_obj {
+                let clean_srv = srv_name.trim();
+                if clean_srv.is_empty() {
+                    continue;
+                }
+                if let Some(entry) = parse_manifest_mcp_server_entry(srv_val) {
+                    mcp_servers.insert(clean_srv.to_string(), entry);
+                }
+            }
+        }
+        mcp_servers
+    }
+
+    fn parse_plugin_manifest_spec(
+        raw: &str,
+        item: &SkillCatalogItem,
+        safe_slug: &str,
+    ) -> Option<PluginBundleSpec> {
+        let trimmed = raw.trim();
+        if !trimmed.starts_with('{') {
+            return None;
+        }
+        let Value::Object(map) = serde_json::from_str::<Value>(trimmed).ok()? else {
+            return None;
+        };
+
+        if let Ok(mut parsed) = serde_json::from_str::<PluginBundleSpec>(trimmed) {
+            if parsed.slug.trim().is_empty() {
+                parsed.slug = safe_slug.to_string();
+            }
+            if parsed.plugin_id.trim().is_empty() {
+                parsed.plugin_id = item.id.clone();
+            }
+            if parsed.name.trim().is_empty() {
+                parsed.name = if item.name.trim().is_empty() {
+                    safe_slug.to_string()
+                } else {
+                    item.name.clone()
+                };
+            }
+            if parsed.version.trim().is_empty() {
+                parsed.version = if item.version.trim().is_empty() {
+                    "1.0.0".to_string()
+                } else {
+                    item.version.clone()
+                };
+            }
+            if parsed.description.trim().is_empty() {
+                parsed.description = item.description.clone();
+            }
+            if parsed.mcp_servers.is_empty() && map.contains_key("mcpServers") {
+                parsed.mcp_servers = parse_mcp_servers_map(&map);
+            }
+            return Some(parsed);
+        }
+
+        // Real Claude plugin manifests (`.claude-plugin/plugin.json` / `plugin.json`)
+        // and Gemini CLI Extension manifests (`gemini-extension.json`).
+        let is_recognized_manifest = map.contains_key("mcpServers")
+            || map.contains_key("mcp_servers")
+            || map.contains_key("contextFileName")
+            || map.contains_key("skills")
+            || map.contains_key("commands")
+            || map.contains_key("slash_commands")
+            || map.contains_key("rules")
+            || map.contains_key("rules_markdown")
+            || (map
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+                && (map.contains_key("version") || map.contains_key("description")));
+        if !is_recognized_manifest {
+            return None;
+        }
+
+        let name = map
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if item.name.trim().is_empty() {
+                    safe_slug.to_string()
+                } else {
+                    item.name.clone()
+                }
+            });
+        let version = map
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if item.version.trim().is_empty() {
+                    "1.0.0".to_string()
+                } else {
+                    item.version.clone()
+                }
+            });
+        let description = map
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| item.description.clone());
+
+        let mcp_servers = parse_mcp_servers_map(&map);
+
+        let mut skills = Vec::new();
+        if let Some(skills_arr) = map.get("skills").and_then(Value::as_array) {
+            for sk_val in skills_arr {
+                if let Some(sk_obj) = sk_val.as_object() {
+                    let sk_slug = sk_obj
+                        .get("slug")
+                        .or_else(|| sk_obj.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|s| sanitize_slug(s).ok());
+                    let sk_md = sk_obj
+                        .get("markdown")
+                        .or_else(|| sk_obj.get("content"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let (Some(slug_s), Some(md_s)) = (sk_slug, sk_md) {
+                        skills.push(PluginSkillEntry {
+                            slug: slug_s,
+                            markdown: md_s.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut slash_commands = Vec::new();
+        if let Some(cmds_val) = map.get("slash_commands").or_else(|| map.get("commands")) {
+            match cmds_val {
+                Value::Array(cmds_arr) => {
+                    for cmd_val in cmds_arr {
+                        if let Some(cmd_obj) = cmd_val.as_object() {
+                            let cmd_name = cmd_obj
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .map(|s| s.trim_start_matches('/'))
+                                .filter(|s| !s.is_empty())
+                                .and_then(|s| sanitize_slug(s).ok());
+                            let cmd_md = cmd_obj
+                                .get("markdown")
+                                .or_else(|| cmd_obj.get("content"))
+                                .or_else(|| cmd_obj.get("prompt"))
+                                .or_else(|| cmd_obj.get("description"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if let (Some(c_name), Some(c_md)) = (cmd_name, cmd_md) {
+                                slash_commands.push(PluginSlashCommandEntry {
+                                    name: c_name,
+                                    markdown: c_md.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+                Value::Object(cmds_obj) => {
+                    for (raw_name, cmd_val) in cmds_obj {
+                        let cmd_name = sanitize_slug(raw_name.trim().trim_start_matches('/')).ok();
+                        let cmd_md = match cmd_val {
+                            Value::String(s) => {
+                                let t = s.trim();
+                                if !t.is_empty() && !t.starts_with("./") && !t.starts_with("../") {
+                                    Some(t)
+                                } else {
+                                    None
+                                }
+                            }
+                            Value::Object(cmd_obj) => cmd_obj
+                                .get("markdown")
+                                .or_else(|| cmd_obj.get("content"))
+                                .or_else(|| cmd_obj.get("prompt"))
+                                .or_else(|| cmd_obj.get("description"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty()),
+                            _ => None,
+                        };
+                        if let (Some(c_name), Some(c_md)) = (cmd_name, cmd_md) {
+                            slash_commands.push(PluginSlashCommandEntry {
+                                name: c_name,
+                                markdown: c_md.to_string(),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let rules_markdown = map
+            .get("rules_markdown")
+            .or_else(|| map.get("rulesMarkdown"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| match map.get("rules") {
+                Some(Value::String(s)) => {
+                    let t = s.trim();
+                    if !t.is_empty() && !t.starts_with("./") && !t.starts_with("../") {
+                        Some(t.to_string())
+                    } else {
+                        None
+                    }
+                }
+                Some(Value::Array(arr)) => {
+                    let lines: Vec<String> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.starts_with("./") && !s.starts_with("../"))
+                        .map(str::to_string)
+                        .collect();
+                    if lines.is_empty() {
+                        None
+                    } else {
+                        Some(lines.join("\n"))
+                    }
+                }
+                _ => None,
+            });
+
+        Some(PluginBundleSpec {
+            plugin_id: item.id.clone(),
+            slug: safe_slug.to_string(),
+            name,
+            version,
+            description,
+            skills,
+            mcp_servers,
+            rules_markdown,
+            slash_commands,
+        })
+    }
+
+    pub(super) fn build_plugin_bundle_for_item(
         item: &SkillCatalogItem,
         safe_slug: &str,
         body: &str,
@@ -863,26 +1382,11 @@ mod r15_lifecycle {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            && let Ok(mut parsed) = serde_json::from_str::<PluginBundleSpec>(raw_manifest)
+            && let Some(parsed) = parse_plugin_manifest_spec(raw_manifest, item, safe_slug)
         {
-            if parsed.slug.trim().is_empty() {
-                parsed.slug = safe_slug.to_string();
-            }
-            if parsed.plugin_id.trim().is_empty() {
-                parsed.plugin_id = item.id.clone();
-            }
-            if parsed.name.trim().is_empty() {
-                parsed.name = item.name.clone();
-            }
             return parsed;
         }
-        if let Ok(mut parsed) = serde_json::from_str::<PluginBundleSpec>(body.trim()) {
-            if parsed.slug.trim().is_empty() {
-                parsed.slug = safe_slug.to_string();
-            }
-            if parsed.plugin_id.trim().is_empty() {
-                parsed.plugin_id = item.id.clone();
-            }
+        if let Some(parsed) = parse_plugin_manifest_spec(body, item, safe_slug) {
             return parsed;
         }
         PluginBundleSpec {
@@ -1328,6 +1832,7 @@ mod r15_lifecycle {
                                 &mut cmd_args,
                                 env_vars,
                             )?;
+                            inject_docker_run_env_flags_if_needed(&cmd_bin, &mut cmd_args, env_vars)?;
                             let spec = McpExtensionSpec {
                                 transport: "stdio".to_string(),
                                 command: Some(cmd_bin.clone()),
@@ -2559,6 +3064,7 @@ mod r15_lifecycle {
                 &mut parsed_args,
                 &req.env_vars,
             )?;
+            inject_docker_run_env_flags_if_needed(&cmd_bin, &mut parsed_args, &req.env_vars)?;
             let spec = McpExtensionSpec {
                 transport: "stdio".to_string(),
                 command: Some(cmd_bin),
@@ -3294,5 +3800,305 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn candidate_raw_urls_probes_subdir_plugin_and_gemini_extension_manifests() {
+        let subdir_plugin_urls = r15_lifecycle::candidate_raw_urls(
+            "https://github.com/anthropics/claude-plugins-official/tree/main/plugins/code-review",
+            "code-review",
+            "agent_plugin",
+        );
+        assert_eq!(
+            subdir_plugin_urls,
+            vec![
+                "https://raw.githubusercontent.com/anthropics/claude-plugins-official/main/plugins/code-review/.claude-plugin/plugin.json",
+                "https://raw.githubusercontent.com/anthropics/claude-plugins-official/main/plugins/code-review/plugin.json",
+                "https://raw.githubusercontent.com/anthropics/claude-plugins-official/main/plugins/code-review/gemini-extension.json",
+                "https://raw.githubusercontent.com/anthropics/claude-plugins-official/main/plugins/code-review/SKILL.md",
+                "https://raw.githubusercontent.com/anthropics/claude-plugins-official/main/plugins/code-review/README.md",
+            ]
+        );
+
+        let subdir_skill_urls = r15_lifecycle::candidate_raw_urls(
+            "https://github.com/anthropics/skills/tree/main/skills/docx",
+            "docx",
+            "skill_md",
+        );
+        assert_eq!(
+            subdir_skill_urls,
+            vec![
+                "https://raw.githubusercontent.com/anthropics/skills/main/skills/docx/SKILL.md",
+                "https://raw.githubusercontent.com/anthropics/skills/main/skills/docx/README.md",
+            ]
+        );
+
+        let branch_root_plugin_urls = r15_lifecycle::candidate_raw_urls(
+            "https://github.com/gemini-cli-extensions/nanobanana/tree/release",
+            "nanobanana",
+            "agent_plugin",
+        );
+        assert_eq!(
+            branch_root_plugin_urls,
+            vec![
+                "https://raw.githubusercontent.com/gemini-cli-extensions/nanobanana/release/.claude-plugin/plugin.json",
+                "https://raw.githubusercontent.com/gemini-cli-extensions/nanobanana/release/plugin.json",
+                "https://raw.githubusercontent.com/gemini-cli-extensions/nanobanana/release/gemini-extension.json",
+                "https://raw.githubusercontent.com/gemini-cli-extensions/nanobanana/release/README.md",
+            ]
+        );
+
+        let repo_root_plugin_urls = r15_lifecycle::candidate_raw_urls(
+            "https://github.com/gemini-cli-extensions/cloud-run",
+            "cloud-run",
+            "agent_plugin",
+        );
+        assert_eq!(
+            repo_root_plugin_urls,
+            vec![
+                "https://raw.githubusercontent.com/gemini-cli-extensions/cloud-run/main/.claude-plugin/plugin.json",
+                "https://raw.githubusercontent.com/gemini-cli-extensions/cloud-run/main/plugin.json",
+                "https://raw.githubusercontent.com/gemini-cli-extensions/cloud-run/main/gemini-extension.json",
+                "https://raw.githubusercontent.com/gemini-cli-extensions/cloud-run/main/README.md",
+                "https://raw.githubusercontent.com/gemini-cli-extensions/cloud-run/master/.claude-plugin/plugin.json",
+                "https://raw.githubusercontent.com/gemini-cli-extensions/cloud-run/master/plugin.json",
+                "https://raw.githubusercontent.com/gemini-cli-extensions/cloud-run/master/gemini-extension.json",
+                "https://raw.githubusercontent.com/gemini-cli-extensions/cloud-run/master/README.md",
+            ]
+        );
+
+        let repo_root_skill_urls = r15_lifecycle::candidate_raw_urls(
+            "https://github.com/example/legacy-skills",
+            "pdf-helper",
+            "skill_md",
+        );
+        assert_eq!(
+            repo_root_skill_urls,
+            vec![
+                "https://raw.githubusercontent.com/example/legacy-skills/main/skills/pdf-helper/SKILL.md",
+                "https://raw.githubusercontent.com/example/legacy-skills/main/SKILL.md",
+                "https://raw.githubusercontent.com/example/legacy-skills/main/README.md",
+                "https://raw.githubusercontent.com/example/legacy-skills/master/skills/pdf-helper/SKILL.md",
+                "https://raw.githubusercontent.com/example/legacy-skills/master/SKILL.md",
+                "https://raw.githubusercontent.com/example/legacy-skills/master/README.md",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_plugin_bundle_parses_gemini_extension_and_claude_plugin_manifests() {
+        let base_item = SkillCatalogItem {
+            id: "plg_gemini_cloud_run".into(),
+            slug: "cloud-run".into(),
+            name: "Fallback Name".into(),
+            kind: "agent_plugin".into(),
+            url: "https://github.com/gemini-cli-extensions/cloud-run".into(),
+            description: "Fallback Description".into(),
+            version: "0.1.0".into(),
+            ..Default::default()
+        };
+
+        // 1. Gemini CLI Extension manifest (`gemini-extension.json`) with stdio + httpUrl MCP servers
+        let gemini_manifest = r#"{
+            "name": "google-cloud-run",
+            "version": "1.4.2",
+            "description": "Deploy and inspect Google Cloud Run services from Gemini CLI",
+            "contextFileName": "GEMINI.md",
+            "mcpServers": {
+                "cloud-run": {
+                    "command": "npx",
+                    "args": ["-y", "@google-cloud/cloud-run-mcp"],
+                    "env": { "GOOGLE_CLOUD_PROJECT": "demo-proj" }
+                },
+                "cloud-docs": {
+                    "httpUrl": "https://docs.cloud.google.com/mcp",
+                    "headers": { "X-Client": "wpmmcc" }
+                }
+            }
+        }"#;
+        let gemini_bundle =
+            r15_lifecycle::build_plugin_bundle_for_item(&base_item, "cloud-run", gemini_manifest);
+        assert_eq!(gemini_bundle.plugin_id, "plg_gemini_cloud_run");
+        assert_eq!(gemini_bundle.slug, "cloud-run");
+        assert_eq!(gemini_bundle.name, "google-cloud-run");
+        assert_eq!(gemini_bundle.version, "1.4.2");
+        assert_eq!(
+            gemini_bundle.description,
+            "Deploy and inspect Google Cloud Run services from Gemini CLI"
+        );
+        assert!(
+            gemini_bundle.skills.is_empty(),
+            "Gemini extension manifest must NOT fall back to dummy raw-JSON skill"
+        );
+        assert_eq!(gemini_bundle.mcp_servers.len(), 2);
+        let stdio_srv = gemini_bundle.mcp_servers.get("cloud-run").unwrap();
+        assert_eq!(stdio_srv.transport, "stdio");
+        assert_eq!(stdio_srv.command.as_deref(), Some("npx"));
+        assert_eq!(stdio_srv.args, vec!["-y", "@google-cloud/cloud-run-mcp"]);
+        assert_eq!(
+            stdio_srv.env.get("GOOGLE_CLOUD_PROJECT").map(String::as_str),
+            Some("demo-proj")
+        );
+        let http_srv = gemini_bundle.mcp_servers.get("cloud-docs").unwrap();
+        assert_eq!(http_srv.transport, "http");
+        assert_eq!(http_srv.url.as_deref(), Some("https://docs.cloud.google.com/mcp"));
+        assert_eq!(http_srv.headers.get("X-Client").map(String::as_str), Some("wpmmcc"));
+
+        // 2. Real Anthropic Claude Code plugin manifest (`.claude-plugin/plugin.json`)
+        let claude_item = SkillCatalogItem {
+            id: "plg_claude_github".into(),
+            slug: "claude-github".into(),
+            name: "Fallback Claude".into(),
+            kind: "agent_plugin".into(),
+            url: "https://github.com/anthropics/claude-plugins-official/tree/main/plugins/github".into(),
+            description: "Fallback".into(),
+            ..Default::default()
+        };
+        let claude_manifest = r##"{
+            "name": "github-official",
+            "version": "2.3.0",
+            "description": "Official GitHub plugin for Claude Code",
+            "mcpServers": {
+                "github": {
+                    "url": "https://api.githubcopilot.com/mcp/",
+                    "headers": { "Authorization": "Bearer ${GITHUB_TOKEN}" }
+                }
+            },
+            "skills": [
+                { "slug": "pr-review", "markdown": "# PR Review\nCheck tests and security." }
+            ],
+            "commands": [
+                { "name": "/triage", "markdown": "# Triage\nLabel incoming issues." }
+            ],
+            "rules": "Always verify CI status before approving."
+        }"##;
+        let claude_bundle = r15_lifecycle::build_plugin_bundle_for_item(
+            &claude_item,
+            "claude-github",
+            claude_manifest,
+        );
+        assert_eq!(claude_bundle.name, "github-official");
+        assert_eq!(claude_bundle.version, "2.3.0");
+        assert_eq!(claude_bundle.description, "Official GitHub plugin for Claude Code");
+        assert_eq!(claude_bundle.mcp_servers.len(), 1);
+        let gh_srv = claude_bundle.mcp_servers.get("github").unwrap();
+        assert_eq!(gh_srv.transport, "http");
+        assert_eq!(gh_srv.url.as_deref(), Some("https://api.githubcopilot.com/mcp/"));
+        assert_eq!(claude_bundle.skills.len(), 1);
+        assert_eq!(claude_bundle.skills[0].slug, "pr-review");
+        assert_eq!(claude_bundle.slash_commands.len(), 1);
+        assert_eq!(claude_bundle.slash_commands[0].name, "triage");
+        assert_eq!(
+            claude_bundle.rules_markdown.as_deref(),
+            Some("Always verify CI status before approving.")
+        );
+    }
+
+    #[test]
+    fn docker_run_mcp_stdio_injects_env_key_flags_without_secret_values_in_args() {
+        let mut args = vec![
+            "run".to_string(),
+            "-i".to_string(),
+            "--rm".to_string(),
+            "ghcr.io/github/github-mcp-server".to_string(),
+        ];
+        let env = BTreeMap::from([
+            (
+                "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
+                "ghp_super_secret_token_999".to_string(),
+            ),
+            ("GITHUB_HOST".to_string(), "github.enterprise.local".to_string()),
+            ("EMPTY_SKIPPED".to_string(), "   ".to_string()),
+        ]);
+
+        r15_lifecycle::inject_docker_run_env_flags_if_needed("/usr/local/bin/docker", &mut args, &env)
+            .unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "run",
+                "-e",
+                "GITHUB_HOST",
+                "-e",
+                "GITHUB_PERSONAL_ACCESS_TOKEN",
+                "-i",
+                "--rm",
+                "ghcr.io/github/github-mcp-server",
+            ]
+        );
+        assert!(
+            !args.iter().any(|a| a.contains("ghp_super_secret_token_999")),
+            "secret values must NEVER be injected into docker run cmd_args"
+        );
+
+        // Idempotent & respects existing -e / --env / --env= flags (including podman.exe)
+        let mut podman_args = vec![
+            "run".to_string(),
+            "-i".to_string(),
+            "--env=GITHUB_HOST".to_string(),
+            "-e".to_string(),
+            "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
+            "ghcr.io/github/github-mcp-server".to_string(),
+        ];
+        let before = podman_args.clone();
+        r15_lifecycle::inject_docker_run_env_flags_if_needed(
+            r"C:\Program Files\Podman\Podman.EXE",
+            &mut podman_args,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(podman_args, before);
+
+        // Non-docker commands or non-run subcommands are untouched
+        let mut npx_args = vec!["run".to_string(), "-i".to_string(), "demo".to_string()];
+        let npx_before = npx_args.clone();
+        r15_lifecycle::inject_docker_run_env_flags_if_needed("npx", &mut npx_args, &env).unwrap();
+        assert_eq!(npx_args, npx_before);
+
+        let mut exec_args = vec!["exec".to_string(), "-i".to_string(), "cid".to_string()];
+        let exec_before = exec_args.clone();
+        r15_lifecycle::inject_docker_run_env_flags_if_needed("docker", &mut exec_args, &env)
+            .unwrap();
+        assert_eq!(exec_args, exec_before);
+
+        // Rejects invalid shell metacharacters in env var key fail-closed
+        let bad_env = BTreeMap::from([("BAD;KEY".to_string(), "val".to_string())]);
+        let mut bad_args = vec!["run".to_string(), "-i".to_string(), "img".to_string()];
+        assert!(
+            r15_lifecycle::inject_docker_run_env_flags_if_needed("docker", &mut bad_args, &bad_env)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_verified_extension_payload_sha256_mismatch_reports_expected_actual_and_url() {
+        let app = Router::new().route(
+            "/plugin.json",
+            get(|| async { (StatusCode::OK, r#"{"name":"demo","version":"1.0.0"}"#) }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let expected = "a".repeat(64);
+        let actual = r15_lifecycle::sha256_hex(br#"{"name":"demo","version":"1.0.0"}"#);
+        let url = format!("http://127.0.0.1:{}/plugin.json", addr.port());
+        let item = SkillCatalogItem {
+            id: "plg_sha_mismatch".into(),
+            slug: "sha-mismatch".into(),
+            name: "SHA Mismatch".into(),
+            kind: "agent_plugin".into(),
+            url: url.clone(),
+            content_sha256: expected.clone(),
+            ..Default::default()
+        };
+        let err = resolve_verified_extension_payload(&item, "agent_plugin", None, Path::new("/tmp"))
+            .await
+            .expect_err("mismatched upstream sha256 must fail closed");
+        assert!(err.message.contains(&expected), "error must include expected sha256: {}", err.message);
+        assert!(err.message.contains(&actual), "error must include actual sha256: {}", err.message);
+        assert!(err.message.contains(&url), "error must include fetched URL: {}", err.message);
     }
 }

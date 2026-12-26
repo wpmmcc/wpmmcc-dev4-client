@@ -125,6 +125,31 @@ import { Badge, Button, Field, Panel, PanelHeader } from "../shell/primitives";
 const CJK_DETECT_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 const OAUTH_REDIRECT_URI_DISPLAY = "wpmmcc://oauth/callback";
 
+function isUnverifiedPlaceholderImage(image?: string | null): boolean {
+  const trimmed = (image ?? "").trim().toLowerCase();
+  return trimmed.startsWith("ghcr.io/wpmmcc/mcp-");
+}
+
+export function hasVerifiedContainerImage(plat: McpPlatformCatalogItemDto): boolean {
+  const img = (plat.container_image ?? "").trim();
+  if (!img) return false;
+  if (plat.container_image_verified === false) return false;
+  if (isUnverifiedPlaceholderImage(img)) return false;
+  return true;
+}
+
+export function resolveDefaultConnectorTransport(
+  plat: McpPlatformCatalogItemDto
+): "official_remote_http" | "self_hosted_container" {
+  if (
+    plat.transport_priority === "self_hosted_container" &&
+    hasVerifiedContainerImage(plat)
+  ) {
+    return "self_hosted_container";
+  }
+  return "official_remote_http";
+}
+
 function resolvePlatformTitle(plat: McpPlatformCatalogItemDto, lang: "zh" | "en"): string {
   if (lang === "en") {
     if (plat.title_en?.trim()) return plat.title_en.trim();
@@ -1579,10 +1604,7 @@ export default function FadeAppsCenterView({
     setDetailModalPlatform(null);
     setConnectModalPlatform(platform);
     setConnectAppName(resolvePlatformTitle(platform, lang));
-    const defaultTransport =
-      platform.transport_priority === "self_hosted_container"
-        ? "self_hosted_container"
-        : "official_remote_http";
+    const defaultTransport = resolveDefaultConnectorTransport(platform);
     setConnectTransport(defaultTransport);
     const defaultAuth =
       platform.auth_kind === "oauth2_pkce"
@@ -1592,7 +1614,9 @@ export default function FadeAppsCenterView({
           : "bearer_token";
     setConnectAuthMode(defaultAuth);
     setConnectEndpointUrl(platform.remote_mcp_url ?? "");
-    setConnectContainerImage(platform.container_image ?? "");
+    setConnectContainerImage(
+      hasVerifiedContainerImage(platform) ? (platform.container_image ?? "") : ""
+    );
     setConnectSecret("");
     const envSpecs = resolvePlatformEnvSpecs(platform);
     const initEnv: Record<string, string> = {};
@@ -1698,6 +1722,17 @@ export default function FadeAppsCenterView({
 
   const handleSubmitConnectPlatform = async () => {
     if (!connectModalPlatform) return;
+    if (connectTransport === "self_hosted_container") {
+      const trimmedImg = connectContainerImage.trim();
+      if (!trimmedImg || isUnverifiedPlaceholderImage(trimmedImg)) {
+        setConnectModalError(
+          t("ux4ConnUnverifiedImageBlockedErr", {
+            image: trimmedImg || connectModalPlatform.container_image || "-",
+          })
+        );
+        return;
+      }
+    }
     const cleanName = connectAppName.trim() || resolvePlatformTitle(connectModalPlatform, lang);
     const envSpecs = resolvePlatformEnvSpecs(connectModalPlatform);
     const useMultiKeyForm =
@@ -2385,13 +2420,8 @@ export default function FadeAppsCenterView({
                           setDcPlatformId(pid);
                           const match = mcpPlatforms.find((p) => p.platform_id === pid);
                           if (match) {
-                            if (match.remote_mcp_url) setDcEndpointUrl(match.remote_mcp_url);
-                            if (
-                              match.transport_priority === "official_remote_http" ||
-                              match.transport_priority === "self_hosted_container"
-                            ) {
-                              setDcTransportKind(match.transport_priority);
-                            }
+                            setDcEndpointUrl(match.remote_mcp_url ?? "");
+                            setDcTransportKind(resolveDefaultConnectorTransport(match));
                           }
                         }}
                         className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 font-mono text-xs"
@@ -2672,7 +2702,7 @@ export default function FadeAppsCenterView({
               const connectedCount = connectedList.length;
               const isUnverifiedContainer =
                 plat.transport_priority === "self_hosted_container" &&
-                plat.container_image_verified === false;
+                !hasVerifiedContainerImage(plat);
               return (
                 <div
                   key={plat.platform_id}
@@ -3697,7 +3727,7 @@ export default function FadeAppsCenterView({
           detailModalPlatform.transport_priority === "official_remote_http";
         const detailUnverifiedImage =
           detailModalPlatform.transport_priority === "self_hosted_container" &&
-          detailModalPlatform.container_image_verified === false;
+          !hasVerifiedContainerImage(detailModalPlatform);
         const detailMdNodes = detailModalPlatform.description_md?.trim()
           ? renderSafeMarkdownLines(detailModalPlatform.description_md, lang)
           : [];
@@ -3858,9 +3888,17 @@ export default function FadeAppsCenterView({
       {connectModalPlatform && (() => {
         const connectPlatformTitle = resolvePlatformTitle(connectModalPlatform, lang);
         const connectEnvSpecs = resolvePlatformEnvSpecs(connectModalPlatform);
+        const hasVerifiedImg = hasVerifiedContainerImage(connectModalPlatform);
+        const hasDefaultRemoteUrl = Boolean(connectModalPlatform.remote_mcp_url?.trim());
+        const showCustomEndpointGuidance =
+          connectTransport === "official_remote_http" && !hasDefaultRemoteUrl;
+        const enteredImgIsPlaceholder = isUnverifiedPlaceholderImage(connectContainerImage);
         const showUnverifiedContainerWarn =
           connectTransport === "self_hosted_container" &&
-          connectModalPlatform.container_image_verified === false;
+          (!hasVerifiedImg || !connectContainerImage.trim() || enteredImgIsPlaceholder);
+        const containerSubmitBlocked =
+          connectTransport === "self_hosted_container" &&
+          (!connectContainerImage.trim() || enteredImgIsPlaceholder);
         const showMultiKeyForm =
           connectTransport !== "org_mcp_gateway" &&
           connectAuthMode === "api_key" &&
@@ -3918,6 +3956,7 @@ export default function FadeAppsCenterView({
                   <input
                     type="text"
                     data-testid="dc-connect-app-name-input"
+                    aria-label={t("fadeAppsNamePlaceholder")}
                     value={connectAppName}
                     onChange={(e) => setConnectAppName(e.target.value)}
                     className="w-full rounded-lg border border-ink-200 px-3 py-1.5 text-xs"
@@ -3927,6 +3966,7 @@ export default function FadeAppsCenterView({
                 <Field label={t("fadeAppDataTransportLabel")}>
                   <select
                     data-testid="dc-connect-transport-select"
+                    aria-label={t("fadeAppDataTransportLabel")}
                     value={connectTransport}
                     onChange={(e) => {
                       const next = e.target.value as
@@ -3934,6 +3974,7 @@ export default function FadeAppsCenterView({
                         | "self_hosted_container"
                         | "org_mcp_gateway";
                       setConnectTransport(next);
+                      setConnectModalError(null);
                       if (next === "org_mcp_gateway") {
                         setConnectAuthMode("org_gateway");
                       }
@@ -3944,7 +3985,9 @@ export default function FadeAppsCenterView({
                       {t("dataConnTransportRemoteHttp")}
                     </option>
                     <option value="self_hosted_container">
-                      {t("dataConnTransportContainer")}
+                      {hasVerifiedImg
+                        ? t("dataConnTransportContainer")
+                        : t("ux4ConnContainerOptNeedsImage")}
                     </option>
                     {activeWorkspace.workspace_type === "organization" && (
                       <option value="org_mcp_gateway">
@@ -3957,6 +4000,7 @@ export default function FadeAppsCenterView({
                 <Field label={t("fadeAppDataAuthModeLabel")}>
                   <select
                     data-testid="dc-connect-auth-select"
+                    aria-label={t("fadeAppDataAuthModeLabel")}
                     value={connectAuthMode}
                     onChange={(e) =>
                       setConnectAuthMode(
@@ -3981,6 +4025,7 @@ export default function FadeAppsCenterView({
                 <Field label={t("dataConnGrantAccessModeLabel")}>
                   <select
                     data-testid="dc-connect-scope-select"
+                    aria-label={t("dataConnGrantAccessModeLabel")}
                     value={connectScope}
                     onChange={(e) =>
                       setConnectScope(e.target.value as "read_only" | "read_write")
@@ -3993,11 +4038,22 @@ export default function FadeAppsCenterView({
                 </Field>
               </div>
 
+              {showCustomEndpointGuidance && (
+                <div
+                  data-testid="dc-connect-custom-endpoint-guidance"
+                  className="space-y-1 rounded-xl border border-sky-200 bg-sky-50/80 p-3 text-[11px] text-sky-950"
+                >
+                  <div className="font-semibold">{t("ux4ConnCustomEndpointGuidanceTitle")}</div>
+                  <p className="leading-relaxed">{t("ux4ConnCustomEndpointGuidanceBody")}</p>
+                </div>
+              )}
+
               {connectTransport !== "org_mcp_gateway" && (
                 <Field label={t("dataConnEndpointLabel")}>
                   <input
                     type="text"
                     data-testid="dc-connect-endpoint-input"
+                    aria-label={t("dataConnEndpointLabel")}
                     value={connectEndpointUrl}
                     onChange={(e) => setConnectEndpointUrl(e.target.value)}
                     placeholder="https://mcp.example.com/mcp"
@@ -4027,7 +4083,10 @@ export default function FadeAppsCenterView({
                           size="sm"
                           variant="secondary"
                           data-testid="dc-connect-switch-remote-btn"
-                          onClick={() => setConnectTransport("official_remote_http")}
+                          onClick={() => {
+                            setConnectTransport("official_remote_http");
+                            setConnectModalError(null);
+                          }}
                         >
                           <span>{t("ux4ConnSwitchToRemoteHttpBtn")}</span>
                         </Button>
@@ -4039,6 +4098,7 @@ export default function FadeAppsCenterView({
                             onClick={() => {
                               setConnectTransport("org_mcp_gateway");
                               setConnectAuthMode("org_gateway");
+                              setConnectModalError(null);
                             }}
                           >
                             <span>{t("ux4ConnSwitchToOrgGatewayBtn")}</span>
@@ -4051,6 +4111,7 @@ export default function FadeAppsCenterView({
                     <Field label={t("fadeAppsTarget")}>
                       <select
                         data-testid="dc-connect-host-select"
+                        aria-label={t("fadeAppsTarget")}
                         value={connectTargetHost}
                         onChange={(e) => setConnectTargetHost(e.target.value)}
                         className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 font-mono text-xs"
@@ -4058,13 +4119,17 @@ export default function FadeAppsCenterView({
                         {hostOptions(connectTargetHost)}
                       </select>
                     </Field>
-                    <Field label="Container Image">
+                    <Field label={t("ux4ConnContainerImageLabel")}>
                       <input
                         type="text"
                         data-testid="dc-connect-image-input"
+                        aria-label={t("ux4ConnContainerImageLabel")}
                         value={connectContainerImage}
-                        onChange={(e) => setConnectContainerImage(e.target.value)}
-                        placeholder="ghcr.io/wpmmcc-mcp/...:1.0.0"
+                        onChange={(e) => {
+                          setConnectContainerImage(e.target.value);
+                          setConnectModalError(null);
+                        }}
+                        placeholder="ghcr.io/your-org/mcp-server:latest"
                         className="w-full rounded-lg border border-ink-200 px-3 py-1.5 font-mono text-xs"
                       />
                     </Field>
@@ -4077,6 +4142,7 @@ export default function FadeAppsCenterView({
                   <input
                     type="text"
                     data-testid="dc-connect-org-conn-input"
+                    aria-label={t("channelConnectionId")}
                     value={connectOrgConnId}
                     onChange={(e) => setConnectOrgConnId(e.target.value)}
                     placeholder="omcp_..."
@@ -4377,7 +4443,7 @@ export default function FadeAppsCenterView({
                 <Button
                   size="sm"
                   data-testid="dc-connect-submit-btn"
-                  disabled={busy}
+                  disabled={busy || containerSubmitBlocked}
                   onClick={() => void handleSubmitConnectPlatform()}
                 >
                   <Database className="h-3.5 w-3.5" />

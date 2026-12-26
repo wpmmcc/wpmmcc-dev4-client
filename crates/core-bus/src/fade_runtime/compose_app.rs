@@ -22,6 +22,7 @@ pub(crate) enum ResolvedTemplateRecipeKind {
         container_port: u16,
         health_path: String,
         compose_yaml: String,
+        has_data_volume: bool,
     },
 }
 
@@ -342,23 +343,349 @@ volumes:
     .to_string()
 }
 
-fn oss_preset_image_for(preset: &str, slug: &str) -> Option<&'static str> {
-    match slug.to_ascii_lowercase().as_str() {
-        "n8n" => Some("docker.io/n8nio/n8n:1.72.1"),
-        "wordpress" => Some("docker.io/library/wordpress:php8.3-apache"),
-        "wikijs" | "wiki" => Some("docker.io/requarks/wiki:2.5"),
-        "uptime-kuma" => Some("docker.io/louislam/uptime-kuma:1"),
-        "gitea" => Some("docker.io/gitea/gitea:1.22-rootless"),
-        "minio" => Some("docker.io/minio/minio:RELEASE.2024-11-07T00-52-20Z"),
-        "meilisearch" => Some("docker.io/getmeili/meilisearch:v1.11"),
-        _ => match preset.trim().to_ascii_lowercase().as_str() {
-            "node-ts" | "web-fullstack" => Some("docker.io/library/node:20-alpine"),
-            "python-ai" => Some("docker.io/library/python:3.12-slim"),
-            "php-caddy" => Some("docker.io/library/caddy:2.8-alpine"),
-            "rust-go" => Some("docker.io/library/alpine:3.20"),
-            _ => None,
-        },
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VerifiedOssComposeSpec {
+    pub image: &'static str,
+    pub container_port: u16,
+    pub health_path: &'static str,
+    pub data_mount_path: Option<&'static str>,
+    pub command: &'static [&'static str],
+    pub env: &'static [(&'static str, &'static str)],
+}
+
+impl VerifiedOssComposeSpec {
+    pub(crate) fn render_compose_yaml(&self, host_port_expr: &str) -> String {
+        let mut yaml = format!(
+            "services:\n  app:\n    image: {}\n    restart: unless-stopped\n    security_opt:\n      - no-new-privileges:true\n    cap_drop:\n      - ALL\n",
+            self.image
+        );
+        if !self.command.is_empty() {
+            yaml.push_str("    command:\n");
+            for arg in self.command {
+                let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+                yaml.push_str(&format!("      - \"{escaped}\"\n"));
+            }
+        }
+        if !self.env.is_empty() {
+            yaml.push_str("    environment:\n");
+            for (k, v) in self.env {
+                let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+                yaml.push_str(&format!("      {k}: \"{escaped}\"\n"));
+            }
+        }
+        yaml.push_str(&format!(
+            "    ports:\n      - \"127.0.0.1:{host_port_expr}:{}\"\n",
+            self.container_port
+        ));
+        if let Some(mount) = self.data_mount_path {
+            yaml.push_str(&format!(
+                "    volumes:\n      - app_data:{mount}\n\nvolumes:\n  app_data:\n"
+            ));
+        }
+        yaml
     }
+}
+
+const VERIFIED_OSS_STANDALONE_RECIPES: &[(&[&str], VerifiedOssComposeSpec)] = &[
+    (
+        &["n8n", "n8n-io/n8n"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/n8nio/n8n:1.72.1",
+            container_port: 5678,
+            health_path: "/healthz",
+            data_mount_path: Some("/home/node/.n8n"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["wikijs", "wiki", "wiki-js", "wiki.js", "requarks/wiki"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/requarks/wiki:2.5",
+            container_port: 3000,
+            health_path: "/",
+            data_mount_path: Some("/wiki/data"),
+            command: &[],
+            env: &[
+                ("DB_TYPE", "sqlite"),
+                ("DB_FILEPATH", "/wiki/data/wiki.sqlite"),
+            ],
+        },
+    ),
+    (
+        &["uptime-kuma", "uptime_kuma", "louislam/uptime-kuma"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/louislam/uptime-kuma:1.23.16",
+            container_port: 3001,
+            health_path: "/",
+            data_mount_path: Some("/app/data"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["gitea", "go-gitea/gitea"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/gitea/gitea:1.22.6-rootless",
+            container_port: 3000,
+            health_path: "/",
+            data_mount_path: Some("/var/lib/gitea"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["meilisearch", "meilisearch/meilisearch"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/getmeili/meilisearch:v1.11.3",
+            container_port: 7700,
+            health_path: "/health",
+            data_mount_path: Some("/meili_data"),
+            command: &[],
+            env: &[("MEILI_NO_ANALYTICS", "true")],
+        },
+    ),
+    (
+        &["minio", "minio/minio"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/minio/minio:RELEASE.2024-11-07T00-52-20Z",
+            container_port: 9000,
+            health_path: "/minio/health/live",
+            data_mount_path: Some("/data"),
+            command: &["server", "/data", "--console-address", ":9001"],
+            env: &[
+                ("MINIO_ROOT_USER", "minioadmin"),
+                ("MINIO_ROOT_PASSWORD", "minioadmin123"),
+            ],
+        },
+    ),
+    (
+        &["nocodb", "nocodb/nocodb"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/nocodb/nocodb:0.258.2",
+            container_port: 8080,
+            health_path: "/api/v1/health",
+            data_mount_path: Some("/usr/app/data"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["memos", "usememos/memos"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/neosmemo/memos:0.22.5",
+            container_port: 5230,
+            health_path: "/",
+            data_mount_path: Some("/var/opt/memos"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &[
+            "stirling-pdf",
+            "stirling_pdf",
+            "stirling-tools/stirling-pdf",
+            "frooodle/stirling-pdf",
+        ],
+        VerifiedOssComposeSpec {
+            image: "docker.io/frooodle/s-pdf:0.30.1",
+            container_port: 8080,
+            health_path: "/",
+            data_mount_path: Some("/configs"),
+            command: &[],
+            env: &[("DOCKER_ENABLE_SECURITY", "false")],
+        },
+    ),
+    (
+        &["vaultwarden", "dani-garcia/vaultwarden"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/vaultwarden/server:1.32.5",
+            container_port: 8080,
+            health_path: "/alive",
+            data_mount_path: Some("/data"),
+            command: &[],
+            env: &[("ROCKET_PORT", "8080")],
+        },
+    ),
+    (
+        &["grafana", "grafana/grafana"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/grafana/grafana-oss:11.3.1",
+            container_port: 3000,
+            health_path: "/api/health",
+            data_mount_path: Some("/var/lib/grafana"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["prometheus", "prometheus/prometheus"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/prom/prometheus:v2.55.1",
+            container_port: 9090,
+            health_path: "/-/healthy",
+            data_mount_path: Some("/prometheus"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["qdrant", "qdrant/qdrant"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/qdrant/qdrant:v1.12.4",
+            container_port: 6333,
+            health_path: "/healthz",
+            data_mount_path: Some("/qdrant/storage"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["metabase", "metabase/metabase"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/metabase/metabase:v0.51.4",
+            container_port: 3000,
+            health_path: "/api/health",
+            data_mount_path: None,
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["flowise", "flowiseai/flowise"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/flowiseai/flowise:2.1.4",
+            container_port: 3000,
+            health_path: "/",
+            data_mount_path: Some("/root/.flowise"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["ollama", "ollama/ollama"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/ollama/ollama:0.4.4",
+            container_port: 11434,
+            health_path: "/",
+            data_mount_path: Some("/root/.ollama"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["drawio", "jgraph/drawio"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/jgraph/drawio:24.7.17",
+            container_port: 8080,
+            health_path: "/",
+            data_mount_path: None,
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["gotenberg", "gotenberg/gotenberg"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/gotenberg/gotenberg:8.14.1",
+            container_port: 3000,
+            health_path: "/health",
+            data_mount_path: None,
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["alist", "alist-org/alist", "alistgo/alist"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/xhofe/alist:v3.39.4",
+            container_port: 5244,
+            health_path: "/",
+            data_mount_path: Some("/opt/alist/data"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["kroki", "yuzutech/kroki"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/yuzutech/kroki:0.25.0",
+            container_port: 8000,
+            health_path: "/health",
+            data_mount_path: None,
+            command: &[],
+            env: &[],
+        },
+    ),
+];
+
+fn extract_owner_repo_from_url(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path_part = if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        let (_, path) = rest.split_once('/')?;
+        path
+    } else if let Some(rest) = trimmed.strip_prefix("git@") {
+        let (_, path) = rest.split_once(':')?;
+        path
+    } else {
+        trimmed
+    };
+    let mut segs = path_part.split('/').filter(|s| !s.is_empty());
+    let owner = segs.next()?.trim().to_ascii_lowercase();
+    let repo_raw = segs.next()?.trim();
+    let repo = repo_raw
+        .strip_suffix(".git")
+        .unwrap_or(repo_raw)
+        .to_ascii_lowercase();
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+fn is_wordpress_oss_item(slug: &str, url: &str) -> bool {
+    let norm_slug = slug
+        .trim()
+        .trim_matches('/')
+        .strip_suffix(".git")
+        .unwrap_or(slug.trim().trim_matches('/'))
+        .to_ascii_lowercase();
+    if matches!(norm_slug.as_str(), "wordpress" | "wordpress/wordpress") {
+        return true;
+    }
+    extract_owner_repo_from_url(url)
+        .is_some_and(|or| or == "wordpress/wordpress")
+}
+
+pub(crate) fn verified_oss_standalone_compose_recipe(
+    slug: &str,
+    url: &str,
+) -> Option<VerifiedOssComposeSpec> {
+    let norm_slug = slug
+        .trim()
+        .trim_matches('/')
+        .strip_suffix(".git")
+        .unwrap_or(slug.trim().trim_matches('/'))
+        .to_ascii_lowercase();
+    let norm_owner_repo = extract_owner_repo_from_url(url);
+
+    for (aliases, spec) in VERIFIED_OSS_STANDALONE_RECIPES {
+        if (!norm_slug.is_empty() && aliases.contains(&norm_slug.as_str()))
+            || norm_owner_repo
+                .as_deref()
+                .is_some_and(|or| aliases.contains(&or))
+        {
+            return Some(*spec);
+        }
+    }
+    None
 }
 
 pub(super) struct Runtime {
@@ -366,6 +693,7 @@ pub(super) struct Runtime {
     pub(super) spec: ServiceSpec,
     pub(super) web: &'static str,
     pub(super) health_path: String,
+    pub(super) has_data_volume: bool,
     pub(super) port: u16,
     pub(super) digest: String,
 }
@@ -376,7 +704,8 @@ impl Runtime {
             "wordpress" => &["wp_content", "mariadb_data"],
             "n8n" => &["n8n_data"],
             "wiki" => &["wiki_data"],
-            _ => &["app_data"],
+            _ if self.has_data_volume => &["app_data"],
+            _ => &[],
         }
     }
 
@@ -745,6 +1074,7 @@ impl CommandBus {
                         container_port: 3000,
                         health_path: "/".into(),
                         compose_yaml: yaml,
+                        has_data_volume: true,
                     },
                 })
             }
@@ -763,32 +1093,33 @@ impl CommandBus {
                 if !item.delivery_form.is_empty() && item.delivery_form != "deployable_service" {
                     return None;
                 }
-                let cport = if item.default_port > 0 {
-                    item.default_port
-                } else {
-                    return None;
-                };
-                let image = oss_preset_image_for(&item.recommended_preset, &item.slug)?;
-                let health_path = if item.health_path.trim().starts_with('/') {
-                    item.health_path.trim().to_string()
-                } else {
-                    "/".to_string()
-                };
-                let yaml = format!(
-                    "services:\n  app:\n    image: {image}\n    restart: unless-stopped\n    security_opt:\n      - no-new-privileges:true\n    ports:\n      - \"127.0.0.1:${{WPMMCC_PORT_STACK:-18080}}:{cport}\"\n    volumes:\n      - app_data:/data\n\nvolumes:\n  app_data:\n"
-                );
+                if is_wordpress_oss_item(&item.slug, &item.url) {
+                    return Some(ResolvedTemplateRecipe {
+                        executor_kind: "docker_compose_builtin",
+                        image: "docker.io/library/wordpress:php8.3-apache".into(),
+                        container_port: 80,
+                        kind: ResolvedTemplateRecipeKind::BundledOfficial {
+                            official_id: "official-web-wordpress-cms",
+                            service_id: "cms",
+                            web: "wordpress",
+                        },
+                    });
+                }
+                let spec = verified_oss_standalone_compose_recipe(&item.slug, &item.url)?;
+                let yaml = spec.render_compose_yaml("${WPMMCC_PORT_STACK:-18080}");
                 validate_compose_recipe_security(&yaml).ok()?;
                 Some(ResolvedTemplateRecipe {
                     executor_kind: "docker_compose_generic",
-                    image: image.into(),
-                    container_port: cport,
+                    image: spec.image.into(),
+                    container_port: spec.container_port,
                     kind: ResolvedTemplateRecipeKind::DeclarativeCompose {
                         service_id: "stack",
                         web: "app",
                         version: "1.0.0".into(),
-                        container_port: cport,
-                        health_path,
+                        container_port: spec.container_port,
+                        health_path: spec.health_path.into(),
                         compose_yaml: yaml,
+                        has_data_volume: spec.data_mount_path.is_some(),
                     },
                 })
             }
@@ -877,7 +1208,7 @@ impl CommandBus {
         let resolved = self
             .resolve_template_compose_recipe(template)
             .ok_or_else(unavailable)?;
-        let (service, web, health_path) = match &resolved.kind {
+        let (service, web, health_path, has_data_volume) = match &resolved.kind {
             ResolvedTemplateRecipeKind::BundledOfficial {
                 official_id,
                 service_id,
@@ -899,7 +1230,7 @@ impl CommandBus {
                 } else {
                     "/healthz".to_string()
                 };
-                (*service_id, *web, hp)
+                (*service_id, *web, hp, true)
             }
             ResolvedTemplateRecipeKind::DeclarativeCompose {
                 service_id,
@@ -908,6 +1239,7 @@ impl CommandBus {
                 container_port,
                 health_path,
                 compose_yaml,
+                has_data_volume,
                 ..
             } => {
                 if !recipe_ver.is_empty() && version.trim() != recipe_ver {
@@ -928,7 +1260,7 @@ impl CommandBus {
                         .map_err(|_| unavailable())?;
                     validate_compose_recipe_security(&disk_yaml)?;
                 }
-                (*service_id, *web, health_path.clone())
+                (*service_id, *web, health_path.clone(), *has_data_volume)
             }
         };
         let digest = app_source_digest(root)?;
@@ -959,6 +1291,7 @@ impl CommandBus {
             spec,
             web,
             health_path,
+            has_data_volume,
             port,
             digest,
         })
@@ -1077,6 +1410,279 @@ mod tests {
         assert_eq!(obs.business_health_state, "unknown");
         assert!(obs.last_error.is_some());
         assert!(!app_dir.exists());
+        drop(bus);
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn all_verified_oss_standalone_recipes_are_pinned_and_pass_security_validators() {
+        assert!(
+            VERIFIED_OSS_STANDALONE_RECIPES.len() >= 20,
+            "expected >= 20 verified H08-compliant HTTP standalone OSS recipes"
+        );
+        for (aliases, spec) in VERIFIED_OSS_STANDALONE_RECIPES {
+            assert!(!aliases.is_empty(), "recipe aliases must not be empty");
+            assert!(
+                !spec.image.ends_with(":latest") && spec.image.contains(':'),
+                "verified OSS image `{}` must be pinned to a non-:latest tag",
+                spec.image
+            );
+            assert!(
+                spec.container_port >= 1024,
+                "H08 cap_drop: [ALL] recipe `{}` must bind an unprivileged container port >= 1024 (got {})",
+                aliases[0],
+                spec.container_port
+            );
+            assert!(
+                spec.health_path.starts_with('/'),
+                "health_path `{}` must start with '/'",
+                spec.health_path
+            );
+
+            let yaml_expr = spec.render_compose_yaml("${WPMMCC_PORT_STACK:-18080}");
+            validate_compose_recipe_security(&yaml_expr).unwrap_or_else(|e| {
+                panic!(
+                    "recipe `{}` failed validate_compose_recipe_security: {}",
+                    aliases[0], e.message
+                )
+            });
+
+            let yaml_literal = spec.render_compose_yaml("18420");
+            validate_compose_recipe_security(&yaml_literal).unwrap_or_else(|e| {
+                panic!(
+                    "recipe `{}` (literal port) failed validate_compose_recipe_security: {}",
+                    aliases[0], e.message
+                )
+            });
+            wpmmcc_env_providers::validate_compose_yaml_least_privilege(&yaml_literal)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "recipe `{}` failed validate_compose_yaml_least_privilege: {e}",
+                        aliases[0]
+                    )
+                });
+            let (passed_audit, findings, _) =
+                crate::v2_hub::audit_container_blueprint(&yaml_literal, None);
+            assert!(
+                passed_audit && findings.is_empty(),
+                "recipe `{}` must pass audit_container_blueprint cleanly, findings={findings:?}",
+                aliases[0]
+            );
+            let extracted = wpmmcc_env_providers::extract_compose_images_from_yaml(&yaml_literal);
+            assert_eq!(extracted, vec![spec.image.to_string()]);
+
+            // Round-trip lookup via first alias
+            assert_eq!(
+                verified_oss_standalone_compose_recipe(aliases[0], ""),
+                Some(*spec)
+            );
+        }
+
+        // Verify MinIO has required server command & Wiki.js has SQLite env vars
+        let minio = verified_oss_standalone_compose_recipe("minio", "").unwrap();
+        let minio_yaml = minio.render_compose_yaml("19000");
+        assert!(minio_yaml.contains("\"server\""));
+        assert!(minio_yaml.contains("\"--console-address\""));
+        let wiki = verified_oss_standalone_compose_recipe("wikijs", "").unwrap();
+        let wiki_yaml = wiki.render_compose_yaml("19001");
+        assert!(wiki_yaml.contains("DB_TYPE: \"sqlite\""));
+        assert!(wiki_yaml.contains("DB_FILEPATH: \"/wiki/data/wiki.sqlite\""));
+    }
+
+    #[test]
+    fn resolve_template_compose_recipe_rejects_unverified_oss_and_resolves_verified_oss() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let tmp = std::env::temp_dir().join(format!("fade-oss-recipes-{}", Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let bus = CommandBus::new(crate::ProfileConfig::resolve_with_home(&tmp, Some("ossrec")));
+
+        let oss_items = vec![
+            wpmmcc_protocol::OssCatalogItem {
+                id: 101,
+                slug: "dify".into(),
+                cat: "ai-agents".into(),
+                name: "Dify".into(),
+                url: "https://github.com/langgenius/dify".into(),
+                recommended_preset: "python-ai".into(),
+                default_port: 3000,
+                delivery_form: "deployable_service".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+            wpmmcc_protocol::OssCatalogItem {
+                id: 102,
+                slug: "supabase".into(),
+                cat: "data-storage".into(),
+                name: "Supabase".into(),
+                url: "https://github.com/supabase/supabase".into(),
+                recommended_preset: "node-ts".into(),
+                default_port: 8000,
+                delivery_form: "deployable_service".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+            wpmmcc_protocol::OssCatalogItem {
+                id: 103,
+                slug: "gotenberg".into(),
+                cat: "dev-tools".into(),
+                name: "Gotenberg".into(),
+                url: "https://github.com/gotenberg/gotenberg".into(),
+                recommended_preset: "rust-go".into(),
+                default_port: 3000,
+                delivery_form: "deployable_service".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+            wpmmcc_protocol::OssCatalogItem {
+                id: 104,
+                slug: "meilisearch".into(),
+                cat: "data-storage".into(),
+                name: "Meilisearch".into(),
+                url: "https://github.com/meilisearch/meilisearch".into(),
+                recommended_preset: "rust-go".into(),
+                default_port: 7700,
+                delivery_form: "deployable_service".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+            wpmmcc_protocol::OssCatalogItem {
+                id: 105,
+                slug: "minio".into(),
+                cat: "data-storage".into(),
+                name: "MinIO".into(),
+                url: "https://github.com/minio/minio".into(),
+                recommended_preset: "rust-go".into(),
+                default_port: 9000,
+                delivery_form: "deployable_service".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+            wpmmcc_protocol::OssCatalogItem {
+                id: 106,
+                slug: "wordpress".into(),
+                cat: "cms".into(),
+                name: "WordPress".into(),
+                url: "https://github.com/WordPress/WordPress".into(),
+                recommended_preset: "php-caddy".into(),
+                default_port: 80,
+                delivery_form: "deployable_service".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+        ];
+
+        let seed = [42u8; 32];
+        let kp = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let pub_b64 = B64.encode(kp.public_key().as_ref());
+        let oss_sha = sha256_bytes(&serde_json::to_vec(&oss_items).unwrap());
+        let sk_sha = sha256_bytes(b"[]");
+        let manifest = wpmmcc_protocol::OfficialCatalogSnapshotManifest {
+            schema: "wpmmcc.official.catalog.v1".into(),
+            catalog_version: "2026.12.26".into(),
+            sequence: 1,
+            issued_at: "2026-12-26T00:00:00Z".into(),
+            oss_sha256: oss_sha.clone(),
+            skills_sha256: sk_sha.clone(),
+            industry_solutions_sha256: None,
+            connectors_sha256: None,
+            taxonomy_sha256: None,
+            workflow_templates_sha256: None,
+            public_key_b64: pub_b64.clone(),
+            signature_b64: String::new(),
+        };
+        let sig_b64 = B64.encode(kp.sign(&manifest.canonical_signing_bytes()).as_ref());
+        let cache_dir = bus.profile.data_dir.join("official-catalog-cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let cached = crate::v2_hub::CachedOfficialCatalog {
+            schema: manifest.schema,
+            catalog_version: manifest.catalog_version,
+            sequence: manifest.sequence,
+            issued_at: manifest.issued_at,
+            synced_at: "2026-12-26T00:00:00Z".into(),
+            source_url: "https://api.wpmmcc.dev".into(),
+            public_key_b64: pub_b64,
+            signature_b64: sig_b64,
+            oss_sha256: oss_sha,
+            skills_sha256: sk_sha,
+            industry_solutions_sha256: None,
+            connectors_sha256: None,
+            taxonomy_sha256: None,
+            workflow_templates_sha256: None,
+            oss_items,
+            skill_items: vec![],
+            taxonomy: None,
+            mcp_connectors: vec![],
+            workflow_templates: vec![],
+        };
+        fs::write(
+            cache_dir.join("snapshot.json"),
+            serde_json::to_vec_pretty(&cached).unwrap(),
+        )
+        .unwrap();
+
+        // Unverified multi-service OSS items MUST return None (no fake node:20-alpine / python:3.12-slim!)
+        assert!(bus.resolve_template_compose_recipe("oss_tpl_dify-101").is_none());
+        assert!(bus.resolve_template_compose_recipe("oss_tpl_supabase-102").is_none());
+
+        // Verified standalone OSS items return real pinned OCI recipes passing H08 least-privilege security checks
+        let gotenberg = bus.resolve_template_compose_recipe("oss_tpl_gotenberg-103").unwrap();
+        assert_eq!(gotenberg.image, "docker.io/gotenberg/gotenberg:8.14.1");
+        assert_eq!(gotenberg.container_port, 3000);
+        match gotenberg.kind {
+            ResolvedTemplateRecipeKind::DeclarativeCompose {
+                ref compose_yaml,
+                has_data_volume,
+                ..
+            } => {
+                assert!(!has_data_volume);
+                validate_compose_recipe_security(compose_yaml).unwrap();
+                assert!(!compose_yaml.contains("app_data:"));
+            }
+            _ => panic!("expected DeclarativeCompose for it-tools"),
+        }
+
+        let meili = bus.resolve_template_compose_recipe("oss_tpl_meilisearch-104").unwrap();
+        assert_eq!(meili.image, "docker.io/getmeili/meilisearch:v1.11.3");
+        assert_eq!(meili.container_port, 7700);
+
+        let minio = bus.resolve_template_compose_recipe("oss_tpl_minio-105").unwrap();
+        assert_eq!(minio.image, "docker.io/minio/minio:RELEASE.2024-11-07T00-52-20Z");
+        assert_eq!(minio.container_port, 9000);
+        match minio.kind {
+            ResolvedTemplateRecipeKind::DeclarativeCompose {
+                ref compose_yaml,
+                ref health_path,
+                has_data_volume,
+                ..
+            } => {
+                assert!(has_data_volume);
+                assert_eq!(health_path, "/minio/health/live");
+                assert!(compose_yaml.contains("\"server\""));
+                validate_compose_recipe_security(compose_yaml).unwrap();
+            }
+            _ => panic!("expected DeclarativeCompose for minio"),
+        }
+
+        // WordPress OSS item delegates cleanly to BundledOfficial recipe
+        let wp = bus.resolve_template_compose_recipe("oss_tpl_wordpress-106").unwrap();
+        assert_eq!(wp.executor_kind, "docker_compose_builtin");
+        assert!(matches!(
+            wp.kind,
+            ResolvedTemplateRecipeKind::BundledOfficial {
+                official_id: "official-web-wordpress-cms",
+                service_id: "cms",
+                web: "wordpress",
+            }
+        ));
+
         drop(bus);
         let _ = fs::remove_dir_all(tmp);
     }

@@ -1,6 +1,5 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  AlertTriangle,
   BookOpen,
   Bot,
   Box,
@@ -384,8 +383,16 @@ function SafeMarkdownView({ content }: { content: string }) {
 function parsePluginManifest(raw?: string | null): PluginBundleSpec_Serialize | null {
   if (!raw || !raw.trim()) return null;
   try {
-    const parsed = JSON.parse(raw) as Partial<PluginBundleSpec_Serialize>;
+    const parsed = JSON.parse(raw) as Partial<PluginBundleSpec_Serialize> & {
+      mcpServers?: { [key: string]: PluginMcpEntry_Serialize };
+    };
     if (!parsed || typeof parsed !== "object") return null;
+    const rawMcpServers =
+      parsed.mcp_servers && typeof parsed.mcp_servers === "object"
+        ? (parsed.mcp_servers as { [key: string]: PluginMcpEntry_Serialize })
+        : parsed.mcpServers && typeof parsed.mcpServers === "object"
+          ? parsed.mcpServers
+          : {};
     return {
       plugin_id: String(parsed.plugin_id ?? ""),
       slug: String(parsed.slug ?? ""),
@@ -393,10 +400,7 @@ function parsePluginManifest(raw?: string | null): PluginBundleSpec_Serialize | 
       version: String(parsed.version ?? ""),
       description: String(parsed.description ?? ""),
       skills: Array.isArray(parsed.skills) ? parsed.skills : [],
-      mcp_servers:
-        parsed.mcp_servers && typeof parsed.mcp_servers === "object"
-          ? (parsed.mcp_servers as { [key: string]: PluginMcpEntry_Serialize })
-          : {},
+      mcp_servers: rawMcpServers,
       rules_markdown: typeof parsed.rules_markdown === "string" ? parsed.rules_markdown : undefined,
       slash_commands: Array.isArray(parsed.slash_commands) ? parsed.slash_commands : [],
     };
@@ -533,10 +537,19 @@ export default function TemplateDetailDrawer({
 }: TemplateDetailDrawerProps) {
   const { t } = useI18n();
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setCopiedCmd(false);
   }, [payload]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -575,12 +588,39 @@ export default function TemplateDetailDrawer({
   };
 
   const handleCopyCommand = async (cmd: string) => {
+    let copied = false;
     try {
-      await navigator.clipboard.writeText(cmd);
-      setCopiedCmd(true);
-      window.setTimeout(() => setCopiedCmd(false), 2000);
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(cmd);
+        copied = true;
+      }
     } catch {
-      // ignore clipboard restriction
+      copied = false;
+    }
+    if (!copied && typeof document !== "undefined") {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = cmd;
+        ta.setAttribute("readonly", "true");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      setCopiedCmd(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopiedCmd(false);
+        copyTimerRef.current = null;
+      }, 2000);
     }
   };
 
@@ -701,7 +741,7 @@ export default function TemplateDetailDrawer({
       : [];
 
   const ossDeliveryForm =
-    payload.kind === "oss" ? payload.data.delivery_form || "deployable_service" : "";
+    payload.kind === "oss" ? (payload.data.delivery_form ?? "").trim() || "deployable_service" : "";
 
   return (
     <div
@@ -1118,45 +1158,60 @@ export default function TemplateDetailDrawer({
               </div>
             )}
 
-            {payload.kind === "oss" && ossDeliveryForm === "cli_desktop_tool" && (
-              <div className="space-y-2.5 rounded-xl border border-ink-200 bg-ink-50 p-3.5">
-                <div className="flex items-center gap-1.5 font-semibold text-ink-900">
-                  <Terminal className="h-3.5 w-3.5 text-accent" />
-                  <span>{t("drawerOssCliInstallTitle")}</span>
-                </div>
-                <pre className="overflow-x-auto rounded-lg bg-ink-950 p-3 font-mono text-[11px] text-ink-100">
-                  <code>{payload.data.install_hint || `git clone ${payload.data.url}`}</code>
-                </pre>
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    size="sm"
-                    data-testid="drawer-oss-copy-install-cmd-btn"
-                    onClick={() =>
-                      void handleCopyCommand(
-                        payload.data.install_hint || `git clone ${payload.data.url}`
-                      )
-                    }
-                  >
-                    {copiedCmd ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                    <span>
-                      {copiedCmd
-                        ? t("drawerOssCopiedInstallCmdBtn")
-                        : t("drawerOssCopyInstallCmdBtn")}
-                    </span>
-                  </Button>
-                  {payload.data.url && (
+            {payload.kind === "oss" && ossDeliveryForm === "cli_desktop_tool" && (() => {
+              const installCommand =
+                (payload.data.install_hint ?? "").trim() || `git clone ${payload.data.url}`;
+              return (
+                <div className="space-y-2.5 rounded-xl border border-ink-200 bg-ink-50 p-3.5">
+                  <div className="flex items-center gap-1.5 font-semibold text-ink-900">
+                    <Terminal className="h-3.5 w-3.5 text-accent" />
+                    <span>{t("drawerOssCliInstallTitle")}</span>
+                  </div>
+                  <div className="flex items-stretch gap-2">
+                    <pre
+                      data-testid="drawer-oss-install-hint-code"
+                      className="min-w-0 flex-1 overflow-x-auto rounded-lg bg-ink-950 p-3 font-mono text-[11px] text-ink-100"
+                    >
+                      <code>{installCommand}</code>
+                    </pre>
                     <Button
                       size="sm"
-                      variant="secondary"
-                      onClick={() => openUrl(payload.data.url)}
+                      className="shrink-0 self-start"
+                      data-testid="drawer-oss-copy-install-cmd-btn"
+                      aria-label={
+                        copiedCmd
+                          ? t("drawerOssCopiedInstallCmdBtn")
+                          : t("drawerOssCopyInstallCmdBtn")
+                      }
+                      onClick={() => void handleCopyCommand(installCommand)}
                     >
-                      <ExternalLink className="h-3.5 w-3.5" />
-                      <span>{t("drawerOssOpenRepoBtn")}</span>
+                      {copiedCmd ? (
+                        <Check className="h-3.5 w-3.5" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                      <span>
+                        {copiedCmd
+                          ? t("drawerOssCopiedInstallCmdBtn")
+                          : t("drawerOssCopyInstallCmdBtn")}
+                      </span>
                     </Button>
+                  </div>
+                  {payload.data.url && (
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => openUrl(payload.data.url)}
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        <span>{t("drawerOssOpenRepoBtn")}</span>
+                      </Button>
+                    </div>
                   )}
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             {(payload.kind === "skill" || payload.kind === "plugin" || payload.kind === "mcp") && (
               <div className="space-y-3 rounded-xl border border-ink-200 bg-white p-3.5">
@@ -1508,7 +1563,7 @@ export default function TemplateDetailDrawer({
           {payload.kind === "oss" && ossDeliveryForm === "dev_framework_starter" && (
             <Button
               size="sm"
-              disabled={busy}
+              disabled={busy || !payload.data.url?.trim()}
               data-testid="drawer-oss-import-dev-btn"
               onClick={() => onImportOssDevProject?.(payload.data.url)}
             >
@@ -1543,7 +1598,6 @@ export default function TemplateDetailDrawer({
 
           {payload.kind === "oss" && ossDeliveryForm === "cli_desktop_tool" && (
             <Button size="sm" variant="secondary" onClick={onClose}>
-              <AlertTriangle className="hidden" />
               <span>{t("close")}</span>
             </Button>
           )}

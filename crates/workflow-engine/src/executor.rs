@@ -817,10 +817,10 @@ mod tests {
 
     #[tokio::test]
     async fn http_4xx_fails_fast_in_one_attempt_and_503_retries_with_identical_idempotency_key() {
+        type Captured503Headers = Arc<Mutex<Vec<(String, String, String, String)>>>;
         let hits_400 = Arc::new(AtomicUsize::new(0));
         let hits_503 = Arc::new(AtomicUsize::new(0));
-        let captured_503_headers: Arc<Mutex<Vec<(String, String, String, String)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let captured_503_headers: Captured503Headers = Arc::new(Mutex::new(Vec::new()));
 
         let h400 = hits_400.clone();
         let h503 = hits_503.clone();
