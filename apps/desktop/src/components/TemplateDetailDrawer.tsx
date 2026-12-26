@@ -22,12 +22,13 @@ import {
 } from "lucide-react";
 import type {
   CatalogEnvVarSpec,
+  CatalogTaxonomyBundle,
   HardwareReport_Serialize,
   PluginBundleSpec_Serialize,
   PluginMcpEntry_Serialize,
 } from "../bindings";
 import { useI18n, type MessageKey } from "../i18n";
-import { openExternalUrl } from "../services/bridge";
+import { dispatch as bridgeDispatch, openExternalUrl } from "../services/bridge";
 import { Badge, Button, Field } from "../shell/primitives";
 import {
   isAgentAdapterInstalled,
@@ -38,9 +39,14 @@ import {
   classifyLicenseRisk,
   resolveAccessLabelKey,
   resolveDeliveryFormLabelKey,
+  resolveDynamicCategoryLabels,
   resolvePublisherTypeLabelKey,
   resolveRuntimeLabelKey,
 } from "../utils/templateTaxonomy";
+import TemplateVoteAndFeedbackPanel, {
+  normalizeVoteSummary,
+  type NormalizedVoteSummary,
+} from "./TemplateVoteAndFeedbackPanel";
 
 export interface DrawerSecurityFinding {
   rule_id: string;
@@ -171,13 +177,62 @@ export interface DrawerSolutionData {
   env_specs?: CatalogEnvVarSpec[];
 }
 
+export interface DrawerChannelTplData {
+  template_id: string;
+  name: string;
+  title_en?: string;
+  resource_kind: string;
+  version?: string;
+  primary_category?: string | null;
+  subcategory?: string | null;
+  visibility?: string;
+  review_status?: string;
+  summary?: string;
+  description_md?: string;
+  tags?: string[];
+  vote_summary?: unknown;
+}
+
+export interface DrawerConnectorData {
+  platform_id: string;
+  display_name: string;
+  title_en?: string;
+  region?: string;
+  category?: string;
+  transport_priority?: string;
+  auth_kind?: string;
+  remote_mcp_url?: string | null;
+  capabilities?: string[];
+  summary?: string;
+  description_md?: string;
+  docs_url?: string | null;
+  version?: string;
+}
+
+export interface DrawerWorkflowTplData {
+  template_id: string;
+  name: string;
+  title_en?: string;
+  version?: string;
+  primary_category?: string | null;
+  subcategory?: string | null;
+  description?: string;
+  description_md?: string;
+  tags?: string[];
+  scope?: "official" | "channel";
+  workflow_json?: string | null;
+}
+
 export type TemplateDetailDrawerPayload =
   | { kind: "project_tpl"; data: DrawerProjectTplData }
   | { kind: "oss"; data: DrawerOssData }
   | { kind: "skill"; data: DrawerExtensionData }
   | { kind: "plugin"; data: DrawerExtensionData }
   | { kind: "mcp"; data: DrawerExtensionData }
-  | { kind: "solution"; data: DrawerSolutionData };
+  | { kind: "solution"; data: DrawerSolutionData }
+  | { kind: "channel_tpl"; data: DrawerChannelTplData }
+  | { kind: "connector"; data: DrawerConnectorData }
+  | { kind: "workflow_tpl"; data: DrawerWorkflowTplData };
 
 export interface TemplateDetailDrawerProps {
   open: boolean;
@@ -187,6 +242,16 @@ export interface TemplateDetailDrawerProps {
   hwReport?: HardwareReport_Serialize | null;
   probedAgents?: readonly AgentAdapterLike[];
   cliTools?: readonly DrawerCliToolProbe[];
+  // Voting & Feedback integration
+  dispatch?: typeof bridgeDispatch;
+  apiBaseUrl?: string | null;
+  workspaceId?: string | null;
+  dynamicTaxonomy?: CatalogTaxonomyBundle | null;
+  initialVoteSummary?: NormalizedVoteSummary | null;
+  onVoteUpdated?: (
+    target: { scope: "official" | "channel"; templateKind: string; templateId: string },
+    summary: NormalizedVoteSummary
+  ) => void;
   // Project Template actions
   onCreateProjectFromTemplate?: (data: DrawerProjectTplData) => void;
   onRunDemoTemplate?: (data: DrawerProjectTplData) => void;
@@ -210,6 +275,9 @@ export interface TemplateDetailDrawerProps {
   ossLookup?: ReadonlyMap<string, DrawerOssData>;
   skillLookup?: ReadonlyMap<string, DrawerExtensionData>;
   onDeploySolution?: (data: DrawerSolutionData) => void;
+  // Workflow & Connector optional CTA callbacks
+  onInstantiateWorkflowTemplate?: (data: DrawerWorkflowTplData) => void;
+  onConnectConnector?: (data: DrawerConnectorData) => void;
 }
 
 function renderInlineMarkdown(text: string): ReactNode[] {
@@ -504,6 +572,12 @@ function kindLabelKey(kind: TemplateDetailDrawerPayload["kind"]): MessageKey {
       return "drawerKindMcp";
     case "solution":
       return "drawerKindSolution";
+    case "channel_tpl":
+      return "drawerKindChannelTpl";
+    case "connector":
+      return "drawerKindConnector";
+    case "workflow_tpl":
+      return "drawerKindWorkflowTpl";
   }
 }
 
@@ -515,6 +589,12 @@ export default function TemplateDetailDrawer({
   hwReport,
   probedAgents = [],
   cliTools = [],
+  dispatch = bridgeDispatch,
+  apiBaseUrl = null,
+  workspaceId = null,
+  dynamicTaxonomy = null,
+  initialVoteSummary,
+  onVoteUpdated,
   onCreateProjectFromTemplate,
   onRunDemoTemplate,
   demoRunning = false,
@@ -534,8 +614,10 @@ export default function TemplateDetailDrawer({
   ossLookup,
   skillLookup,
   onDeploySolution,
+  onInstantiateWorkflowTemplate,
+  onConnectConnector,
 }: TemplateDetailDrawerProps) {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const [copiedCmd, setCopiedCmd] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -624,15 +706,13 @@ export default function TemplateDetailDrawer({
     }
   };
 
-  // Derive header & Section A fields cleanly across all 6 kinds
+  // Derive header & Section A fields cleanly across all 9 kinds
   const displayTitle =
-    payload.kind === "project_tpl"
-      ? payload.data.title || payload.data.name
-      : payload.kind === "oss"
-        ? payload.data.title || payload.data.name
-        : payload.kind === "solution"
-          ? payload.data.title || payload.data.name
-          : payload.data.title || payload.data.name;
+    payload.kind === "connector"
+      ? payload.data.display_name || payload.data.platform_id
+      : payload.kind === "channel_tpl" || payload.kind === "workflow_tpl"
+        ? payload.data.name
+        : payload.data.title || payload.data.name;
 
   const titleEn =
     payload.data.title_en && payload.data.title_en.trim() !== displayTitle.trim()
@@ -645,11 +725,17 @@ export default function TemplateDetailDrawer({
       : payload.data.version || "";
 
   const publisherKey: MessageKey =
-    payload.kind === "solution"
+    payload.kind === "solution" || payload.kind === "connector"
       ? "catPublisherWpmmccOfficial"
-      : payload.kind === "oss"
-        ? "catPublisherCommunityVerified"
-        : resolvePublisherTypeLabelKey(payload.data.publisher_type, payload.data.source_tier);
+      : payload.kind === "channel_tpl"
+        ? "tplScopeThisOrgBadge"
+        : payload.kind === "workflow_tpl"
+          ? payload.data.scope === "channel"
+            ? "tplScopeThisOrgBadge"
+            : "catPublisherWpmmccOfficial"
+          : payload.kind === "oss"
+            ? "catPublisherCommunityVerified"
+            : resolvePublisherTypeLabelKey(payload.data.publisher_type, payload.data.source_tier);
 
   const installedCount =
     payload.kind === "skill" || payload.kind === "plugin" || payload.kind === "mcp"
@@ -661,9 +747,13 @@ export default function TemplateDetailDrawer({
       ? payload.data.summary || payload.data.description || ""
       : payload.kind === "oss"
         ? payload.data.summary || payload.data.desc || ""
-        : payload.kind === "solution"
-          ? payload.data.summary
-          : payload.data.summary || payload.data.description || "";
+        : payload.kind === "solution" ||
+            payload.kind === "channel_tpl" ||
+            payload.kind === "connector"
+          ? payload.data.summary || ""
+          : payload.kind === "workflow_tpl"
+            ? payload.data.description || ""
+            : payload.data.summary || payload.data.description || "";
 
   const descriptionMd = payload.data.description_md || "";
 
@@ -672,17 +762,105 @@ export default function TemplateDetailDrawer({
       ? payload.data.homepage || ""
       : "";
   const repoUrl =
-    payload.kind === "solution"
+    payload.kind === "solution" ||
+    payload.kind === "channel_tpl" ||
+    payload.kind === "connector" ||
+    payload.kind === "workflow_tpl"
       ? ""
       : payload.data.url || "";
   const docsUrl =
-    payload.kind === "solution"
+    payload.kind === "solution" ||
+    payload.kind === "channel_tpl" ||
+    payload.kind === "workflow_tpl"
       ? ""
       : payload.data.docs_url || "";
 
   const licenseStr =
-    payload.kind === "solution" ? "" : payload.data.license || "";
+    payload.kind === "solution" ||
+    payload.kind === "channel_tpl" ||
+    payload.kind === "connector" ||
+    payload.kind === "workflow_tpl"
+      ? ""
+      : payload.data.license || "";
   const licenseInfo = licenseStr ? classifyLicenseRisk(licenseStr) : null;
+
+  const voteTarget: { scope: "official" | "channel"; templateKind: string; templateId: string } =
+    (() => {
+      switch (payload.kind) {
+        case "project_tpl":
+          return { scope: "official", templateKind: "project_template", templateId: payload.data.id };
+        case "oss":
+          return {
+            scope: "official",
+            templateKind: "oss",
+            templateId: payload.data.slug || String(payload.data.id),
+          };
+        case "skill":
+          return { scope: "official", templateKind: "skill", templateId: payload.data.id };
+        case "plugin":
+          return { scope: "official", templateKind: "plugin", templateId: payload.data.id };
+        case "mcp":
+          return { scope: "official", templateKind: "mcp", templateId: payload.data.id };
+        case "solution":
+          return {
+            scope: "official",
+            templateKind: "solution",
+            templateId: payload.data.solution_id,
+          };
+        case "channel_tpl":
+          return {
+            scope: "channel",
+            templateKind: "channel_template",
+            templateId: payload.data.template_id,
+          };
+        case "connector":
+          return {
+            scope: "official",
+            templateKind: "connector",
+            templateId: payload.data.platform_id,
+          };
+        case "workflow_tpl":
+          return {
+            scope: payload.data.scope === "channel" ? "channel" : "official",
+            templateKind: "workflow",
+            templateId: payload.data.template_id,
+          };
+      }
+    })();
+
+  const resolvedInitialVoteSummary: NormalizedVoteSummary | null | undefined =
+    initialVoteSummary !== undefined
+      ? initialVoteSummary
+      : payload.kind === "channel_tpl" && payload.data.vote_summary
+        ? normalizeVoteSummary(payload.data.vote_summary)
+        : undefined;
+
+  const workflowPreviewNodes =
+    payload.kind === "workflow_tpl"
+      ? parseSampleWorkflowNodes(payload.data.workflow_json)
+      : [];
+
+  const channelCategoryLabels =
+    payload.kind === "channel_tpl"
+      ? resolveDynamicCategoryLabels(
+          payload.data.primary_category,
+          payload.data.subcategory,
+          dynamicTaxonomy,
+          lang,
+          t
+        )
+      : null;
+
+  const workflowCategoryLabels =
+    payload.kind === "workflow_tpl"
+      ? resolveDynamicCategoryLabels(
+          payload.data.primary_category,
+          payload.data.subcategory,
+          dynamicTaxonomy,
+          lang,
+          t
+        )
+      : null;
 
   // Preflight lamps computation
   const dockerState = hwReport?.docker_status?.daemon_reachable
@@ -749,7 +927,7 @@ export default function TemplateDetailDrawer({
       role="dialog"
       aria-modal="true"
       aria-label={displayTitle}
-      className="fixed inset-0 z-50 flex justify-end bg-ink-950/50 backdrop-blur-[1px]"
+      className="fixed inset-0 z-[60] flex justify-end bg-ink-950/50 backdrop-blur-[1px]"
       onClick={(ev) => {
         if (ev.target === ev.currentTarget) onClose();
       }}
@@ -1505,6 +1683,167 @@ export default function TemplateDetailDrawer({
                 )}
               </div>
             )}
+
+            {payload.kind === "channel_tpl" && (
+              <div className="space-y-2.5 rounded-xl border border-amber-200 bg-amber-50/40 p-3.5">
+                <div className="flex flex-wrap gap-1.5">
+                  <Badge tone="accent">
+                    {`${t("drawerChannelMetaResourceKind")}: ${payload.data.resource_kind}`}
+                  </Badge>
+                  {payload.data.visibility && (
+                    <Badge tone="neutral">
+                      {`${t("drawerChannelMetaVisibility")}: ${payload.data.visibility}`}
+                    </Badge>
+                  )}
+                  {payload.data.review_status && (
+                    <Badge tone={payload.data.review_status === "approved" ? "good" : "warn"}>
+                      {`${t("drawerChannelMetaReviewStatus")}: ${payload.data.review_status}`}
+                    </Badge>
+                  )}
+                  {channelCategoryLabels && (
+                    <Badge tone="good">
+                      {`${t("drawerChannelMetaCategory")}: ${channelCategoryLabels.primaryLabel}${
+                        channelCategoryLabels.subLabel ? ` / ${channelCategoryLabels.subLabel}` : ""
+                      }`}
+                    </Badge>
+                  )}
+                </div>
+                <div className="font-mono text-[11px] text-ink-500">
+                  {payload.data.template_id}
+                </div>
+                {Array.isArray(payload.data.tags) && payload.data.tags.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {payload.data.tags.map((tg) => (
+                      <span
+                        key={tg}
+                        className="rounded-full bg-white px-2 py-0.5 font-mono text-[10px] text-ink-600"
+                      >
+                        {tg}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {payload.kind === "connector" && (
+              <div className="space-y-3 rounded-xl border border-ink-200 bg-white p-3.5">
+                <div className="flex flex-wrap gap-1.5">
+                  {payload.data.region && (
+                    <Badge tone="neutral">
+                      {`${t("drawerConnectorMetaRegion")}: ${payload.data.region.toUpperCase()}`}
+                    </Badge>
+                  )}
+                  {payload.data.transport_priority && (
+                    <Badge tone="good">
+                      {`${t("drawerConnectorMetaTransport")}: ${payload.data.transport_priority}`}
+                    </Badge>
+                  )}
+                  {payload.data.auth_kind && (
+                    <Badge tone="accent">
+                      {`${t("drawerConnectorMetaAuth")}: ${payload.data.auth_kind}`}
+                    </Badge>
+                  )}
+                </div>
+                {payload.data.remote_mcp_url && (
+                  <div className="space-y-0.5">
+                    <div className="font-semibold text-ink-700">
+                      {t("drawerConnectorMetaEndpoint")}
+                    </div>
+                    <code className="block break-all rounded bg-ink-100 px-2 py-1 font-mono text-[11px] text-ink-800">
+                      {payload.data.remote_mcp_url}
+                    </code>
+                  </div>
+                )}
+                {Array.isArray(payload.data.capabilities) && payload.data.capabilities.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="font-semibold text-ink-800">
+                      {t("drawerConnectorCapabilitiesTitle", {
+                        count: payload.data.capabilities.length,
+                      })}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {payload.data.capabilities.map((cap) => (
+                        <code
+                          key={cap}
+                          className="rounded border border-ink-200 bg-ink-50 px-2 py-0.5 font-mono text-[11px] text-ink-700"
+                        >
+                          {cap}
+                        </code>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {payload.kind === "workflow_tpl" && (
+              <div className="space-y-3 rounded-xl border border-ink-200 bg-white p-3.5">
+                <div className="flex flex-wrap gap-1.5">
+                  {workflowCategoryLabels && (
+                    <Badge tone="accent">
+                      {`${workflowCategoryLabels.primaryLabel}${
+                        workflowCategoryLabels.subLabel
+                          ? ` / ${workflowCategoryLabels.subLabel}`
+                          : ""
+                      }`}
+                    </Badge>
+                  )}
+                  <Badge tone={payload.data.scope === "channel" ? "warn" : "good"}>
+                    {payload.data.scope === "channel"
+                      ? t("wfTemplatesScopeChannelBadge")
+                      : t("wfTemplatesScopeOfficialBadge")}
+                  </Badge>
+                </div>
+                {Array.isArray(payload.data.tags) && payload.data.tags.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {payload.data.tags.map((tg) => (
+                      <span
+                        key={tg}
+                        className="rounded-full bg-ink-100 px-2 py-0.5 font-mono text-[10px] text-ink-600"
+                      >
+                        {tg}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {workflowPreviewNodes.length > 0 && (
+                  <div className="space-y-1.5 rounded-lg border border-ink-200 bg-ink-50/70 p-2.5">
+                    <div className="flex items-center gap-1.5 font-semibold text-ink-900">
+                      <Workflow className="h-3.5 w-3.5 text-accent" />
+                      <span>
+                        {t("drawerWfStepsTitle", { count: workflowPreviewNodes.length })}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {workflowPreviewNodes.map((node) => (
+                        <Badge key={node.id} tone="neutral">
+                          {`${node.label} (${node.kind})`}
+                        </Badge>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* Section D: Community Rating & Structured Feedback */}
+          <section data-testid="drawer-section-vote-feedback">
+            <TemplateVoteAndFeedbackPanel
+              key={`${voteTarget.scope}:${voteTarget.templateKind}:${voteTarget.templateId}`}
+              scope={voteTarget.scope}
+              templateKind={voteTarget.templateKind}
+              templateId={voteTarget.templateId}
+              templateTitle={displayTitle}
+              templateVersion={version || undefined}
+              apiBaseUrl={apiBaseUrl}
+              workspaceId={workspaceId}
+              dynamicTaxonomy={dynamicTaxonomy}
+              initialSummary={resolvedInitialVoteSummary}
+              onVoteUpdated={(nextSummary) => onVoteUpdated?.(voteTarget, nextSummary)}
+              dispatch={dispatch}
+            />
           </section>
         </div>
 
@@ -1596,7 +1935,34 @@ export default function TemplateDetailDrawer({
             </Button>
           )}
 
-          {payload.kind === "oss" && ossDeliveryForm === "cli_desktop_tool" && (
+          {payload.kind === "workflow_tpl" && onInstantiateWorkflowTemplate && (
+            <Button
+              size="sm"
+              disabled={busy}
+              data-testid="drawer-wf-instantiate-btn"
+              onClick={() => onInstantiateWorkflowTemplate(payload.data)}
+            >
+              <Workflow className="h-3.5 w-3.5" />
+              <span>{t("drawerWfInstantiateBtn")}</span>
+            </Button>
+          )}
+
+          {payload.kind === "connector" && onConnectConnector && (
+            <Button
+              size="sm"
+              disabled={busy}
+              data-testid="drawer-connector-connect-btn"
+              onClick={() => onConnectConnector(payload.data)}
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              <span>{t("ux4ConnConfigureBtn")}</span>
+            </Button>
+          )}
+
+          {(payload.kind === "channel_tpl" ||
+            payload.kind === "connector" ||
+            payload.kind === "workflow_tpl" ||
+            (payload.kind === "oss" && ossDeliveryForm === "cli_desktop_tool")) && (
             <Button size="sm" variant="secondary" onClick={onClose}>
               <span>{t("close")}</span>
             </Button>

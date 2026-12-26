@@ -2,18 +2,23 @@ import { useEffect, useMemo, useState } from "react";
 import {
   Building2,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ExternalLink,
   FileSearch,
   GitBranch,
   HardDrive,
   Layers,
   Lock,
+  MessageSquareWarning,
   Network,
   RefreshCw,
   ShieldCheck,
+  Tag,
   Users,
   XCircle,
 } from "lucide-react";
+import type { TemplateFeedbackRecordDto } from "../bindings";
 import ConfirmL3Modal from "../components/ConfirmL3Modal";
 import {
   syncFadeRevocation,
@@ -25,6 +30,10 @@ import { useI18n } from "../i18n";
 import { dispatch } from "../services/bridge";
 import { Badge, Button, Field, Panel, PanelHeader } from "../shell/primitives";
 import { formatHumanErrorText } from "../utils/errorHumanizer";
+import {
+  mergeDynamicCatalogTaxonomy,
+  resolveDynamicCategoryLabels,
+} from "../utils/templateTaxonomy";
 
 export type FadeOrgMemberGrantWithCapsDto = FadeOrgMemberGrantDto & {
   effective_actions?: string[];
@@ -44,6 +53,9 @@ export interface OrgTemplateQueueItemDto {
   visible_department_ids?: string[];
   visible_member_ids?: string[];
   summary?: string;
+  primary_category?: string | null;
+  subcategory?: string | null;
+  tags?: string[];
 }
 
 interface OrgServerInfoDto {
@@ -354,6 +366,37 @@ export default function FadeOrgAdminView({
   const [policyS3Prefix, setPolicyS3Prefix] = useState("");
   const [pendingL3, setPendingL3] = useState<PendingOrgL3Action | null>(null);
 
+  // Channel Template Feedback Governance & Reclassification state
+  const [fbGovOpen, setFbGovOpen] = useState(false);
+  const [fbStatusFilter, setFbStatusFilter] = useState<string>("open");
+  const [fbItems, setFbItems] = useState<TemplateFeedbackRecordDto[]>([]);
+  const [fbLoading, setFbLoading] = useState(false);
+  const [fbRowDrafts, setFbRowDrafts] = useState<
+    Record<
+      string,
+      {
+        adminNote: string;
+        applyReclassify: boolean;
+        primaryCategory: string;
+        subcategory: string;
+      }
+    >
+  >({});
+  const [reclassTplId, setReclassTplId] = useState("");
+  const [reclassPrimary, setReclassPrimary] = useState("app-backend");
+  const [reclassSub, setReclassSub] = useState("");
+  const [reclassTags, setReclassTags] = useState("");
+
+  const taxonomyGroups = useMemo(
+    () => mergeDynamicCatalogTaxonomy(null, locale, t),
+    [locale, t]
+  );
+
+  const reclassL1Group = useMemo(
+    () => taxonomyGroups.find((g) => g.id === reclassPrimary) ?? null,
+    [taxonomyGroups, reclassPrimary]
+  );
+
   const isOrgWorkspace = activeWorkspace.workspace_type === "organization";
   const orgBaseUrl = activeWorkspace.org_server_url?.replace(/\/+$/, "") ?? "";
   const licenseExpired = activeWorkspace.license_state === "expired_restricted";
@@ -441,6 +484,47 @@ export default function FadeOrgAdminView({
     };
   }, [isOrgWorkspace, activeWorkspace.workspace_id, orgBaseUrl, reloadTick]);
 
+  const loadOrgFeedbackList = async (statusOverride?: string) => {
+    if (!isOrgWorkspace) return;
+    const targetStatus = statusOverride ?? fbStatusFilter;
+    setFbLoading(true);
+    try {
+      const res = await dispatch(null, {
+        command: "org_template_feedback_list",
+        params: {
+          workspace_id: activeWorkspace.workspace_id,
+          status: targetStatus === "all" ? null : targetStatus,
+          template_id: null,
+          issue_type: null,
+          limit: 50,
+        },
+      });
+      if (res.ok && res.data && typeof res.data === "object") {
+        const list = (res.data as { items?: TemplateFeedbackRecordDto[] }).items;
+        setFbItems(Array.isArray(list) ? list : []);
+      }
+    } catch {
+      // Ignore offline org server errors
+    } finally {
+      setFbLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isOrgWorkspace || !fbGovOpen) return;
+    void loadOrgFeedbackList(fbStatusFilter);
+  }, [isOrgWorkspace, fbGovOpen, fbStatusFilter, activeWorkspace.workspace_id, reloadTick]);
+
+  useEffect(() => {
+    if (!reclassTplId && orgTemplates.length > 0) {
+      const first = orgTemplates[0];
+      setReclassTplId(first.template_id);
+      if (first.primary_category) setReclassPrimary(first.primary_category);
+      if (first.subcategory) setReclassSub(first.subcategory);
+      if (Array.isArray(first.tags)) setReclassTags(first.tags.join(", "));
+    }
+  }, [orgTemplates, reclassTplId]);
+
   if (!isOrgWorkspace) {
     return (
       <Panel>
@@ -517,6 +601,110 @@ export default function FadeOrgAdminView({
           }
         }
         setStatusMsg(`create: ${lastCreatedTplId || tplName.trim()}@${tplVersion.trim()}`);
+        setReloadTick((n) => n + 1);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const getFbRowDraft = (fb: TemplateFeedbackRecordDto) => {
+    const id = fb.feedback_id ?? "";
+    const existing = fbRowDrafts[id];
+    if (existing) return existing;
+    return {
+      adminNote: fb.admin_note ?? "",
+      applyReclassify:
+        fb.issue_type === "wrong_category" && Boolean(fb.suggested_primary_category),
+      primaryCategory: fb.suggested_primary_category ?? "app-backend",
+      subcategory: fb.suggested_subcategory ?? "",
+    };
+  };
+
+  const patchFbRowDraft = (
+    fb: TemplateFeedbackRecordDto,
+    patch: Partial<{
+      adminNote: string;
+      applyReclassify: boolean;
+      primaryCategory: string;
+      subcategory: string;
+    }>
+  ) => {
+    const id = fb.feedback_id ?? "";
+    setFbRowDrafts((prev) => ({
+      ...prev,
+      [id]: {
+        ...getFbRowDraft(fb),
+        ...patch,
+      },
+    }));
+  };
+
+  const handleResolveOrgFeedback = async (
+    fb: TemplateFeedbackRecordDto,
+    nextStatus: "resolved" | "dismissed"
+  ) => {
+    const fbId = fb.feedback_id ?? "";
+    if (!fbId || !canApproveTemplate) return;
+    const draft = getFbRowDraft(fb);
+    setBusy(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const applyReclass = nextStatus === "resolved" && draft.applyReclassify;
+      const res = await dispatch(null, {
+        command: "org_template_feedback_resolve",
+        params: {
+          workspace_id: activeWorkspace.workspace_id,
+          feedback_id: fbId,
+          status: nextStatus,
+          admin_note: draft.adminNote.trim() || null,
+          apply_reclassify: applyReclass,
+          primary_category: applyReclass ? draft.primaryCategory.trim() || null : null,
+          subcategory: applyReclass ? draft.subcategory.trim() || null : null,
+        },
+      });
+      if (!res.ok) {
+        setErrorMsg(formatHumanErrorText(res.error ?? "ORG_FEEDBACK_RESOLVE_FAILED", locale));
+      } else {
+        setStatusMsg(t("orgFbGovResolvedOk", { status: nextStatus }));
+        setReloadTick((n) => n + 1);
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReclassifyOrgTemplate = async () => {
+    if (!canApproveTemplate || !reclassTplId.trim() || !reclassPrimary.trim()) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const parsedTags = reclassTags
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await dispatch(null, {
+        command: "org_template_reclassify",
+        params: {
+          workspace_id: activeWorkspace.workspace_id,
+          template_id: reclassTplId.trim(),
+          primary_category: reclassPrimary.trim(),
+          subcategory: reclassSub.trim() || null,
+          tags: parsedTags.length > 0 ? parsedTags : null,
+        },
+      });
+      if (!res.ok) {
+        setErrorMsg(formatHumanErrorText(res.error ?? "ORG_TPL_RECLASSIFY_FAILED", locale));
+      } else {
+        setStatusMsg(
+          t("orgFbGovReclassifyOk", {
+            id: reclassTplId.trim(),
+            primary: reclassPrimary.trim(),
+            sub: reclassSub.trim() || "-",
+          })
+        );
         setReloadTick((n) => n + 1);
       }
     } finally {
@@ -1178,6 +1366,333 @@ export default function FadeOrgAdminView({
             )}
           </div>
         </div>
+      </Panel>
+
+      {/* Collapsible Channel Template Feedback Governance & Reclassification Panel */}
+      <Panel>
+        <PanelHeader
+          title={t("orgFbGovTitle")}
+          desc={t("orgFbGovDesc")}
+          action={
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="org-fb-gov-toggle-btn"
+              aria-expanded={fbGovOpen}
+              onClick={() => setFbGovOpen((v) => !v)}
+            >
+              {fbGovOpen ? (
+                <ChevronUp className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5" />
+              )}
+              <span>{fbGovOpen ? t("orgFbGovCollapseBtn") : t("orgFbGovExpandBtn")}</span>
+            </Button>
+          }
+        />
+        {fbGovOpen && (
+          <div
+            data-testid="fade-org-template-feedback-panel"
+            className="space-y-4 px-4 py-3 text-xs"
+          >
+            {/* Status Filter & Refresh Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  data-testid="org-fb-gov-status-filter"
+                  aria-label={t("orgFbGovStatusAll")}
+                  value={fbStatusFilter}
+                  onChange={(e) => setFbStatusFilter(e.target.value)}
+                  className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
+                >
+                  <option value="all">{t("orgFbGovStatusAll")}</option>
+                  <option value="open">{t("orgFbGovStatusOpen")}</option>
+                  <option value="triaged">{t("orgFbGovStatusTriaged")}</option>
+                  <option value="resolved">{t("orgFbGovStatusResolved")}</option>
+                  <option value="dismissed">{t("orgFbGovStatusDismissed")}</option>
+                </select>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={fbLoading}
+                  onClick={() => void loadOrgFeedbackList(fbStatusFilter)}
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${fbLoading ? "animate-spin" : ""}`} />
+                  <span>{t("v2RefreshBtn")}</span>
+                </Button>
+              </div>
+              <Badge tone="neutral">{`${fbItems.length}`}</Badge>
+            </div>
+
+            {/* Feedback Queue */}
+            {fbItems.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-ink-200 px-3 py-4 text-center text-ink-500">
+                {t("orgFbGovEmpty")}
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {fbItems.map((fb, idx) => {
+                  const fbId = fb.feedback_id ?? `fb-${idx}`;
+                  const draft = getFbRowDraft(fb);
+                  const draftL1Group =
+                    taxonomyGroups.find((g) => g.id === draft.primaryCategory) ?? null;
+                  const suggestedLabels = fb.suggested_primary_category
+                    ? resolveDynamicCategoryLabels(
+                        fb.suggested_primary_category,
+                        fb.suggested_subcategory,
+                        null,
+                        locale,
+                        t
+                      )
+                    : null;
+                  const isClosed = fb.status === "resolved" || fb.status === "dismissed";
+                  return (
+                    <div
+                      key={fbId}
+                      data-testid={`org-fb-row-${fbId}`}
+                      className="space-y-2 rounded-xl border border-ink-200 bg-white p-3"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5 font-semibold text-ink-900">
+                            <MessageSquareWarning className="h-3.5 w-3.5 text-amber-600" />
+                            <span>{fb.template_title || fb.template_id || "-"}</span>
+                            <Badge tone="accent">{fb.issue_type || "inaccurate_info"}</Badge>
+                            <Badge
+                              tone={
+                                fb.status === "resolved"
+                                  ? "good"
+                                  : fb.status === "dismissed"
+                                    ? "neutral"
+                                    : "warn"
+                              }
+                            >
+                              {fb.status || "open"}
+                            </Badge>
+                            {fb.vote && <Badge tone="neutral">{fb.vote}</Badge>}
+                          </div>
+                          <div className="font-mono text-[10px] text-ink-500">
+                            {`${fbId} · ${fb.template_id ?? "-"}`}
+                          </div>
+                        </div>
+                        {suggestedLabels && (
+                          <Badge tone="warn">
+                            {t("orgFbGovSuggestedCatBadge", {
+                              primary: suggestedLabels.primaryLabel,
+                              sub: suggestedLabels.subLabel ?? "-",
+                            })}
+                          </Badge>
+                        )}
+                      </div>
+
+                      {fb.summary && <p className="font-medium text-ink-800">{fb.summary}</p>}
+                      {fb.details && <p className="text-[11px] text-ink-600">{fb.details}</p>}
+
+                      <div className="space-y-2 rounded-lg border border-ink-100 bg-ink-50/60 p-2.5">
+                        <div className="grid gap-2 md:grid-cols-2">
+                          <Field label={t("orgFbGovAdminNoteLabel")}>
+                            <input
+                              type="text"
+                              data-testid={`org-fb-note-${fbId}`}
+                              value={draft.adminNote}
+                              disabled={!canApproveTemplate || isClosed}
+                              onChange={(e) =>
+                                patchFbRowDraft(fb, { adminNote: e.target.value })
+                              }
+                              placeholder={t("orgFbGovAdminNotePlaceholder")}
+                              className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs disabled:opacity-50"
+                            />
+                          </Field>
+                          <div className="flex items-end">
+                            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-ink-700">
+                              <input
+                                type="checkbox"
+                                data-testid={`org-fb-apply-reclassify-${fbId}`}
+                                checked={draft.applyReclassify}
+                                disabled={!canApproveTemplate || isClosed}
+                                onChange={(e) =>
+                                  patchFbRowDraft(fb, { applyReclassify: e.target.checked })
+                                }
+                              />
+                              <span>{t("orgFbGovApplyReclassifyCheck")}</span>
+                            </label>
+                          </div>
+                        </div>
+
+                        {draft.applyReclassify && (
+                          <div className="grid gap-2 md:grid-cols-2">
+                            <Field label={t("orgFbGovReclassifyPrimary")}>
+                              <select
+                                data-testid={`org-fb-reclass-l1-${fbId}`}
+                                aria-label={t("orgFbGovReclassifyPrimary")}
+                                value={draft.primaryCategory}
+                                disabled={!canApproveTemplate || isClosed}
+                                onChange={(e) =>
+                                  patchFbRowDraft(fb, {
+                                    primaryCategory: e.target.value,
+                                    subcategory: "",
+                                  })
+                                }
+                                className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs disabled:opacity-50"
+                              >
+                                {taxonomyGroups.map((g) => (
+                                  <option key={g.id} value={g.id}>
+                                    {g.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </Field>
+                            <Field label={t("orgFbGovReclassifySub")}>
+                              <select
+                                data-testid={`org-fb-reclass-l2-${fbId}`}
+                                aria-label={t("orgFbGovReclassifySub")}
+                                value={draft.subcategory}
+                                disabled={!canApproveTemplate || isClosed || !draftL1Group}
+                                onChange={(e) =>
+                                  patchFbRowDraft(fb, { subcategory: e.target.value })
+                                }
+                                className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs disabled:opacity-50"
+                              >
+                                <option value="">{t("tplFbSuggestedSelectPlaceholder")}</option>
+                                {(draftL1Group?.subcategories ?? []).map((sub) => (
+                                  <option key={sub.id} value={sub.id}>
+                                    {sub.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </Field>
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap justify-end gap-1.5 pt-1">
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            data-testid={`org-fb-dismiss-btn-${fbId}`}
+                            disabled={busy || !canApproveTemplate || isClosed}
+                            onClick={() => void handleResolveOrgFeedback(fb, "dismissed")}
+                          >
+                            <XCircle className="h-3.5 w-3.5" />
+                            <span>{t("orgFbGovDismissBtn")}</span>
+                          </Button>
+                          <Button
+                            size="sm"
+                            data-testid={`org-fb-resolve-btn-${fbId}`}
+                            disabled={busy || !canApproveTemplate || isClosed}
+                            onClick={() => void handleResolveOrgFeedback(fb, "resolved")}
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            <span>{t("orgFbGovResolveBtn")}</span>
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Direct Channel Template Category Reclassification */}
+            <div
+              data-testid="org-fb-reclassify-form"
+              className="space-y-2.5 rounded-xl border border-ink-200 bg-ink-50/50 p-3"
+            >
+              <div className="flex items-center gap-1.5 font-semibold text-ink-900">
+                <Tag className="h-3.5 w-3.5 text-accent" />
+                <span>{t("orgFbGovReclassifyTitle")}</span>
+              </div>
+              <div className="grid gap-2 md:grid-cols-4">
+                <Field label={t("orgFbGovReclassifySelectTpl")}>
+                  <select
+                    data-testid="org-fb-reclass-template-select"
+                    aria-label={t("orgFbGovReclassifySelectTpl")}
+                    value={reclassTplId}
+                    disabled={!canApproveTemplate || orgTemplates.length === 0}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setReclassTplId(nextId);
+                      const matched = orgTemplates.find((o) => o.template_id === nextId);
+                      if (matched) {
+                        setReclassPrimary(matched.primary_category ?? "app-backend");
+                        setReclassSub(matched.subcategory ?? "");
+                        setReclassTags((matched.tags ?? []).join(", "));
+                      }
+                    }}
+                    className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs disabled:opacity-50"
+                  >
+                    {orgTemplates.length === 0 ? (
+                      <option value="">-</option>
+                    ) : (
+                      orgTemplates.map((ot) => (
+                        <option key={ot.template_id} value={ot.template_id}>
+                          {`${ot.name} (${ot.template_id})`}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </Field>
+                <Field label={t("orgFbGovReclassifyPrimary")}>
+                  <select
+                    data-testid="org-fb-reclass-primary-select"
+                    aria-label={t("orgFbGovReclassifyPrimary")}
+                    value={reclassPrimary}
+                    disabled={!canApproveTemplate}
+                    onChange={(e) => {
+                      setReclassPrimary(e.target.value);
+                      setReclassSub("");
+                    }}
+                    className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs disabled:opacity-50"
+                  >
+                    {taxonomyGroups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.label}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label={t("orgFbGovReclassifySub")}>
+                  <select
+                    data-testid="org-fb-reclass-sub-select"
+                    aria-label={t("orgFbGovReclassifySub")}
+                    value={reclassSub}
+                    disabled={!canApproveTemplate || !reclassL1Group}
+                    onChange={(e) => setReclassSub(e.target.value)}
+                    className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs disabled:opacity-50"
+                  >
+                    <option value="">{t("tplFbSuggestedSelectPlaceholder")}</option>
+                    {(reclassL1Group?.subcategories ?? []).map((sub) => (
+                      <option key={sub.id} value={sub.id}>
+                        {sub.label}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label={t("orgFbGovReclassifyTags")}>
+                  <input
+                    type="text"
+                    data-testid="org-fb-reclass-tags-input"
+                    value={reclassTags}
+                    disabled={!canApproveTemplate}
+                    onChange={(e) => setReclassTags(e.target.value)}
+                    placeholder="internal, web"
+                    className="w-full rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs disabled:opacity-50"
+                  />
+                </Field>
+              </div>
+              <div className="flex justify-end">
+                <Button
+                  size="sm"
+                  data-testid="org-fb-reclassify-submit-btn"
+                  disabled={busy || !canApproveTemplate || !reclassTplId.trim()}
+                  onClick={() => void handleReclassifyOrgTemplate()}
+                >
+                  <Tag className="h-3.5 w-3.5" />
+                  <span>{t("orgFbGovReclassifyBtn")}</span>
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
       </Panel>
 
       {/* Org Template 2 GiB Size & Storage Backend Policy */}

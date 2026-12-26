@@ -18,6 +18,7 @@ import {
   KeyRound,
   LayoutGrid,
   Link2,
+  MessageSquarePlus,
   Pencil,
   Play,
   Plug,
@@ -32,6 +33,9 @@ import {
   X,
 } from "lucide-react";
 import ExternalTunnelDrawer from "../components/ExternalTunnelDrawer";
+import TemplateDetailDrawer, {
+  type TemplateDetailDrawerPayload,
+} from "../components/TemplateDetailDrawer";
 import { RiskConfirmModal, type RiskConfirmImpactItem, type RiskLevel } from "../components/RiskConfirmModal";
 import { formatHumanErrorText, humanizeError } from "../utils/errorHumanizer";
 import type {
@@ -537,6 +541,8 @@ export default function FadeAppsCenterView({
   // Connect Platform modal state (`data_connection_connect`)
   const [detailModalPlatform, setDetailModalPlatform] =
     useState<McpPlatformCatalogItemDto | null>(null);
+  const [feedbackDrawerPayload, setFeedbackDrawerPayload] =
+    useState<TemplateDetailDrawerPayload | null>(null);
   const [connectModalPlatform, setConnectModalPlatform] =
     useState<McpPlatformCatalogItemDto | null>(null);
   const [connectAppName, setConnectAppName] = useState("");
@@ -2775,6 +2781,33 @@ export default function FadeAppsCenterView({
                       <BookOpen className="h-3.5 w-3.5" />
                       <span>{t("ux4ConnViewGuideBtn")}</span>
                     </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      data-testid={`connector-feedback-btn-${plat.platform_id}`}
+                      onClick={() =>
+                        setFeedbackDrawerPayload({
+                          kind: "connector",
+                          data: {
+                            platform_id: plat.platform_id,
+                            display_name: platTitle,
+                            title_en: plat.title_en,
+                            region: plat.region,
+                            category: plat.category,
+                            transport_priority: plat.transport_priority,
+                            auth_kind: plat.auth_kind,
+                            remote_mcp_url: plat.remote_mcp_url ?? null,
+                            capabilities: plat.capabilities,
+                            summary: platSummary,
+                            description_md: plat.description_md,
+                            docs_url: plat.docs_url ?? null,
+                          },
+                        })
+                      }
+                    >
+                      <MessageSquarePlus className="h-3.5 w-3.5" />
+                      <span>{t("tplFeedbackTriggerBtn")}</span>
+                    </Button>
                     {connectedCount > 0 ? (
                       <>
                         <Button
@@ -3391,6 +3424,44 @@ export default function FadeAppsCenterView({
                               <span>{t("fadeAppsConvertDevBtn")}</span>
                             </Button>
                           )}
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            data-testid={`oss-app-feedback-btn-${app.app_id}`}
+                            disabled={busy}
+                            onClick={() => {
+                              const appTitle = app.name || app.envelope.display_name || app.app_id;
+                              if (app.origin_kind === "org_template") {
+                                setFeedbackDrawerPayload({
+                                  kind: "channel_tpl",
+                                  data: {
+                                    template_id: app.source_template_id || app.app_id,
+                                    name: appTitle,
+                                    resource_kind: appType,
+                                    version: latestRel?.version,
+                                    summary: app.envelope.display_name,
+                                  },
+                                });
+                              } else {
+                                setFeedbackDrawerPayload({
+                                  kind: "oss",
+                                  data: {
+                                    id: app.source_template_id || app.app_id,
+                                    slug: app.source_template_id || app.app_id,
+                                    name: appTitle,
+                                    version: latestRel?.version,
+                                    delivery_form: "deployable_service",
+                                    summary: app.envelope.display_name,
+                                    url: "",
+                                    license: app.license_spdx,
+                                  },
+                                });
+                              }
+                            }}
+                          >
+                            <MessageSquarePlus className="h-3.5 w-3.5" />
+                            <span>{t("tplFeedbackTriggerBtn")}</span>
+                          </Button>
                           {hasMoreOpsItems && (
                             <Button
                               size="sm"
@@ -4896,6 +4967,20 @@ export default function FadeAppsCenterView({
           </div>
         </div>
       )}
+
+      <TemplateDetailDrawer
+        open={feedbackDrawerPayload !== null}
+        payload={feedbackDrawerPayload}
+        onClose={() => setFeedbackDrawerPayload(null)}
+        busy={busy}
+        dispatch={dispatch}
+        workspaceId={activeWorkspace.workspace_id}
+        onConnectConnector={(connData) => {
+          setFeedbackDrawerPayload(null);
+          const found = mcpPlatforms.find((p) => p.platform_id === connData.platform_id);
+          if (found) openConnectPlatformModal(found);
+        }}
+      />
     </div>
   );
 }

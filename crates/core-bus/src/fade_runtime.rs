@@ -6191,7 +6191,15 @@ impl CommandBus {
                         let source_origin = compute_template_source_origin(&e);
                         let (installable, executor_kind, unavailable_reason) =
                             self.compute_template_installability(&e, tier);
-                        json!({
+                        let raw_org = if e.catalog_scope == "org_private" {
+                            org_templates_raw.iter().find(|item| {
+                                item.get("template_id").and_then(Value::as_str)
+                                    == Some(e.template_id.as_str())
+                            })
+                        } else {
+                            None
+                        };
+                        let mut row = json!({
                             "entry": e,
                             "source_scope": source_scope,
                             "source_origin": source_origin,
@@ -6201,7 +6209,19 @@ impl CommandBus {
                             "installable": installable,
                             "executor_kind": executor_kind,
                             "unavailable_reason": unavailable_reason,
-                        })
+                        });
+                        if let (Some(raw), Some(obj)) = (raw_org, row.as_object_mut()) {
+                            if let Some(pcat) = raw.get("primary_category") {
+                                obj.insert("primary_category".into(), pcat.clone());
+                            }
+                            if let Some(scat) = raw.get("subcategory") {
+                                obj.insert("subcategory".into(), scat.clone());
+                            }
+                            if let Some(vs) = raw.get("vote_summary") {
+                                obj.insert("vote_summary".into(), vs.clone());
+                            }
+                        }
+                        row
                     })
                     .collect();
 
@@ -7133,7 +7153,7 @@ impl CommandBus {
         Ok(trimmed.to_string())
     }
 
-    fn build_org_http_client(base_url: &str, timeout_secs: u64) -> Result<reqwest::Client, CommandError> {
+    pub(crate) fn build_org_http_client(base_url: &str, timeout_secs: u64) -> Result<reqwest::Client, CommandError> {
         let lower = base_url.to_ascii_lowercase();
         let is_loopback = lower.starts_with("http://127.0.0.1")
             || lower.starts_with("https://127.0.0.1")

@@ -16,6 +16,7 @@ pub mod owner;
 pub mod profile;
 pub mod sandbox;
 pub mod fade_runtime;
+pub mod template_feedback;
 pub mod tunnel_caddy;
 pub mod v2_hub;
 pub mod v2_mock_and_ade;
@@ -1283,6 +1284,12 @@ impl CommandBus {
                     | CommandRequest::ByoModelConfigTest { .. }
                     | CommandRequest::WorkflowTemplatesList { .. }
                     | CommandRequest::WorkflowTemplateInstantiate { .. }
+                    | CommandRequest::TemplateFeedbackSummary { .. }
+                    | CommandRequest::TemplateVoteSubmit { .. }
+                    | CommandRequest::TemplateFeedbackSubmit { .. }
+                    | CommandRequest::OrgTemplateFeedbackList { .. }
+                    | CommandRequest::OrgTemplateFeedbackResolve { .. }
+                    | CommandRequest::OrgTemplateReclassify { .. }
             );
             if let CommandRequest::ManageOperation { operation_id, .. } = req {
                 let bound_pid = session_project_id
@@ -3033,6 +3040,160 @@ impl CommandBus {
                         workspace_id,
                         template_id,
                         tpl_pdir.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::TemplateFeedbackSummary {
+                scope,
+                template_kind,
+                template_ids,
+                api_base_url,
+                workspace_id,
+            } => {
+                return match self
+                    .handle_template_feedback_summary(
+                        caller,
+                        scope,
+                        template_kind,
+                        template_ids,
+                        api_base_url.as_deref(),
+                        workspace_id.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::TemplateVoteSubmit {
+                scope,
+                template_kind,
+                template_id,
+                vote,
+                api_base_url,
+                workspace_id,
+            } => {
+                return match self
+                    .handle_template_vote_submit(
+                        caller,
+                        scope,
+                        template_kind,
+                        template_id,
+                        vote,
+                        api_base_url.as_deref(),
+                        workspace_id.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::TemplateFeedbackSubmit {
+                scope,
+                template_kind,
+                template_id,
+                template_title,
+                template_version,
+                issue_type,
+                vote,
+                suggested_primary_category,
+                suggested_subcategory,
+                summary,
+                details,
+                api_base_url,
+                workspace_id,
+            } => {
+                return match self
+                    .handle_template_feedback_submit(
+                        caller,
+                        scope,
+                        template_kind,
+                        template_id,
+                        template_title.as_deref(),
+                        template_version.as_deref(),
+                        issue_type,
+                        vote.as_deref(),
+                        suggested_primary_category.as_deref(),
+                        suggested_subcategory.as_deref(),
+                        summary,
+                        details,
+                        api_base_url.as_deref(),
+                        workspace_id.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::OrgTemplateFeedbackList {
+                workspace_id,
+                status,
+                template_id,
+                issue_type,
+                limit,
+            } => {
+                return match self
+                    .handle_org_template_feedback_list(
+                        caller,
+                        workspace_id.as_deref(),
+                        status.as_deref(),
+                        template_id.as_deref(),
+                        issue_type.as_deref(),
+                        *limit,
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::OrgTemplateFeedbackResolve {
+                workspace_id,
+                feedback_id,
+                status,
+                admin_note,
+                apply_reclassify,
+                primary_category,
+                subcategory,
+            } => {
+                return match self
+                    .handle_org_template_feedback_resolve(
+                        caller,
+                        workspace_id.as_deref(),
+                        feedback_id,
+                        status,
+                        admin_note.as_deref(),
+                        *apply_reclassify,
+                        primary_category.as_deref(),
+                        subcategory.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::OrgTemplateReclassify {
+                workspace_id,
+                template_id,
+                primary_category,
+                subcategory,
+                tags,
+            } => {
+                return match self
+                    .handle_org_template_reclassify(
+                        caller,
+                        workspace_id.as_deref(),
+                        template_id,
+                        primary_category,
+                        subcategory.as_deref(),
+                        tags.as_deref(),
                     )
                     .await
                 {
@@ -6070,7 +6231,13 @@ impl CommandBus {
                     | CommandRequest::ByoModelConfigDelete { .. }
                     | CommandRequest::ByoModelConfigTest { .. }
                     | CommandRequest::WorkflowTemplatesList { .. }
-                    | CommandRequest::WorkflowTemplateInstantiate { .. } => unreachable!(),
+                    | CommandRequest::WorkflowTemplateInstantiate { .. }
+                    | CommandRequest::TemplateFeedbackSummary { .. }
+                    | CommandRequest::TemplateVoteSubmit { .. }
+                    | CommandRequest::TemplateFeedbackSubmit { .. }
+                    | CommandRequest::OrgTemplateFeedbackList { .. }
+                    | CommandRequest::OrgTemplateFeedbackResolve { .. }
+                    | CommandRequest::OrgTemplateReclassify { .. } => unreachable!(),
         };
 
         if let Some(ref obs) = agent_obs
@@ -14012,7 +14179,7 @@ impl CommandBus {
 
     /// K28: Only return the stored Bearer token when `cloud-session.json` exists AND its
     /// normalized `api_base_url` matches `target_api_base` (preventing cross-host token leakage).
-    fn optional_cloud_token(&self, target_api_base: &str) -> Option<String> {
+    pub(crate) fn optional_cloud_token(&self, target_api_base: &str) -> Option<String> {
         let meta: CloudSessionMeta = read_json_optional(&self.cloud_session_path())?;
         let saved_base = meta.api_base_url.trim().trim_end_matches('/');
         let target_base = target_api_base.trim().trim_end_matches('/');

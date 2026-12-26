@@ -1663,6 +1663,58 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	workspace_id: string,
 	template_id: string,
 	project_dir?: string | null,
+} } | { command: "template_feedback_summary"; params: {
+	/**  `"official"` | `"channel"` */
+	scope: string,
+	template_kind: string,
+	template_ids?: string[],
+	api_base_url?: string | null,
+	workspace_id?: string | null,
+} } | { command: "template_vote_submit"; params: {
+	/**  `"official"` | `"channel"` */
+	scope: string,
+	template_kind: string,
+	template_id: string,
+	/**  `"helpful"` | `"not_helpful"` | `"inaccurate"` | `"none"` */
+	vote: string,
+	api_base_url?: string | null,
+	workspace_id?: string | null,
+} } | { command: "template_feedback_submit"; params: {
+	/**  `"official"` | `"channel"` */
+	scope: string,
+	template_kind: string,
+	template_id: string,
+	template_title?: string | null,
+	template_version?: string | null,
+	/**  `"install_or_run_failed"` | `"inaccurate_info"` | `"wrong_category"` | `"outdated_or_deprecated"` | `"security_or_license"` | `"feature_suggestion"` */
+	issue_type: string,
+	vote?: string | null,
+	suggested_primary_category?: string | null,
+	suggested_subcategory?: string | null,
+	summary: string,
+	details?: string,
+	api_base_url?: string | null,
+	workspace_id?: string | null,
+} } | { command: "org_template_feedback_list"; params: {
+	workspace_id?: string | null,
+	status?: string | null,
+	template_id?: string | null,
+	issue_type?: string | null,
+	limit?: number | null,
+} } | { command: "org_template_feedback_resolve"; params: {
+	workspace_id?: string | null,
+	feedback_id: string,
+	status: string,
+	admin_note?: string | null,
+	apply_reclassify?: boolean | null,
+	primary_category?: string | null,
+	subcategory?: string | null,
+} } | { command: "org_template_reclassify"; params: {
+	workspace_id?: string | null,
+	template_id: string,
+	primary_category: string,
+	subcategory?: string | null,
+	tags?: string[] | null,
 } };
 
 /**  Strongly-typed command union routed through `CommandBus::dispatch`. */
@@ -2744,6 +2796,58 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	workspace_id: string,
 	template_id: string,
 	project_dir: string | null,
+} } | { command: "template_feedback_summary"; params: {
+	/**  `"official"` | `"channel"` */
+	scope: string,
+	template_kind: string,
+	template_ids: string[],
+	api_base_url: string | null,
+	workspace_id: string | null,
+} } | { command: "template_vote_submit"; params: {
+	/**  `"official"` | `"channel"` */
+	scope: string,
+	template_kind: string,
+	template_id: string,
+	/**  `"helpful"` | `"not_helpful"` | `"inaccurate"` | `"none"` */
+	vote: string,
+	api_base_url: string | null,
+	workspace_id: string | null,
+} } | { command: "template_feedback_submit"; params: {
+	/**  `"official"` | `"channel"` */
+	scope: string,
+	template_kind: string,
+	template_id: string,
+	template_title: string | null,
+	template_version: string | null,
+	/**  `"install_or_run_failed"` | `"inaccurate_info"` | `"wrong_category"` | `"outdated_or_deprecated"` | `"security_or_license"` | `"feature_suggestion"` */
+	issue_type: string,
+	vote: string | null,
+	suggested_primary_category: string | null,
+	suggested_subcategory: string | null,
+	summary: string,
+	details: string,
+	api_base_url: string | null,
+	workspace_id: string | null,
+} } | { command: "org_template_feedback_list"; params: {
+	workspace_id: string | null,
+	status: string | null,
+	template_id: string | null,
+	issue_type: string | null,
+	limit: number | null,
+} } | { command: "org_template_feedback_resolve"; params: {
+	workspace_id: string | null,
+	feedback_id: string,
+	status: string,
+	admin_note: string | null,
+	apply_reclassify: boolean | null,
+	primary_category: string | null,
+	subcategory: string | null,
+} } | { command: "org_template_reclassify"; params: {
+	workspace_id: string | null,
+	template_id: string,
+	primary_category: string,
+	subcategory: string | null,
+	tags: string[] | null,
 } };
 
 /**  Client invocation surfaces supported by a command (`A-02`). */
@@ -5163,6 +5267,51 @@ export type TaxonomyTagSpec_Serialize = {
 	enabled: boolean,
 };
 
+/**  Structured feedback record returned by Official or Channel template feedback endpoints. */
+export type TemplateFeedbackRecordDto = TemplateFeedbackRecordDto_Serialize | TemplateFeedbackRecordDto_Deserialize;
+
+/**  Structured feedback record returned by Official or Channel template feedback endpoints. */
+export type TemplateFeedbackRecordDto_Deserialize = {
+	feedback_id?: string,
+	template_kind?: string,
+	template_id?: string,
+	template_title?: string | null,
+	template_version?: string | null,
+	issue_type?: string,
+	vote?: string | null,
+	suggested_primary_category?: string | null,
+	suggested_subcategory?: string | null,
+	summary?: string,
+	details?: string,
+	status?: string,
+	admin_note?: string | null,
+	reporter_id?: string | null,
+	reporter_name?: string | null,
+	created_at?: string,
+	updated_at?: string,
+};
+
+/**  Structured feedback record returned by Official or Channel template feedback endpoints. */
+export type TemplateFeedbackRecordDto_Serialize = {
+	feedback_id: string,
+	template_kind: string,
+	template_id: string,
+	template_title?: string,
+	template_version?: string,
+	issue_type: string,
+	vote?: string,
+	suggested_primary_category?: string,
+	suggested_subcategory?: string,
+	summary: string,
+	details: string,
+	status: string,
+	admin_note?: string,
+	reporter_id?: string,
+	reporter_name?: string,
+	created_at: string,
+	updated_at: string,
+};
+
 /**  Summary of the workspace `.template-lock.json` provenance & managed-file binding. */
 export type TemplateLockSummary = TemplateLockSummary_Serialize | TemplateLockSummary_Deserialize;
 
@@ -5217,6 +5366,27 @@ export type TemplatePackContent = {
 export type TemplateRenameRule = {
 	from: string,
 	to: string,
+};
+
+/**  Aggregated vote counts and current voter state for an Official or Channel template. */
+export type TemplateVoteSummaryDto = TemplateVoteSummaryDto_Serialize | TemplateVoteSummaryDto_Deserialize;
+
+/**  Aggregated vote counts and current voter state for an Official or Channel template. */
+export type TemplateVoteSummaryDto_Deserialize = {
+	helpful?: number,
+	not_helpful?: number,
+	inaccurate?: number,
+	total?: number,
+	my_vote?: string | null,
+};
+
+/**  Aggregated vote counts and current voter state for an Official or Channel template. */
+export type TemplateVoteSummaryDto_Serialize = {
+	helpful: number,
+	not_helpful: number,
+	inaccurate: number,
+	total: number,
+	my_vote?: string,
 };
 
 /**  Parameter definition extracted from a template's `wizard.schema.json`. */

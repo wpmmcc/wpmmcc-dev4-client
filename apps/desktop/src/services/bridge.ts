@@ -1626,6 +1626,8 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "remote_target_probe",
   "byo_model_config_test",
   "workflow_templates_list",
+  "template_feedback_summary",
+  "org_template_feedback_list",
 ]);
 
 export function createUserIntentIdempotencyKey(prefix = "ui"): string {

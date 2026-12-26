@@ -11,6 +11,7 @@ import {
   KeyRound,
   Layers,
   Link2,
+  MessageSquarePlus,
   Play,
   Plus,
   RefreshCw,
@@ -23,12 +24,15 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import type { WorkflowTemplateItem } from "../bindings";
+import type { CatalogTaxonomyBundle, WorkflowTemplateItem } from "../bindings";
 import {
-  TEMPLATE_CATEGORY_TAXONOMY,
-  resolveCategoryLabelKeys,
+  mergeDynamicCatalogTaxonomy,
+  resolveDynamicCategoryLabels,
 } from "../utils/templateTaxonomy";
 import ConfirmL3Modal from "../components/ConfirmL3Modal";
+import TemplateDetailDrawer, {
+  type TemplateDetailDrawerPayload,
+} from "../components/TemplateDetailDrawer";
 import WorkflowCanvas, {
   WORKFLOW_NODE_PALETTE_GROUPS,
   defaultConfigForKind,
@@ -58,7 +62,10 @@ import { formatHumanErrorText } from "../utils/errorHumanizer";
 
 const CJK_DETECT_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 
-type WorkflowTemplateRecord = WorkflowTemplateItem & Partial<WorkflowTemplateItemDto>;
+type WorkflowTemplateRecord = WorkflowTemplateItem &
+  Partial<WorkflowTemplateItemDto> & {
+    scope?: "official" | "channel";
+  };
 
 interface ParsedWorkflowPreview {
   triggerKind: WorkflowNodeKind;
@@ -429,6 +436,8 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
 
   const [templatesModalOpen, setTemplatesModalOpen] = useState(false);
   const [wfTemplates, setWfTemplates] = useState<WorkflowTemplateRecord[]>([]);
+  const [wfChannelTemplates, setWfChannelTemplates] = useState<WorkflowTemplateRecord[]>([]);
+  const [wfDynamicTaxonomy, setWfDynamicTaxonomy] = useState<CatalogTaxonomyBundle | null>(null);
   const [wfTemplatesLoading, setWfTemplatesLoading] = useState(false);
   const [wfTemplatesSyncing, setWfTemplatesSyncing] = useState(false);
   const [wfTemplatesSyncSource, setWfTemplatesSyncSource] = useState<string | null>(null);
@@ -437,8 +446,59 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
   );
   const [wfTemplatesQuery, setWfTemplatesQuery] = useState("");
   const [wfTemplatesCat, setWfTemplatesCat] = useState("all");
+  const [wfTemplatesSubCat, setWfTemplatesSubCat] = useState("all");
   const [instantiatingTemplateId, setInstantiatingTemplateId] = useState<string | null>(null);
   const [wfTemplatesError, setWfTemplatesError] = useState<string | null>(null);
+  const [wfDetailDrawerPayload, setWfDetailDrawerPayload] =
+    useState<TemplateDetailDrawerPayload | null>(null);
+
+  const wfTaxonomyGroups = useMemo(
+    () => mergeDynamicCatalogTaxonomy(wfDynamicTaxonomy, lang, t),
+    [wfDynamicTaxonomy, lang, t]
+  );
+
+  const wfSelectedL1Subcategories = useMemo(() => {
+    if (wfTemplatesCat === "all") return [];
+    return wfTaxonomyGroups.find((g) => g.id === wfTemplatesCat)?.subcategories ?? [];
+  }, [wfTaxonomyGroups, wfTemplatesCat]);
+
+  const combinedWorkflowTemplates = useMemo(() => {
+    const all: WorkflowTemplateRecord[] = [
+      ...wfTemplates.map((item) => ({ ...item, scope: item.scope ?? ("official" as const) })),
+      ...wfChannelTemplates,
+    ];
+    return all.filter((tpl) => {
+      if (wfTemplatesCat !== "all") {
+        const cat = resolveDynamicCategoryLabels(
+          tpl.primary_category,
+          tpl.subcategory,
+          wfDynamicTaxonomy,
+          lang,
+          t
+        );
+        if (cat.primaryId.toLowerCase() !== wfTemplatesCat.toLowerCase()) return false;
+      }
+      if (wfTemplatesSubCat !== "all") {
+        const sub = (tpl.subcategory ?? "").trim().toLowerCase();
+        if (sub !== wfTemplatesSubCat.toLowerCase()) return false;
+      }
+      const kw = wfTemplatesQuery.trim().toLowerCase();
+      if (kw) {
+        const hay = `${tpl.name} ${tpl.title_en ?? ""} ${tpl.template_id} ${tpl.description ?? ""}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+  }, [
+    wfTemplates,
+    wfChannelTemplates,
+    wfTemplatesCat,
+    wfTemplatesSubCat,
+    wfTemplatesQuery,
+    wfDynamicTaxonomy,
+    lang,
+    t,
+  ]);
 
   const [runnerModalOpen, setRunnerModalOpen] = useState(false);
   const [runnerHostId, setRunnerHostId] = useState("local");
@@ -1223,7 +1283,7 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
       setWfTemplatesError(null);
       try {
         if (forceSync) {
-          await Promise.all([
+          const [skillSyncRes] = await Promise.all([
             dispatchWorkflowCmd("skill_catalog_search", {
               query: null,
               category_id: null,
@@ -1239,11 +1299,24 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
               force_sync: true,
             }).catch(() => null),
           ]);
+          const syncedTax = (skillSyncRes?.data as { taxonomy?: CatalogTaxonomyBundle } | undefined)
+            ?.taxonomy;
+          if (syncedTax) setWfDynamicTaxonomy(syncedTax);
         }
-        const res = await dispatchWorkflowCmd("workflow_templates_list", {
-          query: queryStr.trim() || null,
-          primary_category: primaryCat === "all" ? null : primaryCat,
-        });
+        const [res, orgRes] = await Promise.all([
+          dispatchWorkflowCmd("workflow_templates_list", {
+            query: queryStr.trim() || null,
+            primary_category: primaryCat === "all" ? null : primaryCat,
+          }),
+          activeWorkspace.workspace_type === "organization"
+            ? dispatchWorkflowCmd("fade_template_catalog_query", {
+                workspace_id: activeWorkspace.workspace_id,
+                resource_kind: "workflow_template",
+                target_platform: null,
+                direct_template_id: null,
+              }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
         if (!res.ok) {
           setWfTemplatesError(formatHumanErrorText(res.error, lang));
           setWfTemplates([]);
@@ -1252,19 +1325,62 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
         const payload = (res.data ?? {}) as {
           items?: WorkflowTemplateRecord[];
           sync_source?: string;
+          taxonomy?: CatalogTaxonomyBundle;
         };
+        if (payload.taxonomy) {
+          setWfDynamicTaxonomy(payload.taxonomy);
+        }
         setWfTemplates(Array.isArray(payload.items) ? payload.items : []);
         setWfTemplatesSyncSource(
           typeof payload.sync_source === "string" && payload.sync_source.trim()
             ? payload.sync_source.trim()
             : "builtin_seed"
         );
+        if (orgRes?.ok && orgRes.data && typeof orgRes.data === "object") {
+          const rawOrg = (orgRes.data as { org_templates?: Array<Record<string, unknown>> })
+            .org_templates;
+          if (Array.isArray(rawOrg)) {
+            const mapped: WorkflowTemplateRecord[] = rawOrg
+              .filter((r) => {
+                const rk = String(r.resource_kind ?? "").toLowerCase();
+                return rk.includes("workflow");
+              })
+              .map((r) => {
+                const tid = String(r.template_id ?? "");
+                return {
+                  template_id: tid,
+                  slug: typeof r.slug === "string" && r.slug.trim() ? r.slug : tid,
+                  name: String(r.name ?? tid),
+                  version: String(r.latest_version ?? "1.0.0"),
+                  primary_category:
+                    typeof r.primary_category === "string" ? r.primary_category : "automation-ops",
+                  subcategory: typeof r.subcategory === "string" ? r.subcategory : "",
+                  description: typeof r.summary === "string" ? r.summary : "",
+                  tags: Array.isArray(r.tags) ? (r.tags as string[]) : [],
+                  workflow_json: typeof r.workflow_json === "string" ? r.workflow_json : "{}",
+                  scope: "channel" as const,
+                };
+              })
+              .filter((r) => Boolean(r.template_id));
+            setWfChannelTemplates(mapped);
+          } else {
+            setWfChannelTemplates([]);
+          }
+        } else {
+          setWfChannelTemplates([]);
+        }
       } finally {
         setWfTemplatesLoading(false);
         if (forceSync) setWfTemplatesSyncing(false);
       }
     },
-    [lang, wfTemplatesCat, wfTemplatesQuery]
+    [
+      activeWorkspace.workspace_id,
+      activeWorkspace.workspace_type,
+      lang,
+      wfTemplatesCat,
+      wfTemplatesQuery,
+    ]
   );
 
   const handleInstantiateWorkflowTemplate = useCallback(
@@ -2999,17 +3115,34 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
                   onChange={(e) => {
                     const next = e.target.value;
                     setWfTemplatesCat(next);
+                    setWfTemplatesSubCat("all");
                     void loadWorkflowTemplates(wfTemplatesQuery, next, false);
                   }}
                   className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
                 >
                   <option value="all">{t("wfTemplatesAllCats")}</option>
-                  {TEMPLATE_CATEGORY_TAXONOMY.map((g) => (
+                  {wfTaxonomyGroups.map((g) => (
                     <option key={g.id} value={g.id}>
-                      {t(g.labelKey)}
+                      {g.label}
                     </option>
                   ))}
                 </select>
+                {wfTemplatesCat !== "all" && (
+                  <select
+                    data-testid="wf-templates-subcategory-select"
+                    aria-label={t("wfTemplatesAllSubCats")}
+                    value={wfTemplatesSubCat}
+                    onChange={(e) => setWfTemplatesSubCat(e.target.value)}
+                    className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="all">{t("wfTemplatesAllSubCats")}</option>
+                    {wfSelectedL1Subcategories.map((sub) => (
+                      <option key={sub.id} value={sub.id}>
+                        {sub.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <Button
                   size="sm"
                   variant="secondary"
@@ -3046,15 +3179,20 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
                     {wfTemplatesError}
                   </div>
                 )}
-                {wfTemplates.length === 0 ? (
+                {combinedWorkflowTemplates.length === 0 ? (
                   <EmptyHint>{t("wfTemplatesEmpty")}</EmptyHint>
                 ) : (
                   <div className="grid gap-3 md:grid-cols-2">
-                    {wfTemplates.map((tpl) => {
+                    {combinedWorkflowTemplates.map((tpl) => {
                       const isBusy = instantiatingTemplateId === tpl.template_id;
-                      const catKeys = resolveCategoryLabelKeys(
+                      const tplScope: "official" | "channel" =
+                        tpl.scope === "channel" ? "channel" : "official";
+                      const catLabels = resolveDynamicCategoryLabels(
                         tpl.primary_category,
-                        tpl.subcategory
+                        tpl.subcategory,
+                        wfDynamicTaxonomy,
+                        lang,
+                        t
                       );
                       const displayTitle =
                         lang === "en" && tpl.title_en?.trim() ? tpl.title_en.trim() : tpl.name;
@@ -3078,7 +3216,7 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
                         : [];
                       return (
                         <div
-                          key={tpl.template_id}
+                          key={`${tplScope}-${tpl.template_id}`}
                           data-testid={`wf-template-card-${tpl.template_id}`}
                           className="flex flex-col justify-between gap-3 rounded-xl border border-ink-200 bg-white p-3.5"
                         >
@@ -3086,7 +3224,16 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
                             <div className="flex items-start justify-between gap-2">
                               <span className="font-semibold text-ink-900">{displayTitle}</span>
                               <div className="flex shrink-0 flex-wrap items-center gap-1">
-                                <Badge tone="accent">{t(catKeys.primaryKey)}</Badge>
+                                <Badge tone={tplScope === "channel" ? "warn" : "good"}>
+                                  {tplScope === "channel"
+                                    ? t("wfTemplatesScopeChannelBadge")
+                                    : t("wfTemplatesScopeOfficialBadge")}
+                                </Badge>
+                                <Badge tone="accent">
+                                  {catLabels.subLabel
+                                    ? `${catLabels.primaryLabel} / ${catLabels.subLabel}`
+                                    : catLabels.primaryLabel}
+                                </Badge>
                                 {tpl.version && <Badge tone="neutral">{`v${tpl.version}`}</Badge>}
                               </div>
                             </div>
@@ -3212,6 +3359,32 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
                                   ? t("ux4WfTemplatesHidePreviewBtn")
                                   : t("ux4WfTemplatesPreviewBtn")}
                               </span>
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              data-testid={`workflow-tpl-feedback-btn-${tpl.template_id}`}
+                              onClick={() =>
+                                setWfDetailDrawerPayload({
+                                  kind: "workflow_tpl",
+                                  data: {
+                                    template_id: tpl.template_id,
+                                    name: displayTitle,
+                                    title_en: tpl.title_en,
+                                    version: tpl.version,
+                                    primary_category: tpl.primary_category,
+                                    subcategory: tpl.subcategory,
+                                    description: safeDesc,
+                                    description_md: tpl.description_md,
+                                    tags: tpl.tags,
+                                    scope: tplScope,
+                                    workflow_json: tpl.workflow_json,
+                                  },
+                                })
+                              }
+                            >
+                              <MessageSquarePlus className="h-3.5 w-3.5" />
+                              <span>{t("tplFeedbackTriggerBtn")}</span>
                             </Button>
                             <Button
                               size="sm"
@@ -3375,6 +3548,23 @@ export default function WorkflowsView({ activeWorkspace, refreshToken, focusId =
         busy={runnerBusy}
         onCancel={() => setRunnerRemoteConfirmOpen(false)}
         onConfirm={() => void executeDeployRunner()}
+      />
+
+      <TemplateDetailDrawer
+        open={wfDetailDrawerPayload !== null}
+        payload={wfDetailDrawerPayload}
+        onClose={() => setWfDetailDrawerPayload(null)}
+        busy={instantiatingTemplateId !== null}
+        dispatch={dispatch}
+        workspaceId={activeWorkspace.workspace_id}
+        dynamicTaxonomy={wfDynamicTaxonomy}
+        onInstantiateWorkflowTemplate={(tplData) => {
+          setWfDetailDrawerPayload(null);
+          const found = combinedWorkflowTemplates.find(
+            (x) => x.template_id === tplData.template_id
+          );
+          if (found) void handleInstantiateWorkflowTemplate(found);
+        }}
       />
     </div>
   );

@@ -760,6 +760,197 @@ const VERIFIED_OSS_STANDALONE_RECIPES: &[(&[&str], VerifiedOssComposeSpec)] = &[
             env: &[],
         },
     ),
+    (
+        &["gatus", "twinproduction/gatus"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/twinproduction/gatus:v5.15.0",
+            container_port: 8080,
+            health_path: "/health",
+            data_mount_path: None,
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["alertmanager", "prometheus/alertmanager"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/prom/alertmanager:v0.27.0",
+            container_port: 9093,
+            health_path: "/-/healthy",
+            data_mount_path: Some("/alertmanager"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["loki", "grafana/loki"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/grafana/loki:3.2.1",
+            container_port: 3100,
+            health_path: "/ready",
+            data_mount_path: Some("/loki"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["pyroscope", "grafana/pyroscope"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/grafana/pyroscope:1.10.0",
+            container_port: 4040,
+            health_path: "/ready",
+            data_mount_path: Some("/data"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &[
+            "etherpad",
+            "etherpad-lite",
+            "ether/etherpad",
+            "ether/etherpad-lite",
+        ],
+        VerifiedOssComposeSpec {
+            image: "docker.io/etherpad/etherpad:2.2.7",
+            container_port: 9001,
+            health_path: "/",
+            data_mount_path: None,
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["mailpit", "axllent/mailpit"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/axllent/mailpit:v1.21.5",
+            container_port: 8025,
+            health_path: "/livez",
+            data_mount_path: None,
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["homer", "bastienwirtz/homer"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/b4bz/homer:v24.11.2",
+            container_port: 8080,
+            health_path: "/",
+            data_mount_path: None,
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &[
+            "changedetection",
+            "changedetection.io",
+            "changedetection-io",
+            "dgtlmoon/changedetection.io",
+        ],
+        VerifiedOssComposeSpec {
+            image: "ghcr.io/dgtlmoon/changedetection.io:0.47.06",
+            container_port: 5000,
+            health_path: "/",
+            data_mount_path: Some("/datastore"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["beszel", "henrygd-beszel", "henrygd/beszel"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/henrygd/beszel:0.9.1",
+            container_port: 8090,
+            health_path: "/api/health",
+            data_mount_path: Some("/beszel_data"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["shiori", "go-shiori-shiori", "go-shiori/shiori"],
+        VerifiedOssComposeSpec {
+            image: "ghcr.io/go-shiori/shiori:v1.7.4",
+            container_port: 8080,
+            health_path: "/",
+            data_mount_path: Some("/shiori"),
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["go2rtc", "alexxit-go2rtc", "alexxit/go2rtc"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/alexxit/go2rtc:1.9.7",
+            container_port: 1984,
+            health_path: "/",
+            data_mount_path: None,
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["quickwit", "quickwit-oss-quickwit", "quickwit-oss/quickwit"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/quickwit/quickwit:v0.8.2",
+            container_port: 7280,
+            health_path: "/health/livez",
+            data_mount_path: None,
+            command: &["run"],
+            env: &[],
+        },
+    ),
+    (
+        &["filebrowser", "filebrowser-filebrowser", "filebrowser/filebrowser"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/filebrowser/filebrowser:v2.31.2",
+            container_port: 8080,
+            health_path: "/health",
+            data_mount_path: None,
+            command: &[
+                "--address=0.0.0.0",
+                "--port=8080",
+                "--database=/tmp/filebrowser.db",
+                "--root=/srv",
+            ],
+            env: &[],
+        },
+    ),
+    (
+        &["traefik", "traefik-traefik", "traefik/traefik"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/library/traefik:v3.2.3",
+            container_port: 8080,
+            health_path: "/ping",
+            data_mount_path: None,
+            command: &["--api.insecure=true", "--ping=true"],
+            env: &[],
+        },
+    ),
+    (
+        &["cerbos", "cerbos-cerbos", "cerbos/cerbos"],
+        VerifiedOssComposeSpec {
+            image: "ghcr.io/cerbos/cerbos:0.40.0",
+            container_port: 3592,
+            health_path: "/_cerbos/health",
+            data_mount_path: None,
+            command: &[],
+            env: &[],
+        },
+    ),
+    (
+        &["opa", "open-policy-agent-opa", "open-policy-agent/opa"],
+        VerifiedOssComposeSpec {
+            image: "docker.io/openpolicyagent/opa:0.70.0-static",
+            container_port: 8181,
+            health_path: "/health",
+            data_mount_path: None,
+            command: &["run", "--server", "--addr=0.0.0.0:8181"],
+            env: &[],
+        },
+    ),
 ];
 
 fn extract_owner_repo_from_url(url: &str) -> Option<String> {
@@ -1559,8 +1750,8 @@ mod tests {
     #[test]
     fn all_verified_oss_standalone_recipes_are_pinned_and_pass_security_validators() {
         assert!(
-            VERIFIED_OSS_STANDALONE_RECIPES.len() >= 32,
-            "expected >= 32 verified H08-compliant HTTP standalone OSS recipes (got {})",
+            VERIFIED_OSS_STANDALONE_RECIPES.len() >= 48,
+            "expected >= 48 verified H08-compliant HTTP standalone OSS recipes (got {})",
             VERIFIED_OSS_STANDALONE_RECIPES.len()
         );
         let mut seen_aliases = BTreeSet::new();
@@ -1789,6 +1980,110 @@ mod tests {
                 status: "active".into(),
                 ..Default::default()
             },
+            wpmmcc_protocol::OssCatalogItem {
+                id: 111,
+                slug: "gatus".into(),
+                cat: "automation-ops".into(),
+                name: "Gatus".into(),
+                url: "https://github.com/twinproduction/gatus".into(),
+                recommended_preset: "rust-go".into(),
+                default_port: 8080,
+                delivery_form: "deployable_service".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+            wpmmcc_protocol::OssCatalogItem {
+                id: 112,
+                slug: "mailpit".into(),
+                cat: "dev-tools".into(),
+                name: "Mailpit".into(),
+                url: "https://github.com/axllent/mailpit".into(),
+                recommended_preset: "rust-go".into(),
+                default_port: 8025,
+                delivery_form: "deployable_service".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+            wpmmcc_protocol::OssCatalogItem {
+                id: 113,
+                slug: "homer".into(),
+                cat: "web-content".into(),
+                name: "Homer".into(),
+                url: "https://github.com/bastienwirtz/homer".into(),
+                recommended_preset: "node-ts".into(),
+                default_port: 8080,
+                delivery_form: "deployable_service".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+            wpmmcc_protocol::OssCatalogItem {
+                id: 114,
+                slug: "changedetection.io".into(),
+                cat: "automation-ops".into(),
+                name: "changedetection.io".into(),
+                url: "https://github.com/dgtlmoon/changedetection.io".into(),
+                recommended_preset: "python-ai".into(),
+                default_port: 5000,
+                delivery_form: "deployable_service".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+            wpmmcc_protocol::OssCatalogItem {
+                id: 115,
+                slug: "henrygd-beszel".into(),
+                cat: "automation-ops".into(),
+                name: "Beszel".into(),
+                url: "https://github.com/henrygd/beszel".into(),
+                recommended_preset: "rust-go".into(),
+                default_port: 8090,
+                delivery_form: "deployable_service".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+            wpmmcc_protocol::OssCatalogItem {
+                id: 116,
+                slug: "traefik-traefik".into(),
+                cat: "automation-ops".into(),
+                name: "Traefik".into(),
+                url: "https://github.com/traefik/traefik".into(),
+                recommended_preset: "rust-go".into(),
+                default_port: 8080,
+                delivery_form: "deployable_service".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+            wpmmcc_protocol::OssCatalogItem {
+                id: 117,
+                slug: "cerbos-cerbos".into(),
+                cat: "app-backend".into(),
+                name: "Cerbos".into(),
+                url: "https://github.com/cerbos/cerbos".into(),
+                recommended_preset: "rust-go".into(),
+                default_port: 3592,
+                delivery_form: "deployable_service".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
+            wpmmcc_protocol::OssCatalogItem {
+                id: 118,
+                slug: "opa".into(),
+                cat: "app-backend".into(),
+                name: "Open Policy Agent".into(),
+                url: "https://github.com/open-policy-agent/opa".into(),
+                recommended_preset: "rust-go".into(),
+                default_port: 8181,
+                delivery_form: "deployable_service".into(),
+                tier: "L1".into(),
+                status: "active".into(),
+                ..Default::default()
+            },
         ];
 
         let seed = [42u8; 32];
@@ -1969,6 +2264,70 @@ mod tests {
                 validate_compose_recipe_security(compose_yaml).unwrap();
             }
             _ => panic!("expected DeclarativeCompose for chroma"),
+        }
+
+        // Stage 7 Cycle 1 live-verified H08 recipes (`gatus`, `mailpit`, `homer`, `changedetection.io`)
+        let gatus = bus.resolve_template_compose_recipe("oss_tpl_gatus-111").unwrap();
+        assert_eq!(gatus.image, "docker.io/twinproduction/gatus:v5.15.0");
+        assert_eq!(gatus.container_port, 8080);
+
+        let mailpit = bus.resolve_template_compose_recipe("oss_tpl_mailpit-112").unwrap();
+        assert_eq!(mailpit.image, "docker.io/axllent/mailpit:v1.21.5");
+        assert_eq!(mailpit.container_port, 8025);
+
+        let homer = bus.resolve_template_compose_recipe("oss_tpl_homer-113").unwrap();
+        assert_eq!(homer.image, "docker.io/b4bz/homer:v24.11.2");
+        assert_eq!(homer.container_port, 8080);
+
+        let cd = bus
+            .resolve_template_compose_recipe("oss_tpl_changedetection.io-114")
+            .unwrap();
+        assert_eq!(cd.image, "ghcr.io/dgtlmoon/changedetection.io:0.47.06");
+        assert_eq!(cd.container_port, 5000);
+        match cd.kind {
+            ResolvedTemplateRecipeKind::DeclarativeCompose {
+                ref compose_yaml,
+                ref health_path,
+                has_data_volume,
+                ..
+            } => {
+                assert!(has_data_volume);
+                assert_eq!(health_path, "/");
+                assert!(compose_yaml.contains("app_data:/datastore"));
+                validate_compose_recipe_security(compose_yaml).unwrap();
+            }
+            _ => panic!("expected DeclarativeCompose for changedetection.io"),
+        }
+
+        // Stage 7 Cycle 2 live-verified H08 recipes (`beszel`, `traefik`, `cerbos`, `opa`)
+        let beszel = bus.resolve_template_compose_recipe("oss_tpl_henrygd-beszel-115").unwrap();
+        assert_eq!(beszel.image, "docker.io/henrygd/beszel:0.9.1");
+        assert_eq!(beszel.container_port, 8090);
+
+        let traefik = bus.resolve_template_compose_recipe("oss_tpl_traefik-traefik-116").unwrap();
+        assert_eq!(traefik.image, "docker.io/library/traefik:v3.2.3");
+        assert_eq!(traefik.container_port, 8080);
+
+        let cerbos = bus.resolve_template_compose_recipe("oss_tpl_cerbos-cerbos-117").unwrap();
+        assert_eq!(cerbos.image, "ghcr.io/cerbos/cerbos:0.40.0");
+        assert_eq!(cerbos.container_port, 3592);
+
+        let opa = bus.resolve_template_compose_recipe("oss_tpl_opa-118").unwrap();
+        assert_eq!(opa.image, "docker.io/openpolicyagent/opa:0.70.0-static");
+        assert_eq!(opa.container_port, 8181);
+        match opa.kind {
+            ResolvedTemplateRecipeKind::DeclarativeCompose {
+                ref compose_yaml,
+                ref health_path,
+                has_data_volume,
+                ..
+            } => {
+                assert!(!has_data_volume);
+                assert_eq!(health_path, "/health");
+                assert!(compose_yaml.contains("\"--addr=0.0.0.0:8181\""));
+                validate_compose_recipe_security(compose_yaml).unwrap();
+            }
+            _ => panic!("expected DeclarativeCompose for opa"),
         }
 
         drop(bus);

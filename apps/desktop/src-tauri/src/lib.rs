@@ -3021,6 +3021,8 @@ fn register_specta_types(builder: Builder<tauri::Wry>) -> Builder<tauri::Wry> {
         .typ::<wpmmcc_protocol::WorkflowTemplateItem>()
         .typ::<wpmmcc_protocol::WorkflowTemplateListResponse>()
         .typ::<wpmmcc_protocol::PluginBundleSpec>()
+        .typ::<wpmmcc_protocol::TemplateVoteSummaryDto>()
+        .typ::<wpmmcc_protocol::TemplateFeedbackRecordDto>()
         .semantic_types(
             specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
                 |_| specta_typescript::define("unknown").into(),

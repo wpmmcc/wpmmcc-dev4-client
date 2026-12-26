@@ -1,5 +1,5 @@
 import type { CatalogTaxonomyBundle } from "../bindings";
-import type { MessageKey } from "../i18n";
+import { translate, type MessageKey, type TranslateFn } from "../i18n";
 
 export interface TemplateTaxonomySubItem {
   id: string;
@@ -410,6 +410,297 @@ export function resolveCategoryLabelKeys(
     primaryKey: primaryGroup.labelKey,
     subId: subClean || primaryGroup.subcategories[0]?.id || "general",
     subKey: subItem?.labelKey ?? null,
+  };
+}
+
+export interface MergedTaxonomySubItem {
+  id: string;
+  primaryId: string;
+  label: string;
+  labelKey?: MessageKey;
+  sortOrder: number;
+  isDynamic: boolean;
+}
+
+export interface MergedTaxonomyPrimaryGroup {
+  id: string;
+  label: string;
+  labelKey?: MessageKey;
+  sortOrder: number;
+  isDynamic: boolean;
+  subcategories: MergedTaxonomySubItem[];
+}
+
+function pickLocalizedDynamicLabel(
+  labelZh: string | undefined,
+  labelEn: string | undefined,
+  fallbackId: string,
+  lang: "zh" | "en"
+): string {
+  const zh = (labelZh ?? "").trim();
+  const en = (labelEn ?? "").trim();
+  if (lang === "en") {
+    return en || zh || fallbackId;
+  }
+  return zh || en || fallbackId;
+}
+
+/**
+ * Merge dynamic Official `CatalogTaxonomyBundle` (supporting admin L1/L2 add, rename, reorder,
+ * and disable via `enabled === false`) with offline `CATALOG_CATEGORY_TAXONOMY` fallback.
+ */
+export function mergeDynamicCatalogTaxonomy(
+  dynamicTaxonomy?: CatalogTaxonomyBundle | null,
+  lang: "zh" | "en" = "zh",
+  t?: TranslateFn
+): MergedTaxonomyPrimaryGroup[] {
+  const tr = (key: MessageKey) => (t ? t(key) : translate(lang, key));
+
+  const dynCats = Array.isArray(dynamicTaxonomy?.categories) ? dynamicTaxonomy.categories : [];
+  const dynSubs = Array.isArray(dynamicTaxonomy?.subcategories)
+    ? dynamicTaxonomy.subcategories
+    : [];
+
+  const hasDynCats = dynCats.length > 0;
+  const hasDynSubs = dynSubs.length > 0;
+
+  const disabledPrimaryIds = new Set<string>();
+  const dynCatMap = new Map<
+    string,
+    { id: string; label_zh: string; label_en: string; sort_order?: number; enabled?: boolean }
+  >();
+  for (const c of dynCats) {
+    const id = (c.id ?? "").trim();
+    if (!id) continue;
+    const key = id.toLowerCase();
+    if (c.enabled === false) {
+      disabledPrimaryIds.add(key);
+    } else {
+      disabledPrimaryIds.delete(key);
+      dynCatMap.set(key, c);
+    }
+  }
+
+  const disabledSubIds = new Set<string>();
+  const dynSubMap = new Map<
+    string,
+    {
+      id: string;
+      primary_id: string;
+      label_zh: string;
+      label_en: string;
+      sort_order?: number;
+      enabled?: boolean;
+    }
+  >();
+  for (const s of dynSubs) {
+    const id = (s.id ?? "").trim();
+    if (!id) continue;
+    const key = id.toLowerCase();
+    if (s.enabled === false) {
+      disabledSubIds.add(key);
+    } else {
+      disabledSubIds.delete(key);
+      dynSubMap.set(key, s);
+    }
+  }
+
+  const groupMap = new Map<string, MergedTaxonomyPrimaryGroup & { _tieOrder: number }>();
+  let tieCounter = 0;
+
+  // 1) Seed baseline L1 groups (respecting dynamic overrides and disabled exclusions)
+  CATALOG_CATEGORY_TAXONOMY.forEach((baseGroup, idx) => {
+    const key = baseGroup.id.toLowerCase();
+    if (disabledPrimaryIds.has(key)) return;
+    const dyn = dynCatMap.get(key);
+    const label = dyn
+      ? pickLocalizedDynamicLabel(dyn.label_zh, dyn.label_en, baseGroup.id, lang)
+      : tr(baseGroup.labelKey);
+    const sortOrder =
+      dyn && typeof dyn.sort_order === "number"
+        ? dyn.sort_order
+        : hasDynCats
+          ? 1000 + idx
+          : idx;
+    groupMap.set(key, {
+      id: baseGroup.id,
+      label,
+      labelKey: baseGroup.labelKey,
+      sortOrder,
+      isDynamic: Boolean(dyn),
+      subcategories: [],
+      _tieOrder: tieCounter++,
+    });
+  });
+
+  // 2) Add any newly defined dynamic L1 groups
+  dynCatMap.forEach((dyn, key) => {
+    if (groupMap.has(key) || disabledPrimaryIds.has(key)) return;
+    const id = dyn.id.trim();
+    groupMap.set(key, {
+      id,
+      label: pickLocalizedDynamicLabel(dyn.label_zh, dyn.label_en, id, lang),
+      sortOrder: typeof dyn.sort_order === "number" ? dyn.sort_order : 500 + tieCounter,
+      isDynamic: true,
+      subcategories: [],
+      _tieOrder: tieCounter++,
+    });
+  });
+
+  // 3) Populate subcategories: baseline first (excluding disabled or moved-by-dynamic)
+  const placedSubIds = new Set<string>();
+  CATALOG_CATEGORY_TAXONOMY.forEach((baseGroup) => {
+    const basePrimaryKey = baseGroup.id.toLowerCase();
+    baseGroup.subcategories.forEach((baseSub, sIdx) => {
+      const subKey = baseSub.id.toLowerCase();
+      if (disabledSubIds.has(subKey)) return;
+      const dynSub = dynSubMap.get(subKey);
+      const targetPrimaryKey = dynSub?.primary_id?.trim()
+        ? dynSub.primary_id.trim().toLowerCase()
+        : basePrimaryKey;
+      if (disabledPrimaryIds.has(targetPrimaryKey)) return;
+      const targetGroup = groupMap.get(targetPrimaryKey);
+      if (!targetGroup) return;
+      placedSubIds.add(subKey);
+      targetGroup.subcategories.push({
+        id: baseSub.id,
+        primaryId: targetGroup.id,
+        label: dynSub
+          ? pickLocalizedDynamicLabel(dynSub.label_zh, dynSub.label_en, baseSub.id, lang)
+          : tr(baseSub.labelKey),
+        labelKey: baseSub.labelKey,
+        sortOrder:
+          dynSub && typeof dynSub.sort_order === "number"
+            ? dynSub.sort_order
+            : hasDynSubs
+              ? 1000 + sIdx
+              : sIdx,
+        isDynamic: Boolean(dynSub),
+      });
+    });
+  });
+
+  // 4) Add newly defined dynamic subcategories
+  let dynSubTie = 0;
+  dynSubMap.forEach((dynSub, subKey) => {
+    if (placedSubIds.has(subKey) || disabledSubIds.has(subKey)) return;
+    const targetPrimaryKey = (dynSub.primary_id ?? "").trim().toLowerCase() || "general";
+    if (disabledPrimaryIds.has(targetPrimaryKey)) return;
+    let targetGroup = groupMap.get(targetPrimaryKey);
+    if (!targetGroup) {
+      const pId = dynSub.primary_id.trim() || "general";
+      targetGroup = {
+        id: pId,
+        label: pId,
+        sortOrder: 900 + tieCounter,
+        isDynamic: true,
+        subcategories: [],
+        _tieOrder: tieCounter++,
+      };
+      groupMap.set(targetPrimaryKey, targetGroup);
+    }
+    placedSubIds.add(subKey);
+    targetGroup.subcategories.push({
+      id: dynSub.id.trim(),
+      primaryId: targetGroup.id,
+      label: pickLocalizedDynamicLabel(dynSub.label_zh, dynSub.label_en, dynSub.id.trim(), lang),
+      sortOrder: typeof dynSub.sort_order === "number" ? dynSub.sort_order : 500 + dynSubTie++,
+      isDynamic: true,
+    });
+  });
+
+  // 5) Sort L1 groups and each group's L2 subcategories by sortOrder
+  const groups = [...groupMap.values()].sort(
+    (a, b) => a.sortOrder - b.sortOrder || a._tieOrder - b._tieOrder
+  );
+
+  return groups.map(({ _tieOrder: _omit, ...grp }) => ({
+    ...grp,
+    subcategories: [...grp.subcategories].sort(
+      (a, b) => a.sortOrder - b.sortOrder || a.id.localeCompare(b.id)
+    ),
+  }));
+}
+
+/**
+ * Resolve human-readable L1 & L2 labels prioritizing dynamic Official taxonomy (even newly added
+ * or renamed entries) before falling back to static i18n keys.
+ */
+export function resolveDynamicCategoryLabels(
+  primaryId?: string | null,
+  subId?: string | null,
+  dynamicTaxonomy?: CatalogTaxonomyBundle | null,
+  lang: "zh" | "en" = "zh",
+  t?: TranslateFn
+): {
+  primaryId: string;
+  primaryLabel: string;
+  subId: string | null;
+  subLabel: string | null;
+} {
+  const tr = (key: MessageKey) => (t ? t(key) : translate(lang, key));
+  const cleanPrimary = (primaryId ?? "").trim();
+  const cleanSub = (subId ?? "").trim();
+  const normalizedSub = cleanSub ? normalizeCatalogSubcategory(cleanSub) : "";
+
+  const dynCats = Array.isArray(dynamicTaxonomy?.categories) ? dynamicTaxonomy.categories : [];
+  const dynSubs = Array.isArray(dynamicTaxonomy?.subcategories)
+    ? dynamicTaxonomy.subcategories
+    : [];
+
+  const matchedDynSub = cleanSub
+    ? dynSubs.find(
+        (s) =>
+          s.id.trim().toLowerCase() === cleanSub.toLowerCase() ||
+          (normalizedSub && s.id.trim().toLowerCase() === normalizedSub.toLowerCase())
+      )
+    : undefined;
+
+  const effectivePrimaryInput = cleanPrimary || matchedDynSub?.primary_id?.trim() || "";
+  const matchedDynPrimary = effectivePrimaryInput
+    ? dynCats.find((c) => c.id.trim().toLowerCase() === effectivePrimaryInput.toLowerCase())
+    : undefined;
+
+  const staticResolved = resolveCategoryLabelKeys(effectivePrimaryInput || null, cleanSub || null);
+
+  const resolvedPrimaryId = matchedDynPrimary
+    ? matchedDynPrimary.id.trim()
+    : effectivePrimaryInput && !PRIMARY_BY_ID[effectivePrimaryInput.toLowerCase()]
+      ? effectivePrimaryInput
+      : staticResolved.primaryId;
+
+  const primaryLabel = matchedDynPrimary
+    ? pickLocalizedDynamicLabel(
+        matchedDynPrimary.label_zh,
+        matchedDynPrimary.label_en,
+        resolvedPrimaryId,
+        lang
+      )
+    : effectivePrimaryInput &&
+        !PRIMARY_BY_ID[effectivePrimaryInput.toLowerCase()] &&
+        !CATALOG_PRIMARY_BY_ID[effectivePrimaryInput.toLowerCase()]
+      ? effectivePrimaryInput
+      : tr(staticResolved.primaryKey);
+
+  const resolvedSubId = matchedDynSub ? matchedDynSub.id.trim() : cleanSub || null;
+  const subLabel = matchedDynSub
+    ? pickLocalizedDynamicLabel(
+        matchedDynSub.label_zh,
+        matchedDynSub.label_en,
+        matchedDynSub.id.trim(),
+        lang
+      )
+    : cleanSub
+      ? staticResolved.subKey
+        ? tr(staticResolved.subKey)
+        : cleanSub
+      : null;
+
+  return {
+    primaryId: resolvedPrimaryId,
+    primaryLabel,
+    subId: resolvedSubId,
+    subLabel,
   };
 }
 

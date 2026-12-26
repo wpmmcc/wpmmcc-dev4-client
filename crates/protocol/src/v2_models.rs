@@ -2191,6 +2191,60 @@ pub struct SkillRollbackReq {
     pub project_dir_override: Option<String>,
 }
 
+/// Aggregated vote counts and current voter state for an Official or Channel template.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateVoteSummaryDto {
+    #[serde(default)]
+    pub helpful: u32,
+    #[serde(default)]
+    pub not_helpful: u32,
+    #[serde(default)]
+    pub inaccurate: u32,
+    #[serde(default)]
+    pub total: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_vote: Option<String>,
+}
+
+/// Structured feedback record returned by Official or Channel template feedback endpoints.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateFeedbackRecordDto {
+    #[serde(default)]
+    pub feedback_id: String,
+    #[serde(default)]
+    pub template_kind: String,
+    #[serde(default)]
+    pub template_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_version: Option<String>,
+    #[serde(default)]
+    pub issue_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_primary_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_subcategory: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub details: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporter_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporter_name: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

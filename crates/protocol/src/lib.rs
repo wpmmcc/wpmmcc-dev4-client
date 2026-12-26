@@ -5499,6 +5499,91 @@ pub enum CommandRequest {
         #[serde(default)]
         project_dir: Option<String>,
     },
+    // --- Stage 7 Track B3 Contracts: Official & Channel Template Voting, Feedback & Reclassification ---
+    TemplateFeedbackSummary {
+        /// `"official"` | `"channel"`
+        scope: String,
+        template_kind: String,
+        #[serde(default)]
+        template_ids: Vec<String>,
+        #[serde(default)]
+        api_base_url: Option<String>,
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
+    TemplateVoteSubmit {
+        /// `"official"` | `"channel"`
+        scope: String,
+        template_kind: String,
+        template_id: String,
+        /// `"helpful"` | `"not_helpful"` | `"inaccurate"` | `"none"`
+        vote: String,
+        #[serde(default)]
+        api_base_url: Option<String>,
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
+    TemplateFeedbackSubmit {
+        /// `"official"` | `"channel"`
+        scope: String,
+        template_kind: String,
+        template_id: String,
+        #[serde(default)]
+        template_title: Option<String>,
+        #[serde(default)]
+        template_version: Option<String>,
+        /// `"install_or_run_failed"` | `"inaccurate_info"` | `"wrong_category"` | `"outdated_or_deprecated"` | `"security_or_license"` | `"feature_suggestion"`
+        issue_type: String,
+        #[serde(default)]
+        vote: Option<String>,
+        #[serde(default)]
+        suggested_primary_category: Option<String>,
+        #[serde(default)]
+        suggested_subcategory: Option<String>,
+        summary: String,
+        #[serde(default)]
+        details: String,
+        #[serde(default)]
+        api_base_url: Option<String>,
+        #[serde(default)]
+        workspace_id: Option<String>,
+    },
+    OrgTemplateFeedbackList {
+        #[serde(default)]
+        workspace_id: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        template_id: Option<String>,
+        #[serde(default)]
+        issue_type: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    OrgTemplateFeedbackResolve {
+        #[serde(default)]
+        workspace_id: Option<String>,
+        feedback_id: String,
+        status: String,
+        #[serde(default)]
+        admin_note: Option<String>,
+        #[serde(default)]
+        apply_reclassify: Option<bool>,
+        #[serde(default)]
+        primary_category: Option<String>,
+        #[serde(default)]
+        subcategory: Option<String>,
+    },
+    OrgTemplateReclassify {
+        #[serde(default)]
+        workspace_id: Option<String>,
+        template_id: String,
+        primary_category: String,
+        #[serde(default)]
+        subcategory: Option<String>,
+        #[serde(default)]
+        tags: Option<Vec<String>>,
+    },
 }
 
 fn default_docker_assist_action() -> String {
@@ -5877,6 +5962,12 @@ const DESC_BYO_MODEL_CONFIG_DELETE: CommandDescriptor = desc("workflow.byo_model
 const DESC_BYO_MODEL_CONFIG_TEST: CommandDescriptor = desc("workflow.byo_model.test", PermissionLevel::L0Read, None, "wpmmcc.cmd.byo_model_test.v2", "wpmmcc.res.byo_model_test.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_WORKFLOW_TEMPLATES_LIST: CommandDescriptor = desc("workflow.templates.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.workflow_templates_list.v2", "wpmmcc.res.workflow_templates_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_WORKFLOW_TEMPLATE_INSTANTIATE: CommandDescriptor = desc("workflow.templates.instantiate", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.workflow_template_instantiate.v2", "wpmmcc.res.workflow_definition.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_TEMPLATE_FEEDBACK_SUMMARY: CommandDescriptor = desc("template.feedback.summary", PermissionLevel::L0Read, None, "wpmmcc.cmd.template_feedback_summary.v2", "wpmmcc.res.template_feedback_summary.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_TEMPLATE_VOTE_SUBMIT: CommandDescriptor = desc("template.vote.submit", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.template_vote_submit.v2", "wpmmcc.res.template_vote.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_TEMPLATE_FEEDBACK_SUBMIT: CommandDescriptor = desc("template.feedback.submit", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.template_feedback_submit.v2", "wpmmcc.res.template_feedback.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_ORG_TEMPLATE_FEEDBACK_LIST: CommandDescriptor = desc("org.template.feedback.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.org_template_feedback_list.v2", "wpmmcc.res.org_template_feedback_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_ORG_TEMPLATE_FEEDBACK_RESOLVE: CommandDescriptor = desc("org.template.feedback.resolve", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.org_template_feedback_resolve.v2", "wpmmcc.res.org_template_feedback.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_ORG_TEMPLATE_RECLASSIFY: CommandDescriptor = desc("org.template.reclassify", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.org_template_reclassify.v2", "wpmmcc.res.fade_org_template.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 
 /// Complete registry of all control-plane commands and their security classifications.
 pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
@@ -6154,6 +6245,12 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_BYO_MODEL_CONFIG_TEST,
     DESC_WORKFLOW_TEMPLATES_LIST,
     DESC_WORKFLOW_TEMPLATE_INSTANTIATE,
+    DESC_TEMPLATE_FEEDBACK_SUMMARY,
+    DESC_TEMPLATE_VOTE_SUBMIT,
+    DESC_TEMPLATE_FEEDBACK_SUBMIT,
+    DESC_ORG_TEMPLATE_FEEDBACK_LIST,
+    DESC_ORG_TEMPLATE_FEEDBACK_RESOLVE,
+    DESC_ORG_TEMPLATE_RECLASSIFY,
 ];
 
 impl CommandRequest {
@@ -6438,6 +6535,12 @@ impl CommandRequest {
             Self::ByoModelConfigTest { .. } => &DESC_BYO_MODEL_CONFIG_TEST,
             Self::WorkflowTemplatesList { .. } => &DESC_WORKFLOW_TEMPLATES_LIST,
             Self::WorkflowTemplateInstantiate { .. } => &DESC_WORKFLOW_TEMPLATE_INSTANTIATE,
+            Self::TemplateFeedbackSummary { .. } => &DESC_TEMPLATE_FEEDBACK_SUMMARY,
+            Self::TemplateVoteSubmit { .. } => &DESC_TEMPLATE_VOTE_SUBMIT,
+            Self::TemplateFeedbackSubmit { .. } => &DESC_TEMPLATE_FEEDBACK_SUBMIT,
+            Self::OrgTemplateFeedbackList { .. } => &DESC_ORG_TEMPLATE_FEEDBACK_LIST,
+            Self::OrgTemplateFeedbackResolve { .. } => &DESC_ORG_TEMPLATE_FEEDBACK_RESOLVE,
+            Self::OrgTemplateReclassify { .. } => &DESC_ORG_TEMPLATE_RECLASSIFY,
         }
     }
 
@@ -6552,7 +6655,9 @@ impl CommandRequest {
             | Self::InstalledExtensionsList { .. }
             | Self::RemoteTargetProbe { .. }
             | Self::ByoModelConfigTest { .. }
-            | Self::WorkflowTemplatesList { .. } => PermissionLevel::L0Read,
+            | Self::WorkflowTemplatesList { .. }
+            | Self::TemplateFeedbackSummary { .. }
+            | Self::OrgTemplateFeedbackList { .. } => PermissionLevel::L0Read,
             Self::EnvControl {
                 action: EnvAction::Status,
                 ..
@@ -6667,7 +6772,11 @@ impl CommandRequest {
             | Self::OrgTemplateSubmit { .. }
             | Self::DataConnectionTest { .. }
             | Self::ProjectResourceBindingsSave { .. }
-            | Self::BackupPlanTest { .. } => PermissionLevel::L1LocalSoftWrite,
+            | Self::BackupPlanTest { .. }
+            | Self::TemplateVoteSubmit { .. }
+            | Self::TemplateFeedbackSubmit { .. }
+            | Self::OrgTemplateFeedbackResolve { .. }
+            | Self::OrgTemplateReclassify { .. } => PermissionLevel::L1LocalSoftWrite,
             Self::ProjectInit { .. }
             | Self::ProjectSmartInit { .. }
             | Self::TemplateSmartConfigure { .. }
@@ -7236,7 +7345,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 274);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 280);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -8575,6 +8684,59 @@ mod tests {
                 workspace_id: "personal".into(),
                 template_id: "wft_1".into(),
                 project_dir: None,
+            },
+            CommandRequest::TemplateFeedbackSummary {
+                scope: "official".into(),
+                template_kind: "oss_project".into(),
+                template_ids: vec!["gatus".into()],
+                api_base_url: None,
+                workspace_id: None,
+            },
+            CommandRequest::TemplateVoteSubmit {
+                scope: "official".into(),
+                template_kind: "oss_project".into(),
+                template_id: "gatus".into(),
+                vote: "helpful".into(),
+                api_base_url: None,
+                workspace_id: None,
+            },
+            CommandRequest::TemplateFeedbackSubmit {
+                scope: "official".into(),
+                template_kind: "oss_project".into(),
+                template_id: "gatus".into(),
+                template_title: Some("Gatus".into()),
+                template_version: Some("1.0.0".into()),
+                issue_type: "inaccurate_info".into(),
+                vote: Some("inaccurate".into()),
+                suggested_primary_category: None,
+                suggested_subcategory: None,
+                summary: "Port mismatch".into(),
+                details: "Observed 8080".into(),
+                api_base_url: None,
+                workspace_id: None,
+            },
+            CommandRequest::OrgTemplateFeedbackList {
+                workspace_id: Some("org_ws_1_1".into()),
+                status: Some("open".into()),
+                template_id: None,
+                issue_type: None,
+                limit: Some(50),
+            },
+            CommandRequest::OrgTemplateFeedbackResolve {
+                workspace_id: Some("org_ws_1_1".into()),
+                feedback_id: "fb_1".into(),
+                status: "resolved".into(),
+                admin_note: Some("Fixed category".into()),
+                apply_reclassify: Some(true),
+                primary_category: Some("automation-ops".into()),
+                subcategory: Some("monitoring".into()),
+            },
+            CommandRequest::OrgTemplateReclassify {
+                workspace_id: Some("org_ws_1_1".into()),
+                template_id: "otpl_1".into(),
+                primary_category: "automation-ops".into(),
+                subcategory: Some("monitoring".into()),
+                tags: Some(vec!["uptime".into()]),
             },
         ];
 

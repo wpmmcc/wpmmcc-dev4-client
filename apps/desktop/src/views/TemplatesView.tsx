@@ -25,6 +25,7 @@ import {
   Server,
   ShieldCheck,
   Terminal,
+  ThumbsUp,
   Trash2,
   Upload,
   Workflow,
@@ -45,6 +46,11 @@ import TemplateDetailDrawer, {
   type DrawerSecurityFinding,
   type TemplateDetailDrawerPayload,
 } from "../components/TemplateDetailDrawer";
+import {
+  extractVoteSummariesMap,
+  normalizeVoteSummary,
+  type NormalizedVoteSummary,
+} from "../components/TemplateVoteAndFeedbackPanel";
 export interface IndustrySolutionItemDto {
   solution_id: string;
   slug: string;
@@ -77,15 +83,14 @@ import OpenSourceProjectsView from "./OpenSourceProjectsView";
 import SkillsView from "./SkillsView";
 import {
   classifyLicenseRisk,
-  getCatalogCategoryGroup,
-  getPrimaryCategoryGroup,
+  mergeDynamicCatalogTaxonomy,
   resolveAccessLabelKey,
   resolveCategoryLabelKeys,
   resolveDeliveryFormLabelKey,
+  resolveDynamicCategoryLabels,
   resolvePublisherTypeLabelKey,
   resolveRuntimeLabelKey,
   resolveTagLabel,
-  TEMPLATE_CATEGORY_TAXONOMY,
 } from "../utils/templateTaxonomy";
 import { translate, useI18n, type MessageKey } from "../i18n";
 import {
@@ -163,6 +168,16 @@ interface OrgTemplateCatalogEntryDto {
   source_scope?: string;
   source_origin?: string;
   digest?: string | null;
+  primary_category?: string | null;
+  subcategory?: string | null;
+  tags?: string[];
+  vote_summary?: {
+    helpful: number;
+    not_helpful: number;
+    inaccurate: number;
+    total?: number;
+    my_vote?: string | null;
+  } | null;
 }
 
 export type ExtendedFadeEvaluatedTemplateDto = FadeEvaluatedTemplateDto & {
@@ -541,6 +556,13 @@ export default function TemplatesView({
   const [catalogSeq, setCatalogSeq] = useState(0);
   const [catalogSyncSource, setCatalogSyncSource] = useState("uninitialized_offline");
   const [dynamicTaxonomy, setDynamicTaxonomy] = useState<CatalogTaxonomyBundle | null>(null);
+
+  // Dynamic Channel Templates L1/L2 + module filters & cross-module vote summaries
+  const [channelModuleFilter, setChannelModuleFilter] = useState<string>("all");
+  const [channelPrimaryFilter, setChannelPrimaryFilter] = useState<string>("all");
+  const [channelSubFilter, setChannelSubFilter] = useState<string>("all");
+  const [voteSummaryMap, setVoteSummaryMap] = useState<Record<string, NormalizedVoteSummary>>({});
+  const fetchedVoteKeysRef = useRef<Set<string>>(new Set());
 
   const loadTemplateCatalogs = useCallback(async () => {
     const reqVersion = ++requestVersionRef.current;
@@ -2063,41 +2085,54 @@ export default function TemplatesView({
     });
   }, [agentOptionsList, installedAgentIdSet]);
 
-  const effectiveTaxonomyCategories: ReadonlyArray<{ id: string; label: string }> =
-    dynamicTaxonomy?.categories && dynamicTaxonomy.categories.length > 0
-      ? dynamicTaxonomy.categories
-          .filter((c) => c.enabled !== false)
-          .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
-          .map((c) => ({ id: c.id, label: lang === "en" ? c.label_en : c.label_zh }))
-      : TEMPLATE_CATEGORY_TAXONOMY.map((g) => ({ id: g.id, label: t(g.labelKey) }));
+  const mergedTaxonomyGroups = useMemo(
+    () => mergeDynamicCatalogTaxonomy(dynamicTaxonomy, lang, t),
+    [dynamicTaxonomy, lang, t]
+  );
 
-  const effectiveOssSubcategories: ReadonlyArray<{ id: string; label: string }> = (() => {
+  const effectiveTaxonomyCategories: ReadonlyArray<{ id: string; label: string }> = useMemo(
+    () => mergedTaxonomyGroups.map((g) => ({ id: g.id, label: g.label })),
+    [mergedTaxonomyGroups]
+  );
+
+  const effectiveProjectSubcategories = useMemo(() => {
+    if (selectedPrimaryCat === "all") return [];
+    return (
+      mergedTaxonomyGroups.find((g) => g.id === selectedPrimaryCat)?.subcategories ?? []
+    );
+  }, [mergedTaxonomyGroups, selectedPrimaryCat]);
+
+  const effectiveOssSubcategories: ReadonlyArray<{ id: string; label: string }> = useMemo(() => {
     if (ossDomainFilter === "all") return [];
-    if (dynamicTaxonomy?.subcategories && dynamicTaxonomy.subcategories.length > 0) {
-      return dynamicTaxonomy.subcategories
-        .filter((s) => s.enabled !== false && s.primary_id === ossDomainFilter)
-        .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
-        .map((s) => ({ id: s.id, label: lang === "en" ? s.label_en : s.label_zh }));
-    }
-    return getCatalogCategoryGroup(ossDomainFilter).subcategories.map((s) => ({
-      id: s.id,
-      label: t(s.labelKey),
-    }));
-  })();
+    return (
+      mergedTaxonomyGroups.find((g) => g.id === ossDomainFilter)?.subcategories ?? []
+    ).map((s) => ({ id: s.id, label: s.label }));
+  }, [mergedTaxonomyGroups, ossDomainFilter]);
 
-  const effectiveSkillSubcategories: ReadonlyArray<{ id: string; label: string }> = (() => {
+  const effectiveSkillSubcategories: ReadonlyArray<{ id: string; label: string }> = useMemo(() => {
     if (skillDomainFilter === "all") return [];
-    if (dynamicTaxonomy?.subcategories && dynamicTaxonomy.subcategories.length > 0) {
-      return dynamicTaxonomy.subcategories
-        .filter((s) => s.enabled !== false && s.primary_id === skillDomainFilter)
-        .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
-        .map((s) => ({ id: s.id, label: lang === "en" ? s.label_en : s.label_zh }));
+    return (
+      mergedTaxonomyGroups.find((g) => g.id === skillDomainFilter)?.subcategories ?? []
+    ).map((s) => ({ id: s.id, label: s.label }));
+  }, [mergedTaxonomyGroups, skillDomainFilter]);
+
+  const effectiveChannelSubcategories = useMemo(() => {
+    if (channelPrimaryFilter === "all") return [];
+    return (
+      mergedTaxonomyGroups.find((g) => g.id === channelPrimaryFilter)?.subcategories ?? []
+    );
+  }, [mergedTaxonomyGroups, channelPrimaryFilter]);
+
+  const channelModuleKinds = useMemo(() => {
+    const set = new Set<string>();
+    for (const ft of fadeTemplates) {
+      if (ft.entry.resource_kind) set.add(ft.entry.resource_kind);
     }
-    return getCatalogCategoryGroup(skillDomainFilter).subcategories.map((s) => ({
-      id: s.id,
-      label: t(s.labelKey),
-    }));
-  })();
+    for (const ot of orgCatalogTemplates) {
+      if (ot.resource_kind) set.add(ot.resource_kind);
+    }
+    return [...set].sort();
+  }, [fadeTemplates, orgCatalogTemplates]);
 
   const effectiveTaxonomyTags: ReadonlyArray<{ id: string; label: string }> =
     dynamicTaxonomy?.tags && dynamicTaxonomy.tags.length > 0
@@ -2110,16 +2145,140 @@ export default function TemplatesView({
       : [];
 
   const resolveSubcategoryDisplay = (primary?: string | null, sub?: string | null): string => {
-    const cleanSub = (sub ?? "").trim();
-    if (cleanSub && dynamicTaxonomy?.subcategories) {
-      const dyn = dynamicTaxonomy.subcategories.find(
-        (s) => s.id.toLowerCase() === cleanSub.toLowerCase()
-      );
-      if (dyn) return lang === "en" ? dyn.label_en || dyn.label_zh : dyn.label_zh || dyn.label_en;
-    }
-    const resolved = resolveCategoryLabelKeys(primary, cleanSub);
-    return resolved.subKey ? t(resolved.subKey) : t(resolved.primaryKey);
+    const resolved = resolveDynamicCategoryLabels(primary, sub, dynamicTaxonomy, lang, t);
+    return resolved.subLabel ?? resolved.primaryLabel;
   };
+
+  const voteKeyFor = (scope: "official" | "channel", kind: string, id: string) =>
+    `${scope}:${kind}:${id}`;
+
+  const renderVoteChips = (summary?: NormalizedVoteSummary | null, testIdPrefix?: string) => {
+    if (!summary || (summary.helpful <= 0 && summary.inaccurate <= 0)) return null;
+    return (
+      <div
+        className="flex flex-wrap items-center gap-1"
+        data-testid={testIdPrefix ? `${testIdPrefix}-vote-chips` : undefined}
+      >
+        {summary.helpful > 0 && (
+          <span
+            title={t("tplVoteChipHelpfulTitle", { count: summary.helpful })}
+            className="inline-flex items-center gap-0.5 rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800"
+          >
+            <ThumbsUp className="h-2.5 w-2.5" />
+            <span>{summary.helpful}</span>
+          </span>
+        )}
+        {summary.inaccurate > 0 && (
+          <span
+            title={t("tplVoteChipInaccurateTitle", { count: summary.inaccurate })}
+            className="inline-flex items-center gap-0.5 rounded-full border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-900"
+          >
+            <AlertTriangle className="h-2.5 w-2.5" />
+            <span>{summary.inaccurate}</span>
+          </span>
+        )}
+      </div>
+    );
+  };
+
+  // Non-blocking batch fetch of vote summaries for visible cards on the active tab
+  const visibleVoteBatch = useMemo<{
+    scope: "official" | "channel";
+    templateKind: string;
+    ids: string[];
+  } | null>(() => {
+    if (isProjectCatalog) {
+      const ids = [
+        ...officialTemplates.map((o) => o.template_id),
+        ...cloudTemplates.map((c) => c.id),
+      ].filter(Boolean);
+      return ids.length > 0 ? { scope: "official", templateKind: "project_template", ids } : null;
+    }
+    if (isChannelCatalog) {
+      const ids = [
+        ...fadeTemplates.map((f) => f.entry.template_id),
+        ...orgCatalogTemplates.map((o) => o.template_id),
+      ].filter(Boolean);
+      return ids.length > 0
+        ? { scope: "channel", templateKind: "channel_template", ids: [...new Set(ids)] }
+        : null;
+    }
+    if (subTab === "oss") {
+      const ids = ossItems.map((it) => it.slug || String(it.id)).filter(Boolean);
+      return ids.length > 0 ? { scope: "official", templateKind: "oss", ids } : null;
+    }
+    if (extensionKind) {
+      const ids = skillItems.map((sk) => sk.id).filter(Boolean);
+      return ids.length > 0 ? { scope: "official", templateKind: extensionKind, ids } : null;
+    }
+    if (subTab === "industrySolutions") {
+      const ids = filteredIndustrySolutions.map((s) => s.solution_id).filter(Boolean);
+      return ids.length > 0 ? { scope: "official", templateKind: "solution", ids } : null;
+    }
+    return null;
+  }, [
+    isProjectCatalog,
+    isChannelCatalog,
+    subTab,
+    extensionKind,
+    officialTemplates,
+    cloudTemplates,
+    fadeTemplates,
+    orgCatalogTemplates,
+    ossItems,
+    skillItems,
+    filteredIndustrySolutions,
+  ]);
+
+  const visibleVoteBatchSignature = visibleVoteBatch
+    ? `${visibleVoteBatch.scope}|${visibleVoteBatch.templateKind}|${visibleVoteBatch.ids.join(",")}`
+    : "";
+
+  useEffect(() => {
+    if (!visibleVoteBatch || visibleVoteBatch.ids.length === 0) return;
+    const missingIds = visibleVoteBatch.ids.filter(
+      (id) =>
+        !fetchedVoteKeysRef.current.has(
+          voteKeyFor(visibleVoteBatch.scope, visibleVoteBatch.templateKind, id)
+        )
+    );
+    if (missingIds.length === 0) return;
+    for (const id of missingIds) {
+      fetchedVoteKeysRef.current.add(
+        voteKeyFor(visibleVoteBatch.scope, visibleVoteBatch.templateKind, id)
+      );
+    }
+    let cancelled = false;
+    void dispatch(null, {
+      command: "template_feedback_summary",
+      params: {
+        scope: visibleVoteBatch.scope,
+        template_kind: visibleVoteBatch.templateKind,
+        template_ids: missingIds.slice(0, 100),
+        api_base_url: catalogApiUrl.trim() || null,
+        workspace_id: visibleVoteBatch.scope === "channel" ? activeWorkspaceId : null,
+      },
+    })
+      .then((res) => {
+        if (cancelled || !res.ok || !res.data) return;
+        const map = extractVoteSummariesMap(res.data);
+        const entries = Object.entries(map);
+        if (entries.length === 0) return;
+        setVoteSummaryMap((prev) => {
+          const next = { ...prev };
+          for (const [id, sum] of entries) {
+            next[voteKeyFor(visibleVoteBatch.scope, visibleVoteBatch.templateKind, id)] = sum;
+          }
+          return next;
+        });
+      })
+      .catch(() => {
+        // Non-blocking: ignore offline/unsupported summary fetch errors
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [visibleVoteBatchSignature, catalogApiUrl, activeWorkspaceId]);
 
   const countMountedAgentsForExtension = (sk: Pick<SkillItem, "id" | "slug">): number => {
     const matched = installedExtensions.filter(
@@ -2651,7 +2810,7 @@ export default function TemplatesView({
                 >
                   {t("templatesSubCategoryAll")}
                 </button>
-                {TEMPLATE_CATEGORY_TAXONOMY.map((grp) => (
+                {mergedTaxonomyGroups.map((grp) => (
                   <button
                     key={grp.id}
                     type="button"
@@ -2666,14 +2825,14 @@ export default function TemplatesView({
                         : "bg-ink-100 text-ink-700 hover:bg-ink-200"
                     }`}
                   >
-                    {t(grp.labelKey)}
+                    {grp.label}
                   </button>
                 ))}
               </div>
 
               {selectedPrimaryCat !== "all" && (
                 <div className="flex flex-wrap gap-1.5 pt-1">
-                  {(getPrimaryCategoryGroup(selectedPrimaryCat)?.subcategories ?? []).map((sub) => (
+                  {effectiveProjectSubcategories.map((sub) => (
                     <button
                       key={sub.id}
                       type="button"
@@ -2685,7 +2844,7 @@ export default function TemplatesView({
                           : "border-ink-200 bg-white text-ink-600 hover:bg-ink-50"
                       }`}
                     >
-                      {t(sub.labelKey)}
+                      {sub.label}
                     </button>
                   ))}
                 </div>
@@ -2752,6 +2911,10 @@ export default function TemplatesView({
                               <div className="truncate text-[10px] text-ink-500">
                                 {item.services_summary.join(" · ")}
                               </div>
+                            )}
+                            {renderVoteChips(
+                              voteSummaryMap[voteKeyFor("official", "project_template", item.template_id)],
+                              `tpl-official-${item.template_id}`
                             )}
                           </div>
                           <div className="mt-3 space-y-1.5 border-t border-ink-100 pt-2">
@@ -2917,6 +3080,10 @@ export default function TemplatesView({
                                 <div className="truncate text-[10px] text-ink-500">
                                   {tpl.services_summary.join(" · ")}
                                 </div>
+                              )}
+                              {renderVoteChips(
+                                voteSummaryMap[voteKeyFor("official", "project_template", tpl.id)],
+                                `tpl-cloud-${tpl.id}`
                               )}
                             </div>
                             <div className="mt-3 flex items-center justify-between gap-1.5 border-t border-sky-100 pt-2">
@@ -3140,16 +3307,105 @@ export default function TemplatesView({
 
           {/* Scope 2: This Org (strictly separated from Official) */}
           {isChannelCatalog && (
-            <div data-testid="templates-scope-this-org-section" className="space-y-2 border-t border-ink-200 pt-3">
-              <div className="flex items-center gap-2">
-                <Badge tone="warn">{t("tplScopeThisOrgBadge")}</Badge>
-                <span className="text-[11px] font-semibold text-ink-700">
-                  {activeWorkspace?.display_name ?? t("tplScopeThisOrgBadge")}
-                </span>
+            <div data-testid="templates-scope-this-org-section" className="space-y-3 border-t border-ink-200 pt-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Badge tone="warn">{t("tplScopeThisOrgBadge")}</Badge>
+                  <span className="text-[11px] font-semibold text-ink-700">
+                    {activeWorkspace?.display_name ?? t("tplScopeThisOrgBadge")}
+                  </span>
+                </div>
               </div>
+
+              {/* Dynamic L1 / L2 + Module Filter Bar for Channel Templates */}
+              <div
+                data-testid="channel-templates-filter-bar"
+                className="space-y-2 rounded-xl border border-ink-200 bg-ink-50/50 p-2.5 text-xs"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    data-testid="channel-tpl-module-filter"
+                    aria-label={t("tplChannelFilterModuleAll")}
+                    value={channelModuleFilter}
+                    onChange={(e) => setChannelModuleFilter(e.target.value)}
+                    className="rounded-lg border border-ink-200 bg-white px-2.5 py-1 text-xs"
+                  >
+                    <option value="all">{t("tplChannelFilterModuleAll")}</option>
+                    {channelModuleKinds.map((rk) => (
+                      <option key={rk} value={rk}>
+                        {rk}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    data-testid="channel-tpl-l1-filter"
+                    aria-label={t("tplChannelFilterL1All")}
+                    value={channelPrimaryFilter}
+                    onChange={(e) => {
+                      setChannelPrimaryFilter(e.target.value);
+                      setChannelSubFilter("all");
+                    }}
+                    className="rounded-lg border border-ink-200 bg-white px-2.5 py-1 text-xs"
+                  >
+                    <option value="all">{t("tplChannelFilterL1All")}</option>
+                    {mergedTaxonomyGroups.map((grp) => (
+                      <option key={grp.id} value={grp.id}>
+                        {grp.label}
+                      </option>
+                    ))}
+                  </select>
+                  {channelPrimaryFilter !== "all" && (
+                    <select
+                      data-testid="channel-tpl-l2-filter"
+                      aria-label={t("tplChannelFilterL2All")}
+                      value={channelSubFilter}
+                      onChange={(e) => setChannelSubFilter(e.target.value)}
+                      className="rounded-lg border border-ink-200 bg-white px-2.5 py-1 text-xs"
+                    >
+                      <option value="all">{t("tplChannelFilterL2All")}</option>
+                      {effectiveChannelSubcategories.map((sub) => (
+                        <option key={sub.id} value={sub.id}>
+                          {sub.label}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              </div>
+
               <div className="grid gap-2.5 md:grid-cols-2 lg:grid-cols-3">
                 {fadeTemplates
                   .filter((item) => {
+                    const matchedOrg = orgCatalogTemplates.find(
+                      (o) => o.template_id === item.entry.template_id
+                    );
+                    if (
+                      channelModuleFilter !== "all" &&
+                      item.entry.resource_kind !== channelModuleFilter
+                    ) {
+                      return false;
+                    }
+                    if (channelPrimaryFilter !== "all" || channelSubFilter !== "all") {
+                      const cat = resolveDynamicCategoryLabels(
+                        matchedOrg?.primary_category ?? null,
+                        matchedOrg?.subcategory ?? null,
+                        dynamicTaxonomy,
+                        lang,
+                        t
+                      );
+                      if (
+                        channelPrimaryFilter !== "all" &&
+                        cat.primaryId.toLowerCase() !== channelPrimaryFilter.toLowerCase()
+                      ) {
+                        return false;
+                      }
+                      if (
+                        channelSubFilter !== "all" &&
+                        (cat.subId ?? "").toLowerCase() !== channelSubFilter.toLowerCase()
+                      ) {
+                        return false;
+                      }
+                    }
                     const kw = unifiedQuery.trim().toLowerCase();
                     if (!kw) return true;
                     return (
@@ -3161,6 +3417,17 @@ export default function TemplatesView({
                   .map((item) => {
                     const tier = item.effective_maturity;
                     const tplId = item.entry.template_id;
+                    const matchedOrg = orgCatalogTemplates.find((o) => o.template_id === tplId);
+                    const catLabels = resolveDynamicCategoryLabels(
+                      matchedOrg?.primary_category ?? null,
+                      matchedOrg?.subcategory ?? null,
+                      dynamicTaxonomy,
+                      lang,
+                      t
+                    );
+                    const voteSummary =
+                      voteSummaryMap[voteKeyFor("channel", "channel_template", tplId)] ??
+                      (matchedOrg?.vote_summary ? normalizeVoteSummary(matchedOrg.vote_summary) : null);
                     const isInstallable =
                       item.installable !== undefined
                         ? item.installable
@@ -3197,9 +3464,43 @@ export default function TemplatesView({
                           <div className="font-mono text-[10px] text-ink-500">
                             {`${item.entry.catalog_scope} · ${item.entry.resource_kind} · ${item.target_platform}`}
                           </div>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800">
+                              {catLabels.subLabel
+                                ? `${catLabels.primaryLabel} / ${catLabels.subLabel}`
+                                : catLabels.primaryLabel}
+                            </span>
+                            {renderVoteChips(voteSummary, `org-tpl-${tplId}`)}
+                          </div>
                           <p className="line-clamp-2 text-[11px] text-ink-600">{item.entry.summary}</p>
                         </div>
                         <div className="flex flex-wrap justify-end gap-1.5 pt-1">
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            data-testid={`org-tpl-detail-${tplId}`}
+                            onClick={() =>
+                              setDetailDrawerPayload({
+                                kind: "channel_tpl",
+                                data: {
+                                  template_id: tplId,
+                                  name: item.entry.name,
+                                  resource_kind: item.entry.resource_kind,
+                                  version: item.entry.version,
+                                  primary_category: matchedOrg?.primary_category ?? null,
+                                  subcategory: matchedOrg?.subcategory ?? null,
+                                  visibility: matchedOrg?.visibility,
+                                  review_status: matchedOrg?.review_status,
+                                  summary: item.entry.summary,
+                                  tags: matchedOrg?.tags,
+                                  vote_summary: voteSummary ?? matchedOrg?.vote_summary ?? null,
+                                },
+                              })
+                            }
+                          >
+                            <Eye className="h-3 w-3" />
+                            <span>{t("tplChannelDetailFeedbackBtn")}</span>
+                          </Button>
                           <Button
                             size="sm"
                             variant="ghost"
@@ -3246,6 +3547,33 @@ export default function TemplatesView({
                     if (fadeTemplates.some((ft) => ft.entry.template_id === ot.template_id)) {
                       return false;
                     }
+                    if (
+                      channelModuleFilter !== "all" &&
+                      ot.resource_kind !== channelModuleFilter
+                    ) {
+                      return false;
+                    }
+                    if (channelPrimaryFilter !== "all" || channelSubFilter !== "all") {
+                      const cat = resolveDynamicCategoryLabels(
+                        ot.primary_category ?? null,
+                        ot.subcategory ?? null,
+                        dynamicTaxonomy,
+                        lang,
+                        t
+                      );
+                      if (
+                        channelPrimaryFilter !== "all" &&
+                        cat.primaryId.toLowerCase() !== channelPrimaryFilter.toLowerCase()
+                      ) {
+                        return false;
+                      }
+                      if (
+                        channelSubFilter !== "all" &&
+                        (cat.subId ?? "").toLowerCase() !== channelSubFilter.toLowerCase()
+                      ) {
+                        return false;
+                      }
+                    }
                     const kw = unifiedQuery.trim().toLowerCase();
                     if (!kw) return true;
                     return (
@@ -3254,90 +3582,136 @@ export default function TemplatesView({
                       (ot.summary ?? "").toLowerCase().includes(kw)
                     );
                   })
-                  .map((ot) => (
-                    <div
-                      key={ot.template_id}
-                      data-testid={`org-catalog-tpl-card-${ot.template_id}`}
-                      className="flex flex-col justify-between rounded-xl border border-amber-200 bg-amber-50/40 p-3 text-xs space-y-2"
-                    >
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-ink-900">{ot.name}</span>
-                          <div className="flex items-center gap-1">
-                            <span
-                              data-testid={`tpl-scope-badge-this-org-${ot.template_id}`}
-                              data-source-origin="org_private"
-                            >
-                              <Badge tone="warn">{t("tplSrcThisOrg")}</Badge>
-                            </span>
-                            <Badge tone={ot.approved_internal ? "good" : "neutral"}>
-                              {ot.latest_version ?? ot.review_status ?? "draft"}
-                            </Badge>
+                  .map((ot) => {
+                    const catLabels = resolveDynamicCategoryLabels(
+                      ot.primary_category ?? null,
+                      ot.subcategory ?? null,
+                      dynamicTaxonomy,
+                      lang,
+                      t
+                    );
+                    const voteSummary =
+                      voteSummaryMap[voteKeyFor("channel", "channel_template", ot.template_id)] ??
+                      (ot.vote_summary ? normalizeVoteSummary(ot.vote_summary) : null);
+                    return (
+                      <div
+                        key={ot.template_id}
+                        data-testid={`org-catalog-tpl-card-${ot.template_id}`}
+                        className="flex flex-col justify-between rounded-xl border border-amber-200 bg-amber-50/40 p-3 text-xs space-y-2"
+                      >
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-ink-900">{ot.name}</span>
+                            <div className="flex items-center gap-1">
+                              <span
+                                data-testid={`tpl-scope-badge-this-org-${ot.template_id}`}
+                                data-source-origin="org_private"
+                              >
+                                <Badge tone="warn">{t("tplSrcThisOrg")}</Badge>
+                              </span>
+                              <Badge tone={ot.approved_internal ? "good" : "neutral"}>
+                                {ot.latest_version ?? ot.review_status ?? "draft"}
+                              </Badge>
+                            </div>
                           </div>
+                          <div className="font-mono text-[10px] text-ink-500">
+                            {`${ot.resource_kind} · ${ot.visibility ?? "all_members"} · ${ot.review_status ?? "pending_review"}`}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800">
+                              {catLabels.subLabel
+                                ? `${catLabels.primaryLabel} / ${catLabels.subLabel}`
+                                : catLabels.primaryLabel}
+                            </span>
+                            {renderVoteChips(voteSummary, `org-tpl-${ot.template_id}`)}
+                          </div>
+                          {ot.summary && <p className="line-clamp-2 text-[11px] text-ink-600">{ot.summary}</p>}
                         </div>
-                        <div className="font-mono text-[10px] text-ink-500">
-                          {`${ot.resource_kind} · ${ot.visibility ?? "all_members"} · ${ot.review_status ?? "pending_review"}`}
+                        <div className="flex flex-wrap justify-end gap-1.5 pt-1">
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            data-testid={`org-tpl-detail-${ot.template_id}`}
+                            onClick={() =>
+                              setDetailDrawerPayload({
+                                kind: "channel_tpl",
+                                data: {
+                                  template_id: ot.template_id,
+                                  name: ot.name,
+                                  resource_kind: ot.resource_kind,
+                                  version: ot.latest_version,
+                                  primary_category: ot.primary_category ?? null,
+                                  subcategory: ot.subcategory ?? null,
+                                  visibility: ot.visibility,
+                                  review_status: ot.review_status,
+                                  summary: ot.summary,
+                                  tags: ot.tags,
+                                  vote_summary: voteSummary ?? ot.vote_summary ?? null,
+                                },
+                              })
+                            }
+                          >
+                            <Eye className="h-3 w-3" />
+                            <span>{t("tplChannelDetailFeedbackBtn")}</span>
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            data-testid={`org-tpl-new-version-btn-${ot.template_id}`}
+                            onClick={() =>
+                              startSubmitNewVersionForOrgTemplate({
+                                template_id: ot.template_id,
+                                name: ot.name,
+                                resource_kind: ot.resource_kind,
+                                version: ot.latest_version,
+                                summary: ot.summary,
+                              })
+                            }
+                          >
+                            <Upload className="h-3 w-3" />
+                            <span>{t("tplOrgSubmitNewVersionBtn")}</span>
+                          </Button>
+                          {(ot.approved_internal || ot.review_status === "approved") && (
+                            <>
+                              <Button
+                                size="sm"
+                                data-testid={`org-tpl-install-app-btn-${ot.template_id}`}
+                                disabled={busy}
+                                onClick={() =>
+                                  void handleMaterializeOrgTemplate({
+                                    templateId: ot.template_id,
+                                    name: ot.name,
+                                    version: ot.latest_version,
+                                    mode: "install_app",
+                                  })
+                                }
+                              >
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                                <span>{t("orgTplInstallToAppsBtn")}</span>
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                data-testid={`org-tpl-create-project-btn-${ot.template_id}`}
+                                disabled={busy}
+                                onClick={() =>
+                                  void handleMaterializeOrgTemplate({
+                                    templateId: ot.template_id,
+                                    name: ot.name,
+                                    version: ot.latest_version,
+                                    mode: "create_project",
+                                  })
+                                }
+                              >
+                                <FolderPlus className="h-3.5 w-3.5" />
+                                <span>{t("orgTplCreateDevProjectBtn")}</span>
+                              </Button>
+                            </>
+                          )}
                         </div>
-                        {ot.summary && <p className="line-clamp-2 text-[11px] text-ink-600">{ot.summary}</p>}
                       </div>
-                      <div className="flex flex-wrap justify-end gap-1.5 pt-1">
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          data-testid={`org-tpl-new-version-btn-${ot.template_id}`}
-                          onClick={() =>
-                            startSubmitNewVersionForOrgTemplate({
-                              template_id: ot.template_id,
-                              name: ot.name,
-                              resource_kind: ot.resource_kind,
-                              version: ot.latest_version,
-                              summary: ot.summary,
-                            })
-                          }
-                        >
-                          <Upload className="h-3 w-3" />
-                          <span>{t("tplOrgSubmitNewVersionBtn")}</span>
-                        </Button>
-                        {(ot.approved_internal || ot.review_status === "approved") && (
-                          <>
-                            <Button
-                              size="sm"
-                              data-testid={`org-tpl-install-app-btn-${ot.template_id}`}
-                              disabled={busy}
-                              onClick={() =>
-                                void handleMaterializeOrgTemplate({
-                                  templateId: ot.template_id,
-                                  name: ot.name,
-                                  version: ot.latest_version,
-                                  mode: "install_app",
-                                })
-                              }
-                            >
-                              <CheckCircle2 className="h-3.5 w-3.5" />
-                              <span>{t("orgTplInstallToAppsBtn")}</span>
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              data-testid={`org-tpl-create-project-btn-${ot.template_id}`}
-                              disabled={busy}
-                              onClick={() =>
-                                void handleMaterializeOrgTemplate({
-                                  templateId: ot.template_id,
-                                  name: ot.name,
-                                  version: ot.latest_version,
-                                  mode: "create_project",
-                                })
-                              }
-                            >
-                              <FolderPlus className="h-3.5 w-3.5" />
-                              <span>{t("orgTplCreateDevProjectBtn")}</span>
-                            </Button>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
               </div>
             </div>
           )}
@@ -3712,6 +4086,10 @@ export default function TemplatesView({
                               {tgLabel}
                             </span>
                           ))}
+                          {renderVoteChips(
+                            voteSummaryMap[voteKeyFor("official", "oss", it.slug || String(it.id))],
+                            `oss-${it.id}`
+                          )}
                         </div>
                       </div>
 
@@ -4244,6 +4622,10 @@ export default function TemplatesView({
                               {tgLabel}
                             </span>
                           ))}
+                          {renderVoteChips(
+                            voteSummaryMap[voteKeyFor("official", extensionKind, sk.id)],
+                            `ext-${sk.id}`
+                          )}
                         </div>
                       </div>
 
@@ -4929,6 +5311,10 @@ export default function TemplatesView({
                           {`Skills: ${sol.skill_ids.join(", ") || "-"}`}
                         </div>
                       </div>
+                      {renderVoteChips(
+                        voteSummaryMap[voteKeyFor("official", "solution", sol.solution_id)],
+                        `sol-${sol.solution_id}`
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-ink-100 pt-2">
@@ -5647,6 +6033,52 @@ export default function TemplatesView({
         hwReport={hwReport}
         probedAgents={availableAgents}
         cliTools={cliTools}
+        dispatch={dispatch}
+        apiBaseUrl={catalogApiUrl.trim() || null}
+        workspaceId={activeWorkspaceId}
+        dynamicTaxonomy={dynamicTaxonomy}
+        initialVoteSummary={(() => {
+          if (!detailDrawerPayload) return undefined;
+          switch (detailDrawerPayload.kind) {
+            case "project_tpl":
+              return voteSummaryMap[
+                voteKeyFor("official", "project_template", detailDrawerPayload.data.id)
+              ];
+            case "oss":
+              return voteSummaryMap[
+                voteKeyFor(
+                  "official",
+                  "oss",
+                  detailDrawerPayload.data.slug || String(detailDrawerPayload.data.id)
+                )
+              ];
+            case "skill":
+            case "plugin":
+            case "mcp":
+              return voteSummaryMap[
+                voteKeyFor("official", detailDrawerPayload.kind, detailDrawerPayload.data.id)
+              ];
+            case "solution":
+              return voteSummaryMap[
+                voteKeyFor("official", "solution", detailDrawerPayload.data.solution_id)
+              ];
+            case "channel_tpl":
+              return (
+                voteSummaryMap[
+                  voteKeyFor("channel", "channel_template", detailDrawerPayload.data.template_id)
+                ] ??
+                (detailDrawerPayload.data.vote_summary
+                  ? normalizeVoteSummary(detailDrawerPayload.data.vote_summary)
+                  : undefined)
+              );
+            default:
+              return undefined;
+          }
+        })()}
+        onVoteUpdated={(target, nextSummary) => {
+          const key = voteKeyFor(target.scope, target.templateKind, target.templateId);
+          setVoteSummaryMap((prev) => ({ ...prev, [key]: nextSummary }));
+        }}
         demoRunning={demoController.runningTemplateId !== null}
         onCreateProjectFromTemplate={(tplData) => {
           setDetailDrawerPayload(null);
